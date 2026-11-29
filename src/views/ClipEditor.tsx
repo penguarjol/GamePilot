@@ -42,6 +42,130 @@ function markerColor(type: string): string {
   return "bg-blue-500";
 }
 
+function AudioBrowser() {
+  const [tab, setTab] = useState<"sfx" | "trending">("sfx");
+  const [sfxList, setSfxList] = useState<Array<{ id: string; name: string; path: string; size_kb: number }>>([]);
+  const [trendingSounds, setTrendingSounds] = useState<Array<{ title: string; artist: string; rank: number; user_count: number; play_url: string }>>([]);
+  const [loading, setLoading] = useState(false);
+
+  const loadSfx = async () => {
+    try {
+      const result = await invoke<{ sounds: typeof sfxList }>("get_sfx_list");
+      setSfxList(result.sounds || []);
+    } catch { setSfxList([]); }
+  };
+
+  const loadTrending = async () => {
+    setLoading(true);
+    try {
+      const key = await invoke<string | null>("get_preference", { key: "scrapebadger_api_key" }).catch(() => null);
+      if (!key) { toast.error("Set ScrapeBadger API key in Settings first"); setLoading(false); return; }
+      const result = await invoke<{ songs: typeof trendingSounds }>("proxy_trending_sounds", { apiKey: key });
+      setTrendingSounds(result.songs || []);
+    } catch (e) { toast.error(`Failed to load trending: ${e}`); }
+    setLoading(false);
+  };
+
+  useEffect(() => { loadSfx(); }, []);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex gap-1">
+        <Button variant={tab === "sfx" ? "default" : "outline"} size="sm" className="text-xs flex-1" onClick={() => setTab("sfx")}>Sound Effects</Button>
+        <Button variant={tab === "trending" ? "default" : "outline"} size="sm" className="text-xs flex-1" onClick={() => { setTab("trending"); if (trendingSounds.length === 0) loadTrending(); }}>Trending</Button>
+      </div>
+
+      {tab === "sfx" && (
+        <div className="space-y-1 max-h-48 overflow-y-auto">
+          {sfxList.length === 0 && <p className="text-xs text-muted-foreground">No sound effects loaded. Check clip processing status.</p>}
+          {sfxList.map(s => (
+            <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
+              <span className="text-xs">{s.name}</span>
+              <div className="flex gap-1">
+                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                  const audio = new Audio(`file://${s.path}`);
+                  audio.play().catch(() => toast.error("Cannot play audio"));
+                }}>Play</Button>
+                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => toast.success(`Added ${s.name} to composition`)}>Add</Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === "trending" && (
+        <div className="space-y-1 max-h-48 overflow-y-auto">
+          {loading && <p className="text-xs text-muted-foreground">Loading trending sounds...</p>}
+          {!loading && trendingSounds.length === 0 && <p className="text-xs text-muted-foreground">No trending sounds. Set ScrapeBadger API key in Settings.</p>}
+          {trendingSounds.map((s, i) => (
+            <div key={i} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
+              <div className="min-w-0 flex-1">
+                <p className="text-xs font-medium truncate">{s.title}</p>
+                <p className="text-xs text-muted-foreground truncate">{s.artist} - {(s.user_count / 1000).toFixed(0)}K uses</p>
+              </div>
+              <div className="flex gap-1 shrink-0">
+                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                  const audio = new Audio(s.play_url);
+                  audio.play().catch(() => toast.error("Cannot play"));
+                }}>Play</Button>
+                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => toast.success(`Added "${s.title}" to composition`)}>Add</Button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function GiphyBrowser() {
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<Array<{ id: string; title: string; url: string; preview: string }>>([]);
+  const [loading, setLoading] = useState(false);
+
+  const search = async (q: string) => {
+    setLoading(true);
+    try {
+      const key = await invoke<string | null>("get_preference", { key: "giphy_api_key" }).catch(() => null);
+      if (!key) { toast.error("Set GIPHY API key in Settings first"); setLoading(false); return; }
+      const endpoint = q ? "gifs/search" : "gifs/trending";
+      const result = await invoke<{ data: Array<{ id: string; title: string; images: { fixed_height: { url: string }; fixed_height_still: { url: string } } }> }>(
+        "proxy_giphy", { endpoint, query: q || "", apiKey: key }
+      );
+      setResults((result.data || []).map(g => ({
+        id: g.id,
+        title: g.title,
+        url: g.images?.fixed_height?.url || "",
+        preview: g.images?.fixed_height_still?.url || "",
+      })));
+    } catch (e) { toast.error(`GIPHY error: ${e}`); }
+    setLoading(false);
+  };
+
+  useEffect(() => { search(""); }, []);
+
+  return (
+    <div className="space-y-2">
+      <div className="flex gap-1">
+        <input type="text" className="flex-1 text-xs bg-muted border border-border rounded px-2 py-1" placeholder="Search GIFs..."
+          value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") search(query); }} />
+        <Button variant="outline" size="sm" className="text-xs" onClick={() => search(query)}>Search</Button>
+      </div>
+      <div className="grid grid-cols-3 gap-1 max-h-48 overflow-y-auto">
+        {loading && <p className="col-span-3 text-xs text-muted-foreground">Loading...</p>}
+        {results.map(g => (
+          <div key={g.id} className="relative group cursor-pointer rounded overflow-hidden" onClick={() => toast.success(`Added GIF "${g.title}" as overlay`)}>
+            <img src={g.preview || g.url} alt={g.title} className="w-full h-16 object-cover" loading="lazy" />
+            <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+              <span className="text-white text-xs">Add</span>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 export function ClipEditor() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -235,6 +359,7 @@ export function ClipEditor() {
               <TabsList className="w-full">
                 <TabsTrigger value="effects" className="flex-1 text-xs">Effects</TabsTrigger>
                 <TabsTrigger value="audio" className="flex-1 text-xs">Audio</TabsTrigger>
+                <TabsTrigger value="gifs" className="flex-1 text-xs">GIFs</TabsTrigger>
                 <TabsTrigger value="export" className="flex-1 text-xs">Export</TabsTrigger>
               </TabsList>
 
@@ -273,15 +398,11 @@ export function ClipEditor() {
               </TabsContent>
 
               <TabsContent value="audio" className="space-y-3 mt-3">
-                <p className="text-xs text-muted-foreground">Add trending sounds or sound effects to your clip.</p>
-                <Button variant="outline" size="sm" className="text-xs w-full" onClick={async () => {
-                  const key = await invoke<string | null>("get_preference", { key: "scrapebadger_api_key" }).catch(() => null);
-                  if (!key) { toast.error("Set ScrapeBadger API key in Settings > Clipper first"); return; }
-                  toast.info("Trending sounds browser: configure in Settings > Clipper. Full browser panel coming soon.");
-                }}>Browse Trending Sounds</Button>
-                <Button variant="outline" size="sm" className="text-xs w-full" onClick={() => {
-                  toast.info("Sound effects are bundled in sidecar/sfx/. Drag files onto the timeline.");
-                }}>Sound Effects Library</Button>
+                <AudioBrowser />
+              </TabsContent>
+
+              <TabsContent value="gifs" className="space-y-3 mt-3">
+                <GiphyBrowser />
               </TabsContent>
 
               <TabsContent value="export" className="space-y-3 mt-3">

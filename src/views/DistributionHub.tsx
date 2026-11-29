@@ -1,9 +1,11 @@
 import { useState, useEffect, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useNavigate } from "react-router-dom";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
+import type { Clip } from "@/types";
 
 interface DistEntry {
   id: string;
@@ -19,7 +21,10 @@ interface DistEntry {
 export function DistributionHub() {
   const navigate = useNavigate();
   const [history, setHistory] = useState<DistEntry[]>([]);
+  const [approvedClips, setApprovedClips] = useState<Clip[]>([]);
   const [postizConfigured, setPostizConfigured] = useState(false);
+  const [postizUrl, setPostizUrl] = useState("");
+  const [postizKey, setPostizKey] = useState("");
 
   const loadData = useCallback(async () => {
     try {
@@ -30,7 +35,18 @@ export function DistributionHub() {
     try {
       const config = await invoke<Record<string, unknown>>("get_clipper_config");
       const url = config?.postiz_url as string || "";
+      setPostizUrl(url);
       setPostizConfigured(url.length > 0 && url !== "https://api.postiz.com");
+    } catch {}
+
+    try {
+      const key = await invoke<string | null>("get_preference", { key: "postiz_api_key" });
+      setPostizKey(key || "");
+    } catch {}
+
+    try {
+      const clips = await invoke<Clip[]>("list_clips", { status: "approved", limit: 20 });
+      setApprovedClips(clips);
     } catch {}
   }, []);
 
@@ -68,6 +84,40 @@ export function DistributionHub() {
         </div>
       )}
 
+      {postizConfigured && approvedClips.length > 0 && (
+        <div className="space-y-3">
+          <h3 className="text-sm font-semibold text-muted-foreground">Ready to Post</h3>
+          {approvedClips.slice(0, 5).map(clip => (
+            <Card key={clip.id}>
+              <CardContent className="py-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <span className="text-sm font-medium">{clip.title ?? "Untitled"}</span>
+                    <span className="text-xs text-muted-foreground ml-2">{clip.game_id}</span>
+                  </div>
+                  <div className="flex gap-1">
+                    {["tiktok", "youtube", "instagram"].map(platform => (
+                      <Button key={platform} variant="outline" size="sm" className="text-xs capitalize" onClick={async () => {
+                        try {
+                          toast.info(`Posting to ${platform}...`);
+                          await invoke("post_to_postiz", {
+                            postizUrl, apiKey: postizKey, platform,
+                            clipTitle: clip.title ?? clip.id, content: clip.title ?? "Gaming highlight",
+                            postType: "now", scheduleDate: null,
+                          });
+                          toast.success(`Posted to ${platform}`);
+                          loadData();
+                        } catch (e) { toast.error(`Post failed: ${e}`); }
+                      }}>{platform}</Button>
+                    ))}
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+
       {!postizConfigured && history.length === 0 && (
         <Card>
           <CardContent className="py-12 text-center">
@@ -76,6 +126,38 @@ export function DistributionHub() {
               Connect Postiz to start auto-posting your approved clips to TikTok, YouTube Shorts, Instagram Reels, and more.
             </p>
             <Button onClick={() => navigate("/settings")}>Set Up Postiz</Button>
+          </CardContent>
+        </Card>
+      )}
+
+      {postizConfigured && approvedClips.length > 0 && (
+        <Card>
+          <CardContent className="py-4 space-y-3">
+            <p className="text-sm font-medium">Post a Clip</p>
+            <div className="flex gap-2 flex-wrap">
+              {approvedClips.slice(0, 5).map(clip => (
+                <div key={clip.id} className="bg-muted/50 rounded px-3 py-2 text-xs space-y-1">
+                  <p className="font-medium">{clip.title ?? "Untitled"}</p>
+                  <p className="text-muted-foreground">{clip.game_id} - {clip.duration_ms ? `${(clip.duration_ms/1000).toFixed(0)}s` : ""}</p>
+                  <div className="flex gap-1">
+                    {["tiktok", "youtube", "instagram"].map(platform => (
+                      <Button key={platform} variant="ghost" size="sm" className="text-xs h-5 px-1 capitalize" onClick={async () => {
+                        try {
+                          toast.info(`Posting to ${platform}...`);
+                          await invoke("post_to_postiz", {
+                            postizUrl, apiKey: postizKey, platform,
+                            clipTitle: clip.title ?? clip.id, content: `${clip.title ?? "Check out this clip!"} #gaming`,
+                            postType: "now", scheduleDate: null,
+                          });
+                          toast.success(`Posted to ${platform}`);
+                          loadData();
+                        } catch (e) { toast.error(`Post failed: ${e}`); }
+                      }}>{platform}</Button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
           </CardContent>
         </Card>
       )}

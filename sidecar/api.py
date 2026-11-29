@@ -310,6 +310,26 @@ async def download_model_endpoint(req: ModelDownloadRequest):
     return {"status": "unknown_model", "model": req.model_name}
 
 
+# ── Sound Effects ────────────────────────────────────────────────────────────
+
+@app.get("/sfx", dependencies=[Depends(verify_token)])
+async def list_sfx():
+    from pathlib import Path
+    sfx_dir = Path(__file__).parent / "sfx"
+    if not sfx_dir.exists():
+        return {"sounds": []}
+    sounds = []
+    for f in sorted(sfx_dir.glob("*.wav")) + sorted(sfx_dir.glob("*.mp3")):
+        sounds.append({
+            "id": f.stem,
+            "name": f.stem.replace("_", " ").title(),
+            "filename": f.name,
+            "path": str(f),
+            "size_kb": round(f.stat().st_size / 1024, 1),
+        })
+    return {"sounds": sounds}
+
+
 # ── Entrypoint ───────────────────────────────────────────────────────────────
 
 def main():

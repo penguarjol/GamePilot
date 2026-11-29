@@ -2298,6 +2298,89 @@ async fn test_ollama(url: String) -> Result<serde_json::Value, String> {
 }
 
 #[tauri::command]
+async fn get_sfx_list() -> Result<serde_json::Value, String> {
+    let sidecar = SIDECAR_STATE.get().ok_or("Clip processing is initializing. Try again in a moment.")?;
+    let sidecar_clone = sidecar.clone();
+    tokio::task::spawn(async move {
+        clipper::sidecar::sidecar_request(&sidecar_clone, "GET", "/sfx", None).await
+    }).await.map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn proxy_trending_sounds(api_key: String) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build().map_err(|e| e.to_string())?;
+    let resp = client.get("https://scrapebadger.com/v1/tiktok/trending/songs")
+        .header("x-api-key", &api_key)
+        .query(&[("limit", "20")])
+        .send().await
+        .map_err(|e| format!("ScrapeBadger error: {}", e))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("ScrapeBadger returned {}: {}", status, text));
+    }
+    resp.json::<serde_json::Value>().await
+        .map_err(|e| format!("Parse error: {}", e))
+}
+
+#[tauri::command]
+async fn post_to_postiz(
+    postiz_url: String,
+    api_key: String,
+    platform: String,
+    clip_title: String,
+    content: String,
+    post_type: String,
+    schedule_date: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build().map_err(|e| e.to_string())?;
+
+    let body = serde_json::json!({
+        "type": post_type,
+        "date": schedule_date,
+        "shortLink": false,
+        "tags": [],
+        "posts": [{
+            "value": [{ "content": content, "image": [] }],
+            "settings": { "__type": platform }
+        }]
+    });
+
+    let resp = client.post(format!("{}/api/public/v1/posts", postiz_url))
+        .header("Authorization", &api_key)
+        .json(&body)
+        .send().await
+        .map_err(|e| format!("Postiz error: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Postiz returned {}: {}", status, text));
+    }
+
+    let result = resp.json::<serde_json::Value>().await
+        .map_err(|e| format!("Parse error: {}", e))?;
+
+    // Log to distribution_log
+    let entry_id = uuid::Uuid::new_v4().to_string();
+    let status_str = if post_type == "now" { "posted" } else { "scheduled" };
+    if let Ok(conn) = state.db.conn() {
+        conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, posted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![entry_id, clip_title, platform, status_str, schedule_date,
+                if post_type == "now" { Some(chrono::Utc::now().to_rfc3339()) } else { None }],
+        ).ok();
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
 async fn proxy_giphy(endpoint: String, query: String, api_key: String) -> Result<serde_json::Value, String> {
     let url = format!("https://api.giphy.com/v1/{}?api_key={}&q={}&limit=20&rating=pg-13",
         endpoint, api_key, urlencoding::encode(&query));
@@ -2510,6 +2593,9 @@ pub fn run() {
             download_model,
             test_ollama,
             proxy_giphy,
+            get_sfx_list,
+            proxy_trending_sounds,
+            post_to_postiz,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

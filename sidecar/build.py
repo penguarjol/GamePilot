@@ -66,6 +66,7 @@ def build():
         "detection.audio",
         "detection.clustering",
         "detection.cuda_runtime",
+        "detection.gpu_gate",
         "detection.llm_scorer",
         "detection.scene",
         "detection.whisper_detect",

@@ -240,6 +240,7 @@ export function ProcessingQueue() {
     try {
       await invoke("cancel_processing_job", { jobId });
       toast.info("Cancelling job...");
+      await loadJobs();
     } catch (e) {
       toast.error(`Cancel failed: ${e}`);
     }

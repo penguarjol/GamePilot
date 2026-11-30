@@ -215,6 +215,8 @@ async def detect_start(req: DetectRequest):
         }
 
     def _progress_cb(stage: str, progress: float, detail: str, device: Optional[str], cands: int) -> None:
+        if cancel_event.is_set():
+            return
         with _DETECT_TASKS_LOCK:
             task = _DETECT_TASKS.get(task_id)
             if task and task["status"] == "running":

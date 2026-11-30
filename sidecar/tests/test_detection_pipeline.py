@@ -14,7 +14,7 @@ SIDECAR_DIR = Path(__file__).resolve().parents[1]
 if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
 
-from detection import audio, clustering, cuda_runtime, llm_scorer, scene
+from detection import audio, clustering, cuda_runtime, gpu_gate, llm_scorer, scene, whisper_detect
 from processing import clip as clip_proc
 
 
@@ -204,6 +204,148 @@ class DetectionPipelineTests(unittest.TestCase):
                 self.assertIn("Dialogue: 0,", txt)
                 if style == "hormozi":
                     self.assertIn("NICE", txt)
+
+    def test_gpu_gate_handoff_evicts_previous_owner_and_refcounts_cleanup(self):
+        import threading
+        import time
+
+        # Reset global state cleanly
+        gpu_gate._ACTIVE_JOBS = 0
+        gpu_gate._LAST_GPU_OWNER = None
+
+        with (
+            patch.object(whisper_detect, "unload_whisper_model", return_value=True) as mock_unload_w,
+            patch.object(llm_scorer, "unload_ollama_model", return_value=["qwen3:8b"]) as mock_unload_o,
+        ):
+            self.assertEqual(gpu_gate.enter_detection_job(), 1)
+            self.assertEqual(gpu_gate.enter_detection_job(), 2)
+
+            with gpu_gate.acquire_gpu_stage("whisper", ollama_url="http://localhost:11434"):
+                mock_unload_w.assert_not_called()
+                mock_unload_o.assert_not_called()
+
+            # Handoff whisper -> ollama must evict whisper first
+            with gpu_gate.acquire_gpu_stage("ollama", ollama_url="http://localhost:11434"):
+                mock_unload_w.assert_called_once()
+                mock_unload_o.assert_not_called()
+
+            # Handoff ollama -> whisper must evict ollama first
+            with gpu_gate.acquire_gpu_stage("whisper", ollama_url="http://localhost:11434"):
+                mock_unload_o.assert_called_once_with("http://localhost:11434", None)
+
+            # Exiting first job while second is still active must NOT unload yet
+            self.assertEqual(gpu_gate.exit_detection_job("http://localhost:11434"), 1)
+            self.assertEqual(mock_unload_w.call_count, 1)
+            self.assertEqual(mock_unload_o.call_count, 1)
+
+            # Exiting last job must unload both Whisper and Ollama
+            self.assertEqual(gpu_gate.exit_detection_job("http://localhost:11434"), 0)
+            self.assertEqual(mock_unload_w.call_count, 2)
+            self.assertEqual(mock_unload_o.call_count, 2)
+
+        # Cancel while waiting for GPU slot raises InterruptedError promptly
+        cancel_ev = threading.Event()
+        wait_msgs: list[str] = []
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _holder():
+            with gpu_gate.acquire_gpu_stage("whisper"):
+                entered.set()
+                release.wait(timeout=3.0)
+
+        t = threading.Thread(target=_holder, daemon=True)
+        t.start()
+        self.assertTrue(entered.wait(timeout=2.0))
+        try:
+            def _trigger_cancel():
+                time.sleep(0.35)
+                cancel_ev.set()
+
+            threading.Thread(target=_trigger_cancel, daemon=True).start()
+            t0 = time.monotonic()
+            with self.assertRaises(InterruptedError):
+                with gpu_gate.acquire_gpu_stage("ollama", cancel_event=cancel_ev, wait_cb=wait_msgs.append):
+                    pass
+            elapsed = time.monotonic() - t0
+            self.assertLess(elapsed, 1.5)
+            self.assertTrue(any("Waiting for GPU slot" in m for m in wait_msgs))
+        finally:
+            release.set()
+            t.join(timeout=2.0)
+
+    def test_whisper_chunking_offsets_timestamps_and_honors_cancel(self):
+        import threading
+        from types import SimpleNamespace
+
+        sr = 16000
+        # 400 seconds -> 3 chunks (0-180s, 180-360s, 360-400s)
+        audio_arr = np.zeros(400 * sr, dtype=np.float32)
+        chunk_calls: list[int] = []
+
+        class _FakeModel:
+            def transcribe(self, chunk, **kwargs):
+                idx = len(chunk_calls)
+                chunk_calls.append(len(chunk))
+                seg = SimpleNamespace(
+                    start=2.0,
+                    end=4.0,
+                    text=f"chunk {idx} clutch",
+                    words=[SimpleNamespace(word="clutch", start=2.5, end=3.2, probability=0.92)],
+                )
+                return iter([seg]), SimpleNamespace(language="en")
+
+        parts, segs, words, lang = whisper_detect._run_segments(
+            _FakeModel(), "GPU CUDA", audio_arr, 400.0, None, True, None, None
+        )
+        self.assertEqual(len(chunk_calls), 3)
+        self.assertEqual(lang, "en")
+        self.assertEqual(len(segs), 3)
+        self.assertAlmostEqual(segs[0]["start"], 2.0)
+        self.assertAlmostEqual(segs[1]["start"], 182.0)
+        self.assertAlmostEqual(segs[2]["start"], 362.0)
+        self.assertAlmostEqual(words[1]["start"], 182.5)
+
+        # Cancel mid-run stops immediately before chunk 2
+        cancel_ev = threading.Event()
+        calls_before_cancel = 0
+
+        class _CancellingModel:
+            def transcribe(self, chunk, **kwargs):
+                nonlocal calls_before_cancel
+                calls_before_cancel += 1
+                cancel_ev.set()
+                seg = SimpleNamespace(start=1.0, end=2.0, text="hello", words=[])
+                return iter([seg]), SimpleNamespace(language="en")
+
+        with self.assertRaises(InterruptedError):
+            whisper_detect._run_segments(
+                _CancellingModel(), "GPU CUDA", audio_arr, 400.0, None, True, None, cancel_ev
+            )
+        self.assertEqual(calls_before_cancel, 1)
+
+    def test_urlopen_cancellable_aborts_while_waiting_on_slow_ollama(self):
+        import threading
+        import time
+        import urllib.request
+
+        cancel_ev = threading.Event()
+
+        def _slow_urlopen(req, timeout=45):
+            time.sleep(5.0)
+            raise RuntimeError("should have cancelled")
+
+        def _trigger():
+            time.sleep(0.3)
+            cancel_ev.set()
+
+        req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=b"{}", method="POST")
+        with patch("urllib.request.urlopen", side_effect=_slow_urlopen):
+            threading.Thread(target=_trigger, daemon=True).start()
+            t0 = time.monotonic()
+            with self.assertRaises(InterruptedError):
+                llm_scorer._urlopen_cancellable(req, timeout_s=30, cancel_event=cancel_ev)
+            self.assertLess(time.monotonic() - t0, 1.5)
 
 
 if __name__ == "__main__":

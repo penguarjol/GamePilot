@@ -38,6 +38,42 @@ fn active_detect_tasks() -> &'static std::sync::Mutex<HashMap<String, (String, S
     ACTIVE_DETECT_TASKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+static CANCELLED_DETECT_JOBS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+fn cancelled_detect_jobs() -> &'static std::sync::Mutex<HashMap<String, std::time::Instant>> {
+    CANCELLED_DETECT_JOBS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+fn cleanup_stale_processing_jobs(db: &Database) -> usize {
+    if let Ok(conn) = db.conn() {
+        return conn
+            .execute(
+                "UPDATE processing_jobs \
+                 SET status = 'failed', error = 'Interrupted when app closed', stage_detail = 'Interrupted', completed_at = datetime('now') \
+                 WHERE status NOT IN ('done', 'failed')",
+                [],
+            )
+            .unwrap_or(0);
+    }
+    0
+}
+
+fn mark_job_cancelled_in_db(db: &Database, job_id: &str) -> bool {
+    if let Ok(conn) = db.conn() {
+        return conn
+            .execute(
+                "UPDATE processing_jobs \
+                 SET status = 'failed', error = 'Cancelled by user', stage_detail = 'Cancelled by user', completed_at = datetime('now') \
+                 WHERE id = ?1 AND status NOT IN ('done', 'failed')",
+                rusqlite::params![job_id],
+            )
+            .unwrap_or(0)
+            > 0;
+    }
+    false
+}
+
 static WATCHER_HANDLE: std::sync::OnceLock<std::sync::Mutex<Option<notify::RecommendedWatcher>>> =
     std::sync::OnceLock::new();
 
@@ -2351,13 +2387,28 @@ async fn execute_video_processing(
 
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let cancel_requested_at = cancelled_detect_jobs()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&job_id).copied());
+        if let Some(t0) = cancel_requested_at {
+            if t0.elapsed() >= std::time::Duration::from_secs(12) {
+                final_err = Some("Cancelled by user".to_string());
+                break;
+            }
+        }
         match clipper::sidecar::sidecar_request(sidecar, "GET", &status_path, None).await {
             Ok(poll) => {
                 consecutive_poll_errors = 0;
                 let task_status = poll.get("status").and_then(|v| v.as_str()).unwrap_or("running");
                 let stage = poll.get("stage").and_then(|v| v.as_str()).unwrap_or("detecting");
                 let progress = poll.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
-                let detail = poll.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_detail = poll.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                let detail = if cancel_requested_at.is_some() && task_status == "running" {
+                    "Cancelling..."
+                } else {
+                    raw_detail
+                };
                 let device = poll.get("device").and_then(|v| v.as_str()).map(|s| s.to_string());
                 let cands_so_far = poll.get("candidates_found").and_then(|v| v.as_i64()).unwrap_or(0);
                 let elapsed_s = poll.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -2409,6 +2460,10 @@ async fn execute_video_processing(
                 }
             }
             Err(e) => {
+                if cancel_requested_at.is_some() {
+                    final_err = Some("Cancelled by user".to_string());
+                    break;
+                }
                 consecutive_poll_errors += 1;
                 if consecutive_poll_errors >= 6 {
                     final_err = Some(format!("Lost connection to clip processing engine: {}", e));
@@ -2420,6 +2475,9 @@ async fn execute_video_processing(
 
     if let Ok(mut map) = active_detect_tasks().lock() {
         map.remove(&job_id);
+    }
+    if let Ok(mut cmap) = cancelled_detect_jobs().lock() {
+        cmap.remove(&job_id);
     }
 
     if let Some(err_msg) = final_err {
@@ -2588,31 +2646,61 @@ async fn cancel_processing_job(
     job_id: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
+    if let Ok(mut cmap) = cancelled_detect_jobs().lock() {
+        cmap.insert(job_id.clone(), std::time::Instant::now());
+    }
+
     let task_id = active_detect_tasks()
         .lock()
         .ok()
         .and_then(|map| map.get(&job_id).map(|(tid, _)| tid.clone()));
 
+    let mut sidecar_signalled = false;
     if let (Some(tid), Some(sidecar)) = (task_id, SIDECAR_STATE.get()) {
         let cancel_path = format!("/detect/cancel/{}", tid);
-        let _ = clipper::sidecar::sidecar_request(sidecar, "POST", &cancel_path, None).await;
+        if clipper::sidecar::sidecar_request(sidecar, "POST", &cancel_path, None)
+            .await
+            .is_ok()
+        {
+            sidecar_signalled = true;
+        }
     }
 
-    if let Ok(conn) = state.db.conn() {
-        let _ = conn.execute(
-            "UPDATE processing_jobs SET stage_detail = 'Cancelling...' WHERE id = ?1 AND status NOT IN ('done', 'failed')",
-            rusqlite::params![&job_id],
+    if sidecar_signalled {
+        if let Ok(conn) = state.db.conn() {
+            let _ = conn.execute(
+                "UPDATE processing_jobs SET stage_detail = 'Cancelling...' WHERE id = ?1 AND status NOT IN ('done', 'failed')",
+                rusqlite::params![&job_id],
+            );
+        }
+        let _ = state.app_handle.emit(
+            "processing-progress",
+            serde_json::json!({
+                "id": &job_id,
+                "status": "detecting",
+                "stage_detail": "Cancelling...",
+            }),
+        );
+    } else {
+        // Job is not running on the sidecar (orphaned/restarted/already gone) — finalize immediately.
+        if let Ok(mut map) = active_detect_tasks().lock() {
+            map.remove(&job_id);
+        }
+        if let Ok(mut cmap) = cancelled_detect_jobs().lock() {
+            cmap.remove(&job_id);
+        }
+        mark_job_cancelled_in_db(&state.db, &job_id);
+        let _ = state.app_handle.emit(
+            "processing-progress",
+            serde_json::json!({
+                "id": &job_id,
+                "status": "failed",
+                "stage": "failed",
+                "stage_detail": "Cancelled by user",
+                "error": "Cancelled by user",
+            }),
         );
     }
-
-    let _ = state.app_handle.emit(
-        "processing-progress",
-        serde_json::json!({
-            "id": &job_id,
-            "status": "detecting",
-            "stage_detail": "Cancelling...",
-        }),
-    );
     Ok(())
 }
 
@@ -3706,6 +3794,10 @@ pub fn run() {
             let db_path = app_data_dir.join("gamepilot.db");
 
             let db = Database::open(&db_path).expect("Failed to open database");
+            let cleaned = cleanup_stale_processing_jobs(&db);
+            if cleaned > 0 {
+                log::info!("Marked {} interrupted processing job(s) from previous session as failed", cleaned);
+            }
             let handle = app.handle().clone();
 
             app.manage(AppState { db, app_handle: handle.clone() });
@@ -3900,4 +3992,72 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod job_lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn cleanup_stale_jobs_marks_non_terminal_jobs_failed_and_preserves_done() {
+        let tmp = std::env::temp_dir().join(format!("gp_job_cleanup_{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).expect("open temp db");
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, status, progress, stage_detail) VALUES ('j-stale', 'pubg.mp4', 'scoring', 0.4, 'Cancelling...')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, status, progress, stage_detail) VALUES ('j-done', 'lol.mp4', 'done', 1.0, 'Complete')",
+                [],
+            ).unwrap();
+        }
+
+        let cleaned = cleanup_stale_processing_jobs(&db);
+        assert_eq!(cleaned, 1);
+
+        let conn = db.conn().unwrap();
+        let (st_stale, err_stale): (String, Option<String>) = conn
+            .query_row("SELECT status, error FROM processing_jobs WHERE id = 'j-stale'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(st_stale, "failed");
+        assert_eq!(err_stale.as_deref(), Some("Interrupted when app closed"));
+
+        let st_done: String = conn
+            .query_row("SELECT status FROM processing_jobs WHERE id = 'j-done'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(st_done, "done");
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn mark_job_cancelled_immediately_transitions_orphaned_job() {
+        let tmp = std::env::temp_dir().join(format!("gp_job_cancel_{}.db", uuid::Uuid::new_v4()));
+        let db = Database::open(&tmp).expect("open temp db");
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, status, progress, stage_detail) VALUES ('j-orphan', 'pubg2.mp4', 'detecting', 0.1, 'Transcribing...')",
+                [],
+            ).unwrap();
+        }
+
+        assert!(mark_job_cancelled_in_db(&db, "j-orphan"));
+        assert!(!mark_job_cancelled_in_db(&db, "j-orphan"));
+
+        let conn = db.conn().unwrap();
+        let (status, err): (String, Option<String>) = conn
+            .query_row("SELECT status, error FROM processing_jobs WHERE id = 'j-orphan'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        assert_eq!(status, "failed");
+        assert_eq!(err.as_deref(), Some("Cancelled by user"));
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_file(&tmp);
+    }
 }

@@ -65,25 +65,40 @@ async def run_detection(
     active_device: Optional[str] = None
 
     shared_wav: Optional[Path] = None
+    has_audio = False
     needs_wav = ("audio" in signals) or ("whisper" in signals)
 
+    from .gpu_gate import enter_detection_job, exit_detection_job
+
+    enter_detection_job()
     try:
         if needs_wav:
             _check_cancel()
             from .audio import extract_audio_wav
             shared_wav = Path(tempfile.mktemp(suffix=".wav", prefix="gp_audio_"))
             _emit("audio", 0.01, "Extracting audio track...", active_device, 0)
-            await asyncio.to_thread(
-                extract_audio_wav,
-                str(path),
-                shared_wav,
-                16000,
-                duration_s,
-                lambda f, d: _emit("audio", 0.01 + f * 0.05, d, active_device, len(raw_candidates)),
-                cancel_event,
-            )
+            try:
+                await asyncio.to_thread(
+                    extract_audio_wav,
+                    str(path),
+                    shared_wav,
+                    16000,
+                    duration_s,
+                    lambda f, d: _emit("audio", 0.01 + f * 0.05, d, active_device, len(raw_candidates)),
+                    cancel_event,
+                )
+                has_audio = shared_wav.exists() and shared_wav.stat().st_size > 44
+            except InterruptedError:
+                raise
+            except Exception:
+                # Audio-less or corrupted-audio recordings fall back gracefully to visual scene detection
+                has_audio = False
+                if shared_wav is not None:
+                    shared_wav.unlink(missing_ok=True)
+                    shared_wav = None
+                _emit("audio", 0.08, "No playable audio track; continuing with scene scan...", active_device, 0)
 
-        if "audio" in signals:
+        if "audio" in signals and has_audio:
             _check_cancel()
             from .audio import detect_audio_peaks
             audio_result = await asyncio.to_thread(
@@ -125,7 +140,7 @@ async def run_detection(
             signals_used.append("scene")
             _emit("scene", 0.31, f"Scene scan complete ({len(raw_candidates)} raw signals)", active_device, len(raw_candidates))
 
-        if "whisper" in signals:
+        if "whisper" in signals and has_audio:
             _check_cancel()
             from .whisper_detect import transcribe_video
             base_cands = len(raw_candidates)
@@ -141,6 +156,7 @@ async def run_detection(
                 duration_s=duration_s,
                 progress_cb=_whisper_cb,
                 cancel_event=cancel_event,
+                ollama_url=ollama_url,
             )
             active_device = whisper_result.get("device") or active_device
             transcript_segments = whisper_result.get("segments", [])
@@ -200,6 +216,7 @@ async def run_detection(
                 cancel_event,
                 skill_name,
                 skill_prompt,
+                False,
             )
 
         # Render high-quality H.264 originals + pre-rendered AI Edits for top clips
@@ -295,8 +312,4 @@ async def run_detection(
     finally:
         if shared_wav is not None:
             shared_wav.unlink(missing_ok=True)
-        try:
-            from .whisper_detect import unload_whisper_model
-            unload_whisper_model()
-        except Exception:
-            pass
+        await asyncio.to_thread(exit_detection_job, ollama_url)

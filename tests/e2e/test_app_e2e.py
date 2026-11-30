@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -181,6 +182,7 @@ def main() -> None:
 
     app_exe = Path(sys.argv[1]).resolve()
     app_dir = app_exe.parent
+    db_path = Path(os.environ.get("APPDATA", "")) / "com.gamepilot.app" / "gamepilot.db"
     real_video = Path(sys.argv[2]).resolve() if len(sys.argv) >= 3 else None
     screenshot_dir = Path(os.environ.get("GP_E2E_SCREENSHOT_DIR", tempfile.mkdtemp(prefix="gp_e2e_shots_")))
     screenshot_dir.mkdir(parents=True, exist_ok=True)
@@ -475,6 +477,71 @@ def main() -> None:
                 loaded_after = check_ollama_loaded_models()
                 if loaded_after is not None:
                     record("Resource GC / Ollama auto-unloads model after scoring", len(loaded_after) == 0, f"loaded_models_after={loaded_after}")
+
+                # 5b. Verify Cancel works promptly on BOTH an orphaned DB job AND a live active job!
+                # First: synthetic orphaned job (simulating a pre-restart stuck row)
+                orphan_id = f"e2e-orphan-{int(time.time())}"
+                try:
+                    con = sqlite3.connect(str(db_path))
+                    con.execute(
+                        "INSERT INTO processing_jobs (id, source_video, game_id, status, progress, stage_detail, created_at) VALUES (?, ?, 'pubg', 'scoring', 0.42, 'Cancelling...', datetime('now'))",
+                        (orphan_id, str(arc_dir / "orphan_pubg.mp4")),
+                    )
+                    con.commit()
+                    con.close()
+                except Exception:
+                    pass
+                page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('cancel_processing_job', { jobId: jid })", orphan_id)
+                time.sleep(0.5)
+                jobs_after_orphan = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_processing_jobs')") or []
+                orphan_row = next((j for j in jobs_after_orphan if j.get("id") == orphan_id), None)
+                orphan_ok = bool(orphan_row and orphan_row.get("status") == "failed" and "cancel" in str(orphan_row.get("error") or "").lower())
+                record("Processing / Cancel orphaned job resolves immediately", orphan_ok, f"status={orphan_row.get('status') if orphan_row else None}, err={orphan_row.get('error') if orphan_row else None}")
+                page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('delete_processing_job', { jobId: jid })", orphan_id)
+
+                # Second: live active processing job -> click Cancel -> finishes promptly (not stuck at Cancelling...)
+                cancel_target = arc_dir / "raid_clip.mp4"
+                page.evaluate(
+                    """(vp) => {
+                        window.__gpCancelDone = false;
+                        window.__gpCancelErr = null;
+                        window.__TAURI_INTERNALS__.invoke('process_video_file', { videoPath: vp, gameId: null, skillId: 'default-gaming' })
+                            .then(() => { window.__gpCancelDone = true; })
+                            .catch(e => { window.__gpCancelErr = String(e); window.__gpCancelDone = true; });
+                    }""",
+                    str(cancel_target),
+                )
+                live_job_id = None
+                for _ in range(25):
+                    all_jobs = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_processing_jobs')") or []
+                    active_match = next(
+                        (j for j in all_jobs if j.get("source_video") == str(cancel_target) and j.get("status") not in ("done", "failed")),
+                        None,
+                    )
+                    if active_match:
+                        live_job_id = active_match.get("id")
+                        break
+                    if page.evaluate("() => window.__gpCancelDone"):
+                        break
+                    time.sleep(0.2)
+
+                cancel_t0 = time.time()
+                if live_job_id:
+                    page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('cancel_processing_job', { jobId: jid })", live_job_id)
+                while time.time() - cancel_t0 < 20.0:
+                    if page.evaluate("() => window.__gpCancelDone"):
+                        break
+                    time.sleep(0.3)
+                cancel_elapsed = time.time() - cancel_t0
+                cancel_done = bool(page.evaluate("() => window.__gpCancelDone"))
+                cancel_err = str(page.evaluate("() => window.__gpCancelErr") or "")
+                record(
+                    "Processing / Cancel active job stops promptly",
+                    cancel_done and cancel_elapsed < 18.0,
+                    f"job_id={live_job_id}, elapsed={cancel_elapsed:.1f}s, err={cancel_err}",
+                )
+                if live_job_id:
+                    page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('delete_processing_job', { jobId: jid })", live_job_id)
 
                 # 6. Clips view: Source Video filter, Format filter, Group by Video, dynamic Games, Mood tabs
                 page.locator("nav a", has_text="Clips").first.click()

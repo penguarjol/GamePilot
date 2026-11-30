@@ -194,7 +194,7 @@ fn test_recommendations_generation() {
 fn test_database_operations() {
     let db = gamepilot_app_lib::db::Database::open_in_memory().unwrap();
 
-    let conn = db.conn();
+    let conn = db.conn().unwrap();
     conn.execute(
         "INSERT INTO game_instances (id, name, path, launcher) VALUES ('test1', 'Test', '/test', 'Prism')",
         [],

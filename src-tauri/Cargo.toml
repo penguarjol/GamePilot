@@ -1,7 +1,7 @@
 [package]
 name = "gamepilot-app"
 version = "3.4.1"
-description = "GamePilot — Universal Gaming Intelligence Platform"
+description = "GamePilot — Local AI Auto Clipper & Universal Gaming Intelligence Platform"
 authors = ["GamePilot"]
 edition = "2021"
 

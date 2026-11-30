@@ -347,7 +347,7 @@ export function Minecraft() {
   const rollbackChange = async (rp: RollbackPoint) => {
     if (!selectedInstance) return;
     try {
-      await invoke("rollback_file", { rollbackJson: JSON.stringify(rp) });
+      await invoke("rollback_file", { rollbackPointJson: JSON.stringify(rp) });
       setAppliedChanges((prev) => prev.filter((c) => c.id !== rp.id));
       toast.success(`Rolled back: ${rp.file_path}`);
       const config = await invoke<ConfigAnalysis>("analyze_configs", {
@@ -633,6 +633,7 @@ export function Minecraft() {
       });
       setAppliedChanges((prev) => [...prev, rp]);
       setRecStatusMap((prev) => ({ ...prev, [rec.id]: "applied" }));
+      await invoke("update_recommendation_status", { recommendationId: rec.id, status: "applied" }).catch(() => {});
       toast.success("JVM settings applied");
       const refreshed = await invoke<MinecraftInstance>("scan_instance", {
         path: selectedInstance.path,
@@ -1431,19 +1432,6 @@ export function Minecraft() {
                   </CardContent>
                 </Card>
               )}
-
-              {/* World and Server Analysis (future scope) */}
-              <Card className="border-dashed border-muted mt-4">
-                <CardHeader>
-                  <CardTitle className="text-sm text-muted-foreground">World and Server Analysis</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <p className="text-xs text-muted-foreground">
-                    World analysis, server TPS monitoring, chunk loader detection, and
-                    entity counting are planned for a future release.
-                  </p>
-                </CardContent>
-              </Card>
 
               {/* Applied Changes (Rollback) */}
               {appliedChanges.length > 0 && (

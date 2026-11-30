@@ -128,20 +128,35 @@ class DetectionPipelineTests(unittest.TestCase):
             "trending_fit": "TikTok / Shorts",
             "edit_plan": {"captions_on": True, "caption_style": "hormozi", "transition": "fade", "zoom_peak": True, "vertical_crop": False, "voice_mod": "none"},
         }
+        import json
         with (
             patch.object(llm_scorer, "_check_ollama_model", return_value="qwen3:8b"),
-            patch.object(llm_scorer, "_score_single_clip_ollama", return_value=fake_llm),
+            patch.object(
+                llm_scorer,
+                "_score_single_clip_ollama",
+                return_value=(fake_llm, "PROMPT_TEXT_HERE", json.dumps(fake_llm)),
+            ),
+            patch.object(llm_scorer, "unload_ollama_model", return_value=["qwen3:8b"]) as mock_unload,
         ):
-            scored, used = llm_scorer.score_clips_with_ollama(clips, game_id="league")
+            scored, used = llm_scorer.score_clips_with_ollama(
+                clips, game_id="league", skill_name="Funny & Comms Chaos", skill_prompt="# Funny Skill"
+            )
         self.assertTrue(used)
+        mock_unload.assert_called_once_with("http://localhost:11434", "qwen3:8b")
         self.assertEqual(scored[0]["title"], "Jinx Teamfight & Shaco Clone Outplay")
         self.assertEqual(scored[0]["format_recommendation"], "standalone")
         self.assertEqual(scored[0]["edit_plan"]["caption_style"], "hormozi")
         self.assertGreaterEqual(scored[0]["composite_score"], 84)
         self.assertIsNotNone(scored[0]["rationale"])
-        self.assertIn("Shaco clone", scored[0]["rationale"])
+        rat = json.loads(scored[0]["rationale"])
+        self.assertIn("Shaco clone", rat["what_happened"])
+        self.assertEqual(rat["llm_prompt"], "PROMPT_TEXT_HERE")
+        self.assertIn("Jinx Teamfight", rat["llm_raw_output"])
+        self.assertEqual(rat["skill_name"], "Funny & Comms Chaos")
+        self.assertEqual(rat["llm_model"], "qwen3:8b")
 
     def test_audio_only_peak_is_capped_and_compilation_clamps_viral(self):
+        import json
         raw = [
             {"timestamp_ms": 500000, "signal": "audio", "type": "audio_peak", "label": "Audio peak (-14.0 dB)", "confidence": 0.90},
         ]
@@ -165,10 +180,16 @@ class DetectionPipelineTests(unittest.TestCase):
         }
         with (
             patch.object(llm_scorer, "_check_ollama_model", return_value="qwen3:8b"),
-            patch.object(llm_scorer, "_score_single_clip_ollama", return_value=fake_comp),
+            patch.object(
+                llm_scorer,
+                "_score_single_clip_ollama",
+                return_value=(fake_comp, "COMP_PROMPT", json.dumps(fake_comp)),
+            ),
+            patch.object(llm_scorer, "unload_ollama_model", return_value=["qwen3:8b"]) as mock_unload,
         ):
             scored, used = llm_scorer.score_clips_with_ollama(clips, game_id="league")
         self.assertTrue(used)
+        mock_unload.assert_called_once()
         self.assertEqual(scored[0]["format_recommendation"], "compilation")
         self.assertLessEqual(scored[0]["mood_scores"]["viral"], 74)
 

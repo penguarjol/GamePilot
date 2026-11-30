@@ -28,6 +28,7 @@ export function Tarkov() {
   const [itemQuery, setItemQuery] = useState("");
   const [itemResults, setItemResults] = useState<ItemPrice[]>([]);
   const [itemSearching, setItemSearching] = useState(false);
+  const [hasSearchedItems, setHasSearchedItems] = useState(false);
 
   useEffect(() => {
     ammo.execute();
@@ -71,6 +72,7 @@ export function Tarkov() {
   const searchItems = async () => {
     if (!itemQuery.trim()) return;
     setItemSearching(true);
+    setHasSearchedItems(true);
     try {
       const results = await invoke<ItemPrice[]>("search_tarkov_item", {
         name: itemQuery.trim(),
@@ -144,6 +146,11 @@ export function Tarkov() {
             <p className="text-sm text-muted-foreground py-8 text-center">
               Loading ammo data...
             </p>
+          ) : ammo.error ? (
+            <div className="py-8 text-center space-y-2">
+              <p className="text-sm text-destructive">{ammo.error}</p>
+              <Button variant="outline" size="sm" onClick={() => ammo.execute()}>Retry</Button>
+            </div>
           ) : filteredAmmo.length > 0 ? (
             <Table>
               <TableHeader>
@@ -237,7 +244,7 @@ export function Tarkov() {
             </Button>
           </div>
 
-          {itemResults.length > 0 && (
+          {itemResults.length > 0 ? (
             <Table>
               <TableHeader>
                 <TableRow>
@@ -247,8 +254,8 @@ export function Tarkov() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {itemResults.map((item) => (
-                  <TableRow key={item.short_name}>
+                {itemResults.map((item, idx) => (
+                  <TableRow key={`${item.name}-${idx}`}>
                     <TableCell>
                       <div>
                         <span className="font-medium">{item.short_name}</span>
@@ -258,16 +265,20 @@ export function Tarkov() {
                       </div>
                     </TableCell>
                     <TableCell className="text-right font-mono">
-                      {formatPrice(item.avg_24h_price)}
+                      {item.avg_24h_price > 0 ? `${formatPrice(item.avg_24h_price)} \u20BD` : "Not on Flea"}
                     </TableCell>
                     <TableCell className="text-right font-mono">
-                      {formatPrice(item.last_low_price)}
+                      {item.last_low_price > 0 ? `${formatPrice(item.last_low_price)} \u20BD` : "N/A"}
                     </TableCell>
                   </TableRow>
                 ))}
               </TableBody>
             </Table>
-          )}
+          ) : hasSearchedItems && !itemSearching ? (
+            <p className="text-sm text-muted-foreground py-4 text-center">
+              No items found matching "{itemQuery}".
+            </p>
+          ) : null}
         </CardContent>
       </Card>
     </div>

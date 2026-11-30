@@ -21,8 +21,15 @@ export function GameLibrary() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const totalCount =
-    (games.data?.length ?? 0) + (steamGames.data?.length ?? 0);
+  const installedNonSteam = games.data?.filter((g) => g.installed && g.id !== "steam").length ?? 0;
+  const totalCount = installedNonSteam + (steamGames.data?.length ?? 0);
+  const rsGame = (() => {
+    const osrs = games.data?.find((g) => g.id === "runescape-osrs");
+    const rs3 = games.data?.find((g) => g.id === "runescape-rs3");
+    if (osrs?.installed) return osrs;
+    if (rs3?.installed) return rs3;
+    return osrs ?? rs3 ?? null;
+  })();
 
   return (
     <div className="space-y-6">
@@ -71,7 +78,7 @@ export function GameLibrary() {
           <GameCard
             name="RuneScape"
             description="Player stats and Grand Exchange prices"
-            game={games.data?.find((g) => g.name === "RuneScape") ?? null}
+            game={rsGame}
             onNavigate={() => navigate("/runescape")}
           />
           <GameCard

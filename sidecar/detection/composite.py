@@ -37,6 +37,8 @@ async def run_detection(
     ollama_model: str = "qwen3:8b",
     clip_output_dir: Optional[str] = None,
     feedback_context: Optional[dict] = None,
+    skill_name: Optional[str] = None,
+    skill_prompt: Optional[str] = None,
     progress_cb: Optional[Callable[[str, float, str, Optional[str], int], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict:
@@ -182,7 +184,7 @@ async def run_detection(
             feedback_context,
         )
 
-        # Score clips with local Ollama (Qwen3) using past user feedback
+        # Score clips with local Ollama (Qwen3) using past user feedback & active Skill file
         used_llm = False
         if clips and ollama_url is not None:
             _check_cancel()
@@ -196,6 +198,8 @@ async def run_detection(
                 feedback_context,
                 lambda f, d: _emit("scoring", 0.70 + f * 0.12, d, active_device, len(clips)),
                 cancel_event,
+                skill_name,
+                skill_prompt,
             )
 
         # Render high-quality H.264 originals + pre-rendered AI Edits for top clips
@@ -291,3 +295,8 @@ async def run_detection(
     finally:
         if shared_wav is not None:
             shared_wav.unlink(missing_ok=True)
+        try:
+            from .whisper_detect import unload_whisper_model
+            unload_whisper_model()
+        except Exception:
+            pass

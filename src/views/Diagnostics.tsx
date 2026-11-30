@@ -41,6 +41,7 @@ export function Diagnostics() {
         pattern: name,
         reason: "Ignored from diagnostics",
       });
+      setIgnoredOnce(prev => new Set(prev).add(name));
       toast.success(`"${name}" added to ignore rules`);
     } catch (err) {
       toast.error(String(err));
@@ -78,8 +79,8 @@ export function Diagnostics() {
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold tracking-tight">Diagnostics</h1>
-        <Button onClick={runScan} disabled={hw.loading}>
-          {hw.loading ? "Scanning..." : "Refresh"}
+        <Button onClick={runScan} disabled={hw.loading || procs.loading || java.loading}>
+          {hw.loading || procs.loading || java.loading ? "Scanning..." : "Refresh"}
         </Button>
       </div>
 

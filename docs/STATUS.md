@@ -1,37 +1,22 @@
-# GamePilot MVP Status
+# GamePilot Current Status
 
-**Last Updated:** 2026-07-08
-**Current Release:** v0.1.2
+**Last Updated:** 2026-11-30
+**Current Release Line:** v3.4.x
 
-## Overall: STABLE
+## Overall: ACTIVE & VERIFIED
 
 | Workstream | Status | Notes |
 |---|---|---|
-| A. Scaffold + CI | Done | Tauri 2 + Rust + React/TS, 3 GitHub Actions workflows |
-| B. UI Shell | Done | Dashboard, Minecraft, Diagnostics, Recommendations, Sessions, Settings |
-| C. SQLite/Data | Done | 8 tables, migrations on startup, preferences store |
-| D. Hardware/Process | Done | CPU/RAM/GPU/disk detection, 20 resource-hog signatures |
-| E. Minecraft Discovery | Done | Prism, CurseForge, Modrinth, ATLauncher, MultiMC, Official, Custom |
-| F. JVM/Config Rules | Done | RAM recs, GC flags, Java version, perf mods, options.txt, server.properties |
-| G. Launch/Session | Done | Launcher delegation, session lifecycle, duration, telemetry persistence |
-| H. GitHub Pages | Done | Product site with accurate version and download link |
-
-## v0.1.2 Fixes (from v0.2.0 WIP)
-- Fixed recommendation status values to match backend enum (ignored_once, ignored_always)
-- Fixed session ID mismatch between launch and DB
-- Fixed duration_secs computation in end_session
-- Fixed recommendation loading from saved instances (new get_recommendations_for_path command)
-- Renamed misleading "Apply" button to "Mark Reviewed" for JVM recommendations
-- Added telemetry persistence (CPU/RAM averages stored on session end)
-- Added error handling for failed status updates
-- Removed dead rollback UI for non-file-backed recommendations
+| Core Shell & Navigation | Done | Tauri 2 + Rust + React 19 + Tailwind CSS v4, 16 views, 5 working UI themes, dynamic version footer |
+| Recursive Watch Folders & Parallel Queue | Done | Multi-game recursive directory scanning, live file watcher, dynamic game slug detection, configurable parallel worker pool (1-4) |
+| GPU Highlight Detection | Done | Audio peaks + NVDEC scene changes + CUDA Whisper large-v3 + OpenCV motion scoring |
+| Transparent Local AI Scoring & Skills | Done | Ollama Qwen3 calibrated scoring, Standalone vs Montage/Compilation tagging, Agree/Disagree feedback loop, AI Prompt/Output Inspector, editable Markdown Skill files |
+| Resource Hygiene & GC | Done | Automatic Ollama `keep_alive: 0` unload + Whisper VRAM/RAM release on job finish + manual Unload button |
+| Real-Time Multi-Track Clip Editor | Done | Original / AI Edit / Custom Preview toggle, multi-track audio mixer (0-300% boost & mute), burn-in ASS captions, voice mods, transitions, 9:16 crop pan, GIPHY GIFs/Stickers, SFX, Freesound, local audio, H.264/HEVC export |
+| Game Companion Modules | Done | League Live Client API, Minecraft modpack/JVM/Modrinth/rollback, OSRS/RS3 Hiscores & GE, PoE currency rates, Tarkov ammo & Flea Market, Steam discovery |
+| Hardware Diagnostics & Sessions | Done | Normalized Task Manager CPU% process monitoring, ignore rules, bloatware scan, multi-game session tracking, overlay |
+| Automated Verification | Done | 54 Rust tests, 18 Python sidecar tests, and full Playwright CDP desktop E2E suite |
 
 ## Release Artifacts
-- **GitHub Release:** https://github.com/penguarjol/GamePilot/releases
+- **GitHub Releases:** https://github.com/penguarjol/GamePilot/releases
 - **GitHub Pages:** https://penguarjol.github.io/GamePilot/
-
-## Test Results
-- 11 Rust tests passing
-- TypeScript compiles cleanly
-- Vite build succeeds
-- CI passes on ubuntu-latest and windows-latest

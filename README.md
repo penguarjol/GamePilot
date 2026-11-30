@@ -1,66 +1,55 @@
 # GamePilot
 
-**Gaming Intelligence + Auto Clipper for Windows**
+**Local AI Auto Clipper + Multi-Game Intelligence for Windows**
 
-GamePilot optimizes your PC game performance and auto-clips your best moments. It detects highlights across 14+ games, scores them with local AI, lets you review and edit, then posts to TikTok, YouTube Shorts, Instagram Reels, and 24 more platforms automatically.
+GamePilot is a local-first Windows desktop app that turns raw multi-game gameplay recordings into scored, edited highlight clips and provides PC hardware diagnostics, session tracking, and companion tools for your game library. Everything runs locally on your machine with no mandatory cloud accounts or subscriptions.
 
 ## Install
 
-1. Go to [Releases](../../releases/latest)
-2. Download `GamePilot_3.0.0_x64-setup.exe`
+1. Open [Latest Release](../../releases/latest)
+2. Download `GamePilot_*_x64-setup.exe`
 3. Run the installer
 
-Everything is bundled: the app, the clip processing engine, and FFmpeg. No Python, no command-line setup, no extra downloads.
+Everything required for clipping is bundled: the desktop app, the frozen Python clip processing sidecar, and FFmpeg. Windows SmartScreen may warn on first run because the installer is unsigned; click **More info** then **Run anyway**.
 
-Windows SmartScreen may warn on first run (the app is unsigned). Click "More info" then "Run anyway".
+### Optional: Local AI Scoring & Rationale (Ollama)
 
-### Optional: AI Scoring Rationale
+For calibrated highlight grading, Standalone vs. Compilation/Montage classification, pre-rendered AI Edits, and editable Markdown Skill files, install [Ollama](https://ollama.com) and pull Qwen3:
 
-For detailed AI explanations of why each clip scored the way it did, install [Ollama](https://ollama.com) and run:
-
-```
+```bash
 ollama pull qwen3:8b
 ```
 
-Without Ollama, clip detection and editing still work. Scoring rationale is the only feature that requires it.
+Ollama models and Whisper automatically unload from RAM and VRAM as soon as processing finishes so your system stays free while gaming.
 
-### ML Models
+### Speech Recognition Model
 
-Whisper (speech transcription) and YOLO (game event detection) models download automatically on first use. The first clip processing run takes a few extra minutes while models are fetched.
+`faster-whisper` (`large-v3`) downloads automatically on first clip processing run and uses your NVIDIA GPU (CUDA) when available, with automatic CPU fallback.
 
 ## Features
 
-- **Auto Game Detection** — Detects 14+ games from running processes. Full Steam library scanning.
-- **Auto Clipper** — Six detection signals (audio, scene, speech, YOLO, OCR, VLM) find your best moments after each session.
-- **Local AI Scoring** — Decima scores clips in 20ms on CPU. Qwen3 provides written rationale. No cloud, no cost.
-- **Mood Profiles** — Score clips by intent: Skill, Funny, Montage, or Viral. Same clip, different ranking.
-- **Three Editor Modes** — Quick Post (5 seconds), Recipe Editor (30 seconds), Full Timeline (2+ minutes).
-- **Trending Content** — Browse TikTok trending sounds, GIPHY stickers, and memes in the editor.
-- **Auto-Effects** — Zoom, slow-mo, camera shake, voice mods, captions, and beat-synced cuts applied at key moments.
-- **27-Platform Distribution** — Schedule and auto-post via Postiz to TikTok, YouTube Shorts, Reels, X, Discord, Reddit, and more.
-- **5 UI Themes** — Phantom Dark, Neon Edge, Carbon Pro, Arctic Clean, Warm Command.
-- **Hardware Diagnostics** — CPU, RAM, GPU profiling. Background process detection.
-- **Smart Recommendations** — JVM tuning, performance mods, config optimization with backup and rollback.
-- **Real-Time Overlay** — Performance metrics and warnings during gameplay.
-- **Session Tracking** — Automatic session detection, telemetry, and post-session reports.
-- **Mod Store** — Modrinth integration for Minecraft mod management.
+- **Recursive Multi-Game Watch Folders & Parallel Processing** — Point a Watch Folder at a parent directory (such as `Medal\Clips\`) to watch all game subfolders recursively, auto-detect each game from its folder name, and process multiple recordings in parallel.
+- **GPU-Accelerated Highlight Detection** — Combines audio peak detection, NVDEC scene-change detection, CUDA Whisper speech transcription, and visual gameplay motion scoring.
+- **Transparent Local AI Scoring & Continuous Feedback Loop** — Ollama (`qwen3:8b`) grades clips across **Skill**, **Funny**, **Montage**, and **Viral** moods, labels **Standalone** vs. **Montage / Compilation** themes, learns from your Review `Agree` / `I disagree` critiques, and exposes the exact LLM prompt and raw JSON output in the **AI Inspector**.
+- **Editable Processing Skill Files (`.md`)** — Customize how the AI grades clips using Markdown skill files stored in `%APPDATA%\com.gamepilot.app\skills\` (built-in profiles: Default Gaming, Funny & Comms Chaos, Skill & Clutch Montage, Strict Viral Standalone).
+- **Pre-Rendered AI Edits + Unified Real-Time Clip Editor** — Toggle `Original` vs. `AI Edit` in Review, then open the Editor for live multi-track audio mixing (Main Mix, Game, Mic, Discord up to 300% boost), real-time speed/trim/9:16 crop pan, burn-in ASS captions (`Bold`, `Bar`, `Karaoke`, `Hormozi`), voice mods, transitions, GIPHY GIFs & Stickers, bundled SFX, Freesound CC audio, local audio import, and H.264/HEVC export.
+- **Flexible Social Posting** — Connect a free self-hosted [Postiz](https://github.com/gitroomhq/postiz-app) Docker instance or Postiz Cloud in Settings.
+- **Multi-Game Companion Modules** — Live Client tracking for **League of Legends**, modpack/JVM/Modrinth optimization with rollback for **Minecraft**, Hiscores & Grand Exchange for **RuneScape (OSRS/RS3)**, currency rates for **Path of Exile**, ammo ballistics & Flea Market search for **Escape from Tarkov**, and **Steam** library discovery.
+- **Hardware Diagnostics, Session Tracking & Overlay** — Normalized Task Manager CPU% process monitoring, resource-hog alerts, bloatware cleanup, session telemetry, and an optional in-game overlay.
+- **5 UI Themes** — Phantom Dark, Neon Edge, Carbon Pro, Arctic Clean, and Warm Command.
 
 ## System Requirements
 
-- Windows 10 or later
-- 4 GB RAM minimum (8 GB recommended for Clipper)
-- NVIDIA GPU recommended for faster detection (CPU fallback works)
+- Windows 10 or later (64-bit)
+- 8 GB RAM minimum (16 GB recommended when running Ollama `qwen3:8b`)
+- NVIDIA GPU recommended for NVDEC/NVENC & CUDA Whisper (CPU fallback included)
 
 ## Tech Stack
 
 - **Desktop Runtime:** [Tauri 2](https://tauri.app/) (Rust backend + WebView2)
-- **Backend:** Rust
-- **Frontend:** React 19 + TypeScript + Tailwind CSS + shadcn/ui
-- **Clipper Sidecar:** Python (FastAPI + librosa + PySceneDetect + faster-whisper + YOLO + EasyOCR)
-- **Video Processing:** FFmpeg
-- **Scoring:** Decima (122M ONNX) + Qwen3-8B (Ollama)
-- **Distribution:** Postiz API
-- **Database:** SQLite
+- **Frontend:** React 19 + TypeScript + Tailwind CSS v4 + shadcn/ui
+- **Clipper Sidecar:** Python (FastAPI + FFmpeg + OpenCV + librosa + faster-whisper + Ollama)
+- **Database:** SQLite (WAL mode)
 
 ## Development
 
@@ -70,41 +59,24 @@ Whisper (speech transcription) and YOLO (game event detection) models download a
 - [Rust](https://rustup.rs/)
 - [Python 3.11+](https://www.python.org/)
 - [FFmpeg](https://ffmpeg.org/)
-- Platform-specific [Tauri prerequisites](https://tauri.app/start/prerequisites/)
+- [Tauri Windows prerequisites](https://tauri.app/start/prerequisites/)
 
-### Setup
-
-```bash
-# Install all dependencies (Node + Python sidecar)
-./scripts/setup-clipper.sh        # macOS / Linux
-.\scripts\setup-clipper.ps1       # Windows PowerShell
-```
-
-### Run
+### Run & Test
 
 ```bash
-pnpm tauri dev
-```
+# Frontend check & build
+pnpm lint && pnpm build
 
-### Build release (with bundled sidecar)
-
-```bash
-python sidecar/build.py           # Builds sidecar into src-tauri/binaries/
-pnpm tauri build                  # Builds installer with everything bundled
-```
-
-### Tests
-
-```bash
+# Rust unit & integration tests
 cargo test --manifest-path src-tauri/Cargo.toml
+
+# Python sidecar unit tests
+python -m unittest discover -s sidecar/tests -v
+
+# Playwright desktop E2E suite (against an installed build)
+python tests/e2e/test_app_e2e.py "<path-to-gamepilot-app.exe>" [optional-video.mp4]
 ```
-
-## Architecture
-
-GamePilot is a game-agnostic platform. The core handles hardware detection, process monitoring, optimization, and safety/rollback. Game modules (Minecraft, League, etc.) plug in with game-specific features.
-
-The **Clipper** module adds post-session clip detection, scoring, editing, and distribution. Detection runs in a Python sidecar (bundled as a native binary via PyInstaller) managed by the Tauri app. Scoring uses Decima for fast first-pass and Qwen3 via Ollama for rationale. The editor supports Quick Post, Recipe, and Full Timeline modes. Distribution goes through Postiz.
 
 ## License
 
-This project is not yet licensed. All rights reserved.
+All rights reserved.

@@ -18,15 +18,17 @@ import type { PlayerStats } from "@/types";
 interface GEPriceResult {
   item_id: number;
   name: string;
-  price: number;
-  high: number;
-  low: number;
+  description: string;
+  current_price: string;
+  icon: string;
+  members: boolean;
 }
 
 export function RuneScape() {
   const [username, setUsername] = useState("");
   const [game, setGame] = useState<"osrs" | "rs3">("osrs");
   const [stats, setStats] = useState<PlayerStats | null>(null);
+  const [statsGame, setStatsGame] = useState<"osrs" | "rs3">("osrs");
   const [lookingUp, setLookingUp] = useState(false);
 
   const [itemId, setItemId] = useState("");
@@ -37,11 +39,13 @@ export function RuneScape() {
     if (!username.trim()) return;
     setLookingUp(true);
     setStats(null);
+    const selectedGame = game;
     try {
       const result = await invoke<PlayerStats>("lookup_runescape_player", {
         username: username.trim(),
-        game,
+        game: selectedGame,
       });
+      setStatsGame(selectedGame);
       setStats(result);
     } catch (err) {
       toast.error(`Lookup failed: ${err}`);
@@ -127,7 +131,7 @@ export function RuneScape() {
             <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
               <CardTitle className="text-base">{stats.username}</CardTitle>
               <Badge variant="outline">
-                {game === "osrs" ? "Old School" : "RS3"}
+                {statsGame === "osrs" ? "Old School" : "RS3"}
               </Badge>
             </CardHeader>
             <CardContent>
@@ -198,8 +202,8 @@ export function RuneScape() {
               value={itemId}
               onChange={(e) => setItemId(e.target.value)}
               onKeyDown={(e) => e.key === "Enter" && lookupPrice()}
-              placeholder="Item ID..."
-              className="w-48 h-8 rounded-lg border border-border bg-background px-3 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
+              placeholder="Item ID (e.g. 4151 = Abyssal whip)"
+              className="w-64 h-8 rounded-lg border border-border bg-background px-3 text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring"
             />
             <Button
               onClick={lookupPrice}
@@ -210,20 +214,23 @@ export function RuneScape() {
           </div>
 
           {priceResult && (
-            <div className="rounded-lg border border-border p-4">
-              <h4 className="font-medium text-sm mb-2">{priceResult.name}</h4>
+            <div className="rounded-lg border border-border p-4 space-y-2">
+              <div className="flex items-center gap-2">
+                {priceResult.icon && (
+                  <img src={priceResult.icon} alt={priceResult.name} className="w-7 h-7 object-contain" />
+                )}
+                <h4 className="font-medium text-sm">{priceResult.name || `Item #${priceResult.item_id}`}</h4>
+                <Badge variant="outline" className="text-[11px] ml-auto">
+                  {priceResult.members ? "Members" : "Free-to-Play"}
+                </Badge>
+              </div>
+              {priceResult.description && (
+                <p className="text-xs text-muted-foreground">{priceResult.description}</p>
+              )}
               <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
-                <dt className="text-muted-foreground">Price</dt>
-                <dd className="font-mono">
-                  {priceResult.price.toLocaleString()} gp
-                </dd>
-                <dt className="text-muted-foreground">High</dt>
-                <dd className="font-mono">
-                  {priceResult.high.toLocaleString()} gp
-                </dd>
-                <dt className="text-muted-foreground">Low</dt>
-                <dd className="font-mono">
-                  {priceResult.low.toLocaleString()} gp
+                <dt className="text-muted-foreground">GE Guide Price</dt>
+                <dd className="font-mono font-semibold">
+                  {priceResult.current_price ? `${priceResult.current_price} gp` : "N/A"}
                 </dd>
               </dl>
             </div>

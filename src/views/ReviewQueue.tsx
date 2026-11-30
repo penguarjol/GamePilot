@@ -98,6 +98,10 @@ interface RationaleData {
   trending_fit: string;
   format_recommendation?: string;
   collection_theme?: string;
+  llm_model?: string;
+  skill_name?: string;
+  llm_prompt?: string;
+  llm_raw_output?: string;
 }
 
 function parseRationale(raw: string | null): RationaleData | null {
@@ -118,6 +122,7 @@ export function ReviewQueue() {
   const [signals, setSignals] = useState<Array<{ signal_type: string; signal_value: number }>>([]);
   const [viewMode, setViewMode] = useState<"original" | "ai">("original");
   const [generatingAiEdit, setGeneratingAiEdit] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
 
   const loadPending = useCallback(async () => {
     try {
@@ -187,8 +192,19 @@ export function ReviewQueue() {
 
     setFeedbackOpen(false);
     setFeedbackText("");
-    setCurrentIdx(i => Math.min(i + 1, Math.max(0, clips.length - 1)));
-  }, [clip, clips.length, feedbackOpen, feedbackText]);
+    setInspectorOpen(false);
+    if (action === "skip") {
+      // Allow advancing past the final clip so the user reaches "All clips reviewed"
+      setCurrentIdx(i => i + 1);
+    } else {
+      const reviewedId = clip.id;
+      setClips(prev => {
+        const remaining = prev.filter(c => c.id !== reviewedId);
+        setCurrentIdx(i => (remaining.length === 0 ? 0 : Math.min(i, remaining.length - 1)));
+        return remaining;
+      });
+    }
+  }, [clip, feedbackOpen, feedbackText]);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -479,7 +495,7 @@ export function ReviewQueue() {
                   </div>
                 )}
                 <Separator />
-                <div className="flex gap-2 items-center">
+                <div className="flex gap-2 items-center flex-wrap">
                   <Button
                     variant={clipFbState === "disagreed" ? "destructive" : "ghost"}
                     size="sm"
@@ -498,7 +514,41 @@ export function ReviewQueue() {
                   >
                     {clipFbState === "agreed" ? "Agreed" : "Agree"}
                   </Button>
+                  {(rationale.llm_prompt || rationale.llm_raw_output) && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="text-xs h-7 ml-auto"
+                      onClick={() => setInspectorOpen(o => !o)}
+                    >
+                      {inspectorOpen ? "Hide AI I/O" : "Inspect AI I/O"}
+                    </Button>
+                  )}
                 </div>
+                {inspectorOpen && (rationale.llm_prompt || rationale.llm_raw_output) && (
+                  <div className="space-y-2 pt-2 border-t border-border/60">
+                    <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+                      <span>Model: <strong className="text-foreground">{rationale.llm_model ?? "qwen3:8b"}</strong></span>
+                      <span>Skill: <strong className="text-foreground">{rationale.skill_name ?? "Default Gaming"}</strong></span>
+                    </div>
+                    {rationale.llm_prompt && (
+                      <div>
+                        <p className="text-[11px] font-medium mb-1">Prompt Sent to LLM</p>
+                        <pre className="text-[10px] font-mono bg-muted rounded p-2 max-h-36 overflow-auto whitespace-pre-wrap break-words">
+                          {rationale.llm_prompt}
+                        </pre>
+                      </div>
+                    )}
+                    {rationale.llm_raw_output && (
+                      <div>
+                        <p className="text-[11px] font-medium mb-1">Raw LLM JSON Output</p>
+                        <pre className="text-[10px] font-mono bg-muted rounded p-2 max-h-36 overflow-auto whitespace-pre-wrap break-words">
+                          {rationale.llm_raw_output}
+                        </pre>
+                      </div>
+                    )}
+                  </div>
+                )}
                 {feedbackOpen && (
                   <div className="space-y-2 pt-1">
                     <textarea
@@ -525,7 +575,7 @@ export function ReviewQueue() {
                 <CardTitle className="text-xs">Clip Feedback</CardTitle>
               </CardHeader>
               <CardContent className="px-3 pb-3 space-y-2 text-xs">
-                <div className="flex gap-2 items-center">
+                <div className="flex gap-2 items-center flex-wrap">
                   <Button
                     variant={clipFbState === "disagreed" ? "destructive" : "ghost"}
                     size="sm"

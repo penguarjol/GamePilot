@@ -47,13 +47,15 @@ class DetectRequest(BaseModel):
     game_id: Optional[str] = None
     signals: list[str] = Field(
         default=["audio", "scene", "whisper"],
-        description="Which detection signals to run: audio, scene, whisper, yolo, ocr, vlm",
+        description="Which detection signals to run: audio, scene, whisper, yolo, ocr",
     )
     frame_skip: int = Field(default=10, ge=1, le=100)
     ollama_url: Optional[str] = None
     ollama_model: str = "qwen3:8b"
     clip_output_dir: Optional[str] = None
     feedback_context: Optional[dict] = None
+    skill_name: Optional[str] = None
+    skill_prompt: Optional[str] = None
 
 
 class DetectResponse(BaseModel):
@@ -81,6 +83,7 @@ class ProcessRequest(BaseModel):
     zoom_peak_s: Optional[float] = None
     playback_speed: float = 1.0
     track_volumes: Optional[list[dict]] = None
+    overlays: Optional[list[dict]] = None
     normalize_audio: bool = False
     codec: str = "h264"
     quality: str = "original"
@@ -157,6 +160,8 @@ async def detect(req: DetectRequest):
         ollama_model=req.ollama_model,
         clip_output_dir=req.clip_output_dir,
         feedback_context=req.feedback_context,
+        skill_name=req.skill_name,
+        skill_prompt=req.skill_prompt,
     )
     result["processing_time_s"] = round(time.time() - t0, 3)
     return DetectResponse(**result)
@@ -232,6 +237,8 @@ async def detect_start(req: DetectRequest):
                 ollama_model=req.ollama_model,
                 clip_output_dir=req.clip_output_dir,
                 feedback_context=req.feedback_context,
+                skill_name=req.skill_name,
+                skill_prompt=req.skill_prompt,
                 progress_cb=_progress_cb,
                 cancel_event=cancel_event,
             )
@@ -322,10 +329,31 @@ async def process_clip(req: ProcessRequest):
         zoom_peak_s=req.zoom_peak_s,
         playback_speed=req.playback_speed,
         track_volumes=req.track_volumes,
+        overlays=req.overlays,
         codec=req.codec,
         quality=req.quality,
     )
     return ProcessResponse(**result)
+
+
+class CleanupRequest(BaseModel):
+    ollama_url: Optional[str] = "http://localhost:11434"
+
+
+@app.post("/cleanup", dependencies=[Depends(verify_token)])
+async def cleanup_resources(req: Optional[CleanupRequest] = None):
+    import asyncio
+    from detection.whisper_detect import unload_whisper_model
+    from detection.llm_scorer import unload_ollama_model
+
+    whisper_freed = await asyncio.to_thread(unload_whisper_model)
+    ollama_url = (req.ollama_url if req and req.ollama_url else "http://localhost:11434")
+    ollama_unloaded = await asyncio.to_thread(unload_ollama_model, ollama_url, None)
+    return {
+        "status": "cleaned",
+        "whisper_freed": whisper_freed,
+        "ollama_unloaded": ollama_unloaded,
+    }
 
 
 class AudioTracksRequest(BaseModel):
@@ -375,6 +403,7 @@ async def render_preview_endpoint(req: ProcessRequest):
         zoom_peak_s=req.zoom_peak_s,
         playback_speed=req.playback_speed,
         track_volumes=req.track_volumes,
+        overlays=req.overlays,
         normalize_audio=req.normalize_audio,
         codec="h264",
         quality=req.quality,

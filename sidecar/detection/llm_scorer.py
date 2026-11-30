@@ -73,20 +73,67 @@ def _format_feedback_block(feedback_context: Optional[dict]) -> str:
     return ("\n" + "\n".join(lines) + "\n") if lines else ""
 
 
+def unload_ollama_model(ollama_url: str, model_name: Optional[str] = None) -> list[str]:
+    """Tell Ollama to immediately unload model(s) from RAM/VRAM (keep_alive=0)."""
+    base = ollama_url.rstrip("/")
+    targets: list[str] = []
+    if model_name:
+        targets.append(model_name)
+    else:
+        try:
+            with urllib.request.urlopen(f"{base}/api/ps", timeout=2.5) as resp:
+                ps = json.loads(resp.read().decode("utf-8"))
+            for m in ps.get("models", []):
+                name = m.get("name") or m.get("model")
+                if name:
+                    targets.append(name)
+        except Exception:
+            pass
+
+    unloaded: list[str] = []
+    for name in targets:
+        try:
+            payload = json.dumps({
+                "model": name,
+                "messages": [],
+                "keep_alive": 0,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/api/chat",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                resp.read()
+            unloaded.append(name)
+        except Exception:
+            continue
+    return unloaded
+
+
 def _score_single_clip_ollama(
     ollama_url: str,
     model_name: str,
     clip: dict,
     game_label: str,
     feedback_block: str,
+    skill_name: Optional[str] = None,
+    skill_prompt: Optional[str] = None,
     timeout_s: int = 45,
-) -> Optional[dict]:
+) -> tuple[Optional[dict], str, str]:
     base = ollama_url.rstrip("/")
     dur_s = round(clip.get("duration_ms", 10000) / 1000.0, 1)
     start_s = int(clip.get("start_time_ms", 0) // 1000)
     ts_str = f"{start_s // 60:02d}:{start_s % 60:02d}"
     transcript = (clip.get("transcript") or "").strip()
     signal_summary = clip.get("signal_summary") or clip.get("signal") or "audio/video highlight"
+    skill_block = ""
+    if skill_prompt and skill_prompt.strip():
+        skill_block = (
+            f"\nACTIVE PROCESSING SKILL ({skill_name or 'Custom Skill'}):\n"
+            f"{skill_prompt.strip()[:1600]}\n"
+        )
 
     prompt = (
         f"You are a strict, seasoned gaming clip editor grading a candidate clip from {game_label}.\n"
@@ -96,6 +143,7 @@ def _score_single_clip_ollama(
         "- 72-87: Solid clip with clear entertainment or mechanical value.\n"
         "- 50-71: Situational moment (frustration, quick laugh, brief skirmish) that is weak alone and belongs in a themed COMPILATION or MONTAGE.\n"
         "- 0-49: Filler / unwatchable / skip.\n"
+        f"{skill_block}"
         f"{feedback_block}\n"
         f"Clip timestamp: {ts_str} ({dur_s}s duration)\n"
         f"Measured signals: {signal_summary}\n"
@@ -131,6 +179,7 @@ def _score_single_clip_ollama(
         "stream": False,
         "think": False,
         "format": "json",
+        "keep_alive": "2m",
         "options": {
             "temperature": 0.25,
             "num_predict": 600,
@@ -148,11 +197,11 @@ def _score_single_clip_ollama(
 
     content = raw.get("message", {}).get("content", "")
     if not content:
-        return None
+        return None, prompt, ""
     parsed = json.loads(content)
     if not isinstance(parsed, dict):
-        return None
-    return parsed
+        return None, prompt, content
+    return parsed, prompt, content
 
 
 def score_clips_with_ollama(
@@ -163,8 +212,13 @@ def score_clips_with_ollama(
     feedback_context: Optional[dict] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    skill_name: Optional[str] = None,
+    skill_prompt: Optional[str] = None,
 ) -> tuple[list[dict], bool]:
-    """Enrich merged clips with calibrated Qwen3 scores, standalone/compilation tags, rationale, and edit plan."""
+    """Enrich merged clips with calibrated Qwen3 scores, standalone/compilation tags, rationale, and edit plan.
+
+    Immediately unloads the model from Ollama (keep_alive=0) when scoring finishes so RAM/VRAM is freed.
+    """
     if not clips:
         return clips, False
 
@@ -179,87 +233,101 @@ def score_clips_with_ollama(
     scored_count = 0
     total = len(clips)
 
-    for idx, clip in enumerate(clips):
-        if cancel_event and cancel_event.is_set():
-            raise InterruptedError("Cancelled by user")
+    try:
+        for idx, clip in enumerate(clips):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Cancelled by user")
 
-        if progress_cb:
-            progress_cb(
-                idx / max(1, total),
-                f"Scoring clip {idx + 1} / {total} with {model_name}...",
-            )
+            if progress_cb:
+                progress_cb(
+                    idx / max(1, total),
+                    f"Scoring clip {idx + 1} / {total} with {model_name}...",
+                )
 
-        try:
-            call_timeout = 95 if idx == 0 else 45
             try:
-                llm = _score_single_clip_ollama(ollama_url, model_name, clip, game_label, feedback_block, timeout_s=call_timeout)
+                call_timeout = 95 if idx == 0 else 45
+                try:
+                    llm, sent_prompt, raw_output = _score_single_clip_ollama(
+                        ollama_url, model_name, clip, game_label, feedback_block,
+                        skill_name=skill_name, skill_prompt=skill_prompt, timeout_s=call_timeout,
+                    )
+                except Exception:
+                    # Retry once on transient cold-load timeout or malformed JSON
+                    llm, sent_prompt, raw_output = _score_single_clip_ollama(
+                        ollama_url, model_name, clip, game_label, feedback_block,
+                        skill_name=skill_name, skill_prompt=skill_prompt, timeout_s=60,
+                    )
+                if not llm:
+                    continue
+
+                base_moods = clip.get("mood_scores") or {"skill": 45, "funny": 45, "montage": 45, "viral": 45}
+                blended_moods: dict[str, int] = {}
+                for key in ("skill", "funny", "montage", "viral"):
+                    llm_val = _clamp_score(llm.get(key), base_moods[key])
+                    blended_moods[key] = int(round(0.60 * llm_val + 0.40 * base_moods[key]))
+
+                fmt_rec = str(llm.get("format_recommendation") or clip.get("format_recommendation") or "compilation").lower().strip()
+                if fmt_rec not in ("standalone", "montage", "compilation", "skip"):
+                    fmt_rec = "standalone" if max(blended_moods.values()) >= 75 else "compilation"
+
+                # Prevent montage/compilation/skip clips from being over-scored as 90+ standalone viral
+                if fmt_rec in ("compilation", "montage"):
+                    blended_moods["viral"] = min(blended_moods["viral"], 74)
+                elif fmt_rec == "skip":
+                    for k in blended_moods:
+                        blended_moods[k] = min(blended_moods[k], 48)
+
+                theme = str(llm.get("collection_theme") or clip.get("collection_theme") or "").strip()[:48]
+                clip["format_recommendation"] = fmt_rec
+                clip["collection_theme"] = theme or None
+
+                title = str(llm.get("title") or "").strip().strip('"')
+                if 2 <= len(title) <= 90:
+                    clip["title"] = title
+                    clip["label"] = title
+
+                clip["mood_scores"] = blended_moods
+                clip["composite_score"] = float(max(blended_moods.values()))
+                clip["scored_by"] = model_name
+
+                raw_plan = llm.get("edit_plan")
+                edit_plan = raw_plan if isinstance(raw_plan, dict) else {}
+                normalized_plan = {
+                    "captions_on": bool(edit_plan.get("captions_on", bool(clip.get("transcript")))),
+                    "caption_style": str(edit_plan.get("caption_style") or "bold") if str(edit_plan.get("caption_style") or "bold") in ("bold", "bar", "karaoke", "hormozi") else "bold",
+                    "transition": str(edit_plan.get("transition") or "fade") if str(edit_plan.get("transition") or "fade") in ("cut", "fade", "zoom", "glitch", "wipe") else "fade",
+                    "zoom_peak": bool(edit_plan.get("zoom_peak", True)),
+                    "vertical_crop": bool(edit_plan.get("vertical_crop", False)),
+                    "voice_mod": str(edit_plan.get("voice_mod") or "none") if str(edit_plan.get("voice_mod") or "none") in ("none", "deep", "chipmunk", "echo", "reverb", "slowmo") else "none",
+                }
+                clip["edit_plan"] = normalized_plan
+
+                mood_fit_raw = llm.get("mood_fit")
+                mood_fit = mood_fit_raw if isinstance(mood_fit_raw, dict) else {}
+                rationale_obj = {
+                    "what_happened": str(llm.get("what_happened") or "").strip(),
+                    "why_scored": str(llm.get("why_scored") or "").strip(),
+                    "mood_fit": {
+                        k: str(mood_fit.get(k, "")).strip()
+                        for k in ("skill", "funny", "montage", "viral")
+                    },
+                    "edit_suggestion": str(llm.get("edit_suggestion") or "").strip(),
+                    "trending_fit": str(llm.get("trending_fit") or "").strip(),
+                    "format_recommendation": fmt_rec,
+                    "collection_theme": theme,
+                    "edit_plan": normalized_plan,
+                    "llm_model": model_name,
+                    "skill_name": skill_name or "Default Gaming",
+                    "llm_prompt": sent_prompt,
+                    "llm_raw_output": raw_output,
+                }
+                clip["rationale"] = json.dumps(rationale_obj)
+                scored_count += 1
             except Exception:
-                # Retry once on transient cold-load timeout or malformed JSON
-                llm = _score_single_clip_ollama(ollama_url, model_name, clip, game_label, feedback_block, timeout_s=60)
-            if not llm:
                 continue
-
-            base_moods = clip.get("mood_scores") or {"skill": 45, "funny": 45, "montage": 45, "viral": 45}
-            blended_moods: dict[str, int] = {}
-            for key in ("skill", "funny", "montage", "viral"):
-                llm_val = _clamp_score(llm.get(key), base_moods[key])
-                blended_moods[key] = int(round(0.60 * llm_val + 0.40 * base_moods[key]))
-
-            fmt_rec = str(llm.get("format_recommendation") or clip.get("format_recommendation") or "compilation").lower().strip()
-            if fmt_rec not in ("standalone", "montage", "compilation", "skip"):
-                fmt_rec = "standalone" if max(blended_moods.values()) >= 75 else "compilation"
-
-            # Prevent montage/compilation/skip clips from being over-scored as 90+ standalone viral
-            if fmt_rec in ("compilation", "montage"):
-                blended_moods["viral"] = min(blended_moods["viral"], 74)
-            elif fmt_rec == "skip":
-                for k in blended_moods:
-                    blended_moods[k] = min(blended_moods[k], 48)
-
-            theme = str(llm.get("collection_theme") or clip.get("collection_theme") or "").strip()[:48]
-            clip["format_recommendation"] = fmt_rec
-            clip["collection_theme"] = theme or None
-
-            title = str(llm.get("title") or "").strip().strip('"')
-            if 2 <= len(title) <= 90:
-                clip["title"] = title
-                clip["label"] = title
-
-            clip["mood_scores"] = blended_moods
-            clip["composite_score"] = float(max(blended_moods.values()))
-            clip["scored_by"] = model_name
-
-            raw_plan = llm.get("edit_plan")
-            edit_plan = raw_plan if isinstance(raw_plan, dict) else {}
-            normalized_plan = {
-                "captions_on": bool(edit_plan.get("captions_on", bool(clip.get("transcript")))),
-                "caption_style": str(edit_plan.get("caption_style") or "bold") if str(edit_plan.get("caption_style") or "bold") in ("bold", "bar", "karaoke", "hormozi") else "bold",
-                "transition": str(edit_plan.get("transition") or "fade") if str(edit_plan.get("transition") or "fade") in ("cut", "fade", "zoom", "glitch", "wipe") else "fade",
-                "zoom_peak": bool(edit_plan.get("zoom_peak", True)),
-                "vertical_crop": bool(edit_plan.get("vertical_crop", False)),
-                "voice_mod": str(edit_plan.get("voice_mod") or "none") if str(edit_plan.get("voice_mod") or "none") in ("none", "deep", "chipmunk", "echo", "reverb", "slowmo") else "none",
-            }
-            clip["edit_plan"] = normalized_plan
-
-            mood_fit_raw = llm.get("mood_fit")
-            mood_fit = mood_fit_raw if isinstance(mood_fit_raw, dict) else {}
-            rationale_obj = {
-                "what_happened": str(llm.get("what_happened") or "").strip(),
-                "why_scored": str(llm.get("why_scored") or "").strip(),
-                "mood_fit": {
-                    k: str(mood_fit.get(k, "")).strip()
-                    for k in ("skill", "funny", "montage", "viral")
-                },
-                "edit_suggestion": str(llm.get("edit_suggestion") or "").strip(),
-                "trending_fit": str(llm.get("trending_fit") or "").strip(),
-                "format_recommendation": fmt_rec,
-                "collection_theme": theme,
-                "edit_plan": normalized_plan,
-            }
-            clip["rationale"] = json.dumps(rationale_obj)
-            scored_count += 1
-        except Exception:
-            continue
+    finally:
+        # Always release Ollama's llama-server model memory as soon as batch scoring finishes
+        unload_ollama_model(ollama_url, model_name)
 
     clips.sort(key=lambda c: (c.get("composite_score", 0.0), c.get("confidence", 0.0)), reverse=True)
     if progress_cb:

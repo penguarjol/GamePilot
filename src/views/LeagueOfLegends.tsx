@@ -83,8 +83,44 @@ export function LeagueOfLegends() {
 
   const fetchLiveData = async () => {
     try {
-      const data = await invoke<LiveGameData>("get_league_live_data");
-      setLiveData(data);
+      const raw = await invoke<Record<string, unknown>>("get_league_live_data");
+      // Normalize Riot Live Client API payload (allPlayers / gameData / events.Events)
+      const gameData = (raw?.gameData as Record<string, unknown> | undefined) ?? {};
+      const rawPlayers = Array.isArray(raw?.players)
+        ? (raw.players as LivePlayer[])
+        : Array.isArray(raw?.allPlayers)
+          ? (raw.allPlayers as Array<Record<string, unknown>>).map((p) => {
+              const scores = (p.scores as Record<string, number> | undefined) ?? {};
+              return {
+                summoner_name: String(p.riotIdGameName || p.summonerName || "Unknown"),
+                champion: String(p.championName || "Unknown"),
+                team: String(p.team || "ORDER"),
+                level: Number(p.level ?? 1),
+                kills: Number(scores.kills ?? 0),
+                deaths: Number(scores.deaths ?? 0),
+                assists: Number(scores.assists ?? 0),
+                cs: Number(scores.creepScore ?? 0),
+              };
+            })
+          : [];
+      const rawEventsObj = raw?.events as Record<string, unknown> | GameEvent[] | undefined;
+      const rawEvents = Array.isArray(rawEventsObj)
+        ? rawEventsObj
+        : Array.isArray(rawEventsObj?.Events)
+          ? (rawEventsObj.Events as Array<Record<string, unknown>>).map((ev) => ({
+              timestamp: Math.round(Number(ev.EventTime ?? 0)),
+              event_type: String(ev.EventName ?? "Event"),
+              description: [ev.KillerName, ev.VictimName, ev.TurretKilled, ev.DragonType]
+                .filter(Boolean)
+                .join(" -> ") || String(ev.EventName ?? ""),
+            }))
+          : [];
+      setLiveData({
+        game_mode: String(raw?.game_mode ?? gameData.gameMode ?? "CLASSIC"),
+        game_time: Math.round(Number(raw?.game_time ?? gameData.gameTime ?? 0)),
+        players: rawPlayers,
+        events: rawEvents,
+      });
     } catch (err) {
       toast.error(`Failed to fetch live data: ${err}`);
       setPolling(false);

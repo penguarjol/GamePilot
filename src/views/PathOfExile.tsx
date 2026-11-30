@@ -14,7 +14,7 @@ import {
 } from "@/components/ui/table";
 import type { CurrencyPrice } from "@/types";
 
-const LEAGUES = ["Standard", "Settlers of Kalguur", "Hardcore", "SSF Standard"];
+const LEAGUES = ["Standard", "Hardcore", "SSF Standard", "Hardcore SSF"];
 
 type SortKey = "name" | "chaos_equivalent" | "change_percent";
 type SortDir = "asc" | "desc";

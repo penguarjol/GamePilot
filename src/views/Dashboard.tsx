@@ -47,12 +47,16 @@ export function Dashboard() {
   useEffect(() => {
     const sessionPoller = setInterval(async () => {
       try {
-        await invoke("auto_detect_and_manage_session");
+        const res = await invoke<{ action?: string }>("auto_detect_and_manage_session");
+        if (res?.action === "session_started" || res?.action === "session_ended") {
+          sessions.execute();
+        }
       } catch {
         /* polling failure is non-fatal */
       }
     }, 10000);
     return () => clearInterval(sessionPoller);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   const runDiagnostics = async () => {
@@ -81,7 +85,11 @@ export function Dashboard() {
       <div className="flex items-center justify-between">
         <h1 className="text-2xl font-bold tracking-tight">Dashboard</h1>
         <div className="flex items-center gap-2">
-          <Button onClick={() => invoke("toggle_overlay")} variant="outline" size="sm">
+          <Button
+            onClick={() => invoke("toggle_overlay").catch(() => {})}
+            variant="outline"
+            size="sm"
+          >
             Toggle Overlay
           </Button>
           <Button onClick={runDiagnostics} disabled={hw.loading || procs.loading}>
@@ -299,7 +307,7 @@ export function Dashboard() {
             <CardTitle>Games</CardTitle>
             {discoveredGames.data && (
               <Badge variant="secondary">
-                {discoveredGames.data.length} detected
+                {discoveredGames.data.filter((g) => g.installed && g.id !== "steam").length} installed
               </Badge>
             )}
           </CardHeader>
@@ -312,14 +320,18 @@ export function Dashboard() {
             ) : discoveredGames.data && discoveredGames.data.length > 0 ? (
               <div className="space-y-3">
                 <ul className="space-y-2">
-                  {discoveredGames.data.slice(0, 4).map((g) => (
-                    <li key={g.id} className="flex items-center justify-between text-sm">
-                      <span className="font-medium">{g.name}</span>
-                      <Badge variant={g.installed ? "default" : "outline"}>
-                        {g.installed ? "Installed" : "Not Found"}
-                      </Badge>
-                    </li>
-                  ))}
+                  {[...discoveredGames.data]
+                    .filter((g) => g.id !== "steam")
+                    .sort((a, b) => Number(b.installed) - Number(a.installed))
+                    .slice(0, 4)
+                    .map((g) => (
+                      <li key={g.id} className="flex items-center justify-between text-sm">
+                        <span className="font-medium">{g.name}</span>
+                        <Badge variant={g.installed ? "default" : "outline"}>
+                          {g.installed ? "Installed" : "Not Found"}
+                        </Badge>
+                      </li>
+                    ))}
                 </ul>
                 <Button
                   variant="outline"

@@ -284,6 +284,72 @@ def extract_preview_clip_h264(
     raise RuntimeError(f"Failed to extract H.264 preview clip: {last_err}")
 
 
+def _resolve_overlay_media(overlays: Optional[list[dict]], tmp_files: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Download/resolve GIF image overlays and SFX/audio track overlays into local paths."""
+    import urllib.request
+
+    gif_paths: list[Path] = []
+    audio_paths: list[Path] = []
+    if not overlays:
+        return gif_paths, audio_paths
+
+    sfx_dir: Optional[Path] = None
+    try:
+        from runtime import resource_dir
+        sfx_dir = resource_dir() / "sfx"
+    except Exception:
+        sfx_dir = Path(__file__).resolve().parent.parent / "sfx"
+
+    for item in overlays[:6]:
+        if not isinstance(item, dict):
+            continue
+        otype = str(item.get("type") or "").lower()
+        if otype in ("gif", "sticker"):
+            url = str(item.get("url") or "").strip()
+            if not url:
+                continue
+            if url.startswith("http://") or url.startswith("https://"):
+                try:
+                    ext = ".gif" if ".gif" in url.lower() else ".webp"
+                    tmp = Path(tempfile.mktemp(suffix=ext, prefix="gp_ov_"))
+                    req = urllib.request.Request(url, headers={"User-Agent": "GamePilot/3.4"})
+                    with urllib.request.urlopen(req, timeout=10) as r:
+                        tmp.write_bytes(r.read())
+                    if tmp.stat().st_size > 200:
+                        tmp_files.append(tmp)
+                        gif_paths.append(tmp)
+                except Exception:
+                    continue
+            elif Path(url).exists():
+                gif_paths.append(Path(url))
+        elif otype == "sfx":
+            preset = str(item.get("preset_id") or "").strip()
+            if preset and sfx_dir:
+                for ext in (".wav", ".mp3", ".ogg"):
+                    cand = sfx_dir / f"{preset}{ext}"
+                    if cand.exists():
+                        audio_paths.append(cand)
+                        break
+        elif otype == "audio":
+            local_p = str(item.get("path") or "").strip()
+            url = str(item.get("url") or "").strip()
+            if local_p and Path(local_p).exists():
+                audio_paths.append(Path(local_p))
+            elif url.startswith("http://") or url.startswith("https://"):
+                try:
+                    tmp = Path(tempfile.mktemp(suffix=".mp3", prefix="gp_aud_"))
+                    req = urllib.request.Request(url, headers={"User-Agent": "GamePilot/3.4"})
+                    with urllib.request.urlopen(req, timeout=12) as r:
+                        tmp.write_bytes(r.read())
+                    if tmp.stat().st_size > 500:
+                        tmp_files.append(tmp)
+                        audio_paths.append(tmp)
+                except Exception:
+                    continue
+
+    return gif_paths, audio_paths
+
+
 def render_clip_with_edits(
     video_path: str,
     start_ms: int,
@@ -299,12 +365,13 @@ def render_clip_with_edits(
     zoom_peak_s: Optional[float] = None,
     playback_speed: float = 1.0,
     track_volumes: Optional[list[dict]] = None,
+    overlays: Optional[list[dict]] = None,
     normalize_audio: bool = False,
     codec: str = "h264",
     quality: str = "original",
     cancel_event: Optional[threading.Event] = None,
 ) -> dict:
-    """Render a clip with full real-time editor / AI-edit settings into playable H.264 or HEVC."""
+    """Render a clip with full real-time editor / AI-edit settings (including GIF & SFX overlays) into playable H.264/HEVC."""
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     start_s = max(0.0, start_ms / 1000.0)
@@ -313,8 +380,11 @@ def render_clip_with_edits(
     vf_parts: list[str] = []
     af_parts: list[str] = []
     ass_tmp: Optional[Path] = None
+    overlay_tmp_files: list[Path] = []
 
     try:
+        gif_paths, extra_audio_paths = _resolve_overlay_media(overlays, overlay_tmp_files)
+
         # 1. Vertical 9:16 crop with pan control (crop_x in 0.0..1.0)
         if vertical_crop:
             cx = max(0.0, min(1.0, float(crop_x)))
@@ -376,7 +446,7 @@ def render_clip_with_edits(
         if normalize_audio:
             af_parts.append("dynaudnorm=f=150:g=15:p=0.92:m=6.0")
 
-        # 9. Multi-track audio mixing via filter_complex when track_volumes specified
+        # 9. Multi-track audio mixing & overlays via filter_complex
         active_tracks = [
             t for t in (track_volumes or [])
             if not t.get("muted", False) and float(t.get("volume", 1.0)) > 0.001
@@ -385,41 +455,83 @@ def render_clip_with_edits(
         valid_tracks = [t for t in active_tracks if 0 <= int(t.get("index", 0)) < len(avail_streams)]
 
         use_multi_mix = len(valid_tracks) >= 1 and len(avail_streams) >= 1 and bool(track_volumes)
+        use_filter_complex = use_multi_mix or bool(gif_paths) or bool(extra_audio_paths)
 
         last_err: Optional[Exception] = None
         for enc_args in _video_encoder_candidates(codec, high_quality=True):
             cmd = [
                 "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
                 "-ss", f"{start_s:.3f}",
-                "-i", video_path,
                 "-t", f"{duration_s:.3f}",
+                "-i", video_path,
             ]
 
-            if use_multi_mix:
+            if use_filter_complex:
                 fc_lines: list[str] = []
+                next_input_idx = 1
+
+                # Add GIF overlay inputs (looped so short GIFs play cleanly over the clip)
+                gif_input_indices: list[int] = []
+                for gp in gif_paths[:2]:
+                    cmd.extend(["-ignore_loop", "0", "-i", str(gp)])
+                    gif_input_indices.append(next_input_idx)
+                    next_input_idx += 1
+
+                # Add SFX / audio overlay inputs
+                extra_audio_indices: list[int] = []
+                for ap in extra_audio_paths[:2]:
+                    cmd.extend(["-i", str(ap)])
+                    extra_audio_indices.append(next_input_idx)
+                    next_input_idx += 1
+
+                # Video chain
+                if vf_parts:
+                    fc_lines.append(f"[0:v:0]{','.join(vf_parts)}[vbase]")
+                    cur_v = "[vbase]"
+                else:
+                    cur_v = "[0:v:0]"
+
+                for g_pos, g_idx in enumerate(gif_input_indices):
+                    fc_lines.append(f"[{g_idx}:v]scale=220:-1[gif{g_pos}]")
+                    y_off = 24 + g_pos * 180
+                    out_v = f"[vov{g_pos}]"
+                    fc_lines.append(f"{cur_v}[gif{g_pos}]overlay=W-w-24:{y_off}:shortest=1{out_v}")
+                    cur_v = out_v
+
+                video_map = "0:v:0" if cur_v == "[0:v:0]" else cur_v
+
+                # Audio chain
                 mix_inputs: list[str] = []
-                for pos, tr in enumerate(valid_tracks):
-                    idx = int(tr["index"])
-                    vol = max(0.0, min(4.0, float(tr.get("volume", 1.0))))
-                    fc_lines.append(f"[0:a:{idx}]volume={vol:.3f}[a{pos}]")
-                    mix_inputs.append(f"[a{pos}]")
+                if use_multi_mix:
+                    for pos, tr in enumerate(valid_tracks):
+                        idx = int(tr["index"])
+                        vol = max(0.0, min(4.0, float(tr.get("volume", 1.0))))
+                        fc_lines.append(f"[0:a:{idx}]volume={vol:.3f}[a{pos}]")
+                        mix_inputs.append(f"[a{pos}]")
+                elif avail_streams:
+                    fc_lines.append("[0:a:0]anull[a0]")
+                    mix_inputs.append("[a0]")
+
+                for e_pos, e_idx in enumerate(extra_audio_indices):
+                    fc_lines.append(f"[{e_idx}:a]volume=0.55[ea{e_pos}]")
+                    mix_inputs.append(f"[ea{e_pos}]")
+
+                audio_map: Optional[str] = None
                 if len(mix_inputs) > 1:
                     fc_lines.append(
-                        f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=longest:normalize=0[amix]"
+                        f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[amix]"
                     )
-                    audio_label = "[amix]"
-                else:
-                    audio_label = mix_inputs[0]
-                if af_parts:
-                    fc_lines.append(f"{audio_label}{','.join(af_parts)}[aout]")
-                    audio_label = "[aout]"
-                if vf_parts:
-                    fc_lines.append(f"[0:v:0]{','.join(vf_parts)}[vout]")
-                    video_map = "[vout]"
-                else:
-                    video_map = "0:v:0"
+                    audio_map = "[amix]"
+                elif len(mix_inputs) == 1:
+                    audio_map = mix_inputs[0]
 
-                cmd.extend(["-filter_complex", ";".join(fc_lines), "-map", video_map, "-map", audio_label])
+                if audio_map and af_parts:
+                    fc_lines.append(f"{audio_map}{','.join(af_parts)}[aout]")
+                    audio_map = "[aout]"
+
+                cmd.extend(["-filter_complex", ";".join(fc_lines), "-map", video_map])
+                if audio_map:
+                    cmd.extend(["-map", audio_map])
             else:
                 cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
                 if vf_parts:
@@ -448,6 +560,8 @@ def render_clip_with_edits(
     finally:
         if ass_tmp is not None:
             ass_tmp.unlink(missing_ok=True)
+        for tf in overlay_tmp_files:
+            tf.unlink(missing_ok=True)
 
 
 async def extract_clip(
@@ -466,10 +580,11 @@ async def extract_clip(
     zoom_peak_s: Optional[float] = None,
     playback_speed: float = 1.0,
     track_volumes: Optional[list[dict]] = None,
+    overlays: Optional[list[dict]] = None,
     codec: str = "h264",
     quality: str = "original",
 ) -> dict:
-    """Extract/export a clip with optional effects, captions, and multi-track audio mix."""
+    """Extract/export a clip with optional effects, captions, overlays, and multi-track audio mix."""
     src = Path(video_path)
     target = output_path or str(src.parent / f"{src.stem}_clip_{start_ms}_{end_ms}.{fmt}")
     return await asyncio.to_thread(
@@ -488,6 +603,7 @@ async def extract_clip(
         zoom_peak_s=zoom_peak_s,
         playback_speed=playback_speed,
         track_volumes=track_volumes,
+        overlays=overlays,
         codec=codec,
         quality=quality,
     )

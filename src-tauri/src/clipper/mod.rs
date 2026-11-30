@@ -5,6 +5,7 @@ pub mod pipeline;
 pub mod recorder;
 pub mod scoring;
 pub mod sidecar;
+pub mod skills;
 pub mod teaching;
 pub mod trending;
 pub mod watcher;

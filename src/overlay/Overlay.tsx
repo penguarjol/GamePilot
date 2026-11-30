@@ -88,7 +88,10 @@ export function Overlay() {
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span style={{ fontWeight: 600, color: "#00d4aa" }}>GamePilot</span>
           <button
-            onClick={() => setVisible(false)}
+            onClick={() => {
+              setVisible(false);
+              invoke("hide_overlay").catch(() => {});
+            }}
             style={{
               background: "none",
               border: "none",

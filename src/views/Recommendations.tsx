@@ -100,6 +100,7 @@ export function Recommendations() {
     if (filterStatus === "all") return true;
     const s = getRecStatus(r.id);
     if (filterStatus === "ignored") return s === "ignored_once" || s === "ignored_always";
+    if (filterStatus === "applied") return s === "applied" || s === "accepted";
     return s === filterStatus;
   });
 
@@ -234,7 +235,7 @@ export function Recommendations() {
               <span className="text-3xl mb-2">{"\u2691"}</span>
               <p className="text-sm">
                 {recommendations.length === 0
-                  ? "No recommendations yet. Add and analyze a Minecraft instance first."
+                  ? "No optimization recommendations yet. Run diagnostics or analyze an installed game instance first."
                   : "No recommendations match the current filter."}
               </p>
             </div>

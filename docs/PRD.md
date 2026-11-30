@@ -1,9 +1,9 @@
-# GamePilot Product Requirements Document
+# GamePilot Product Requirements Document (Historical v0.1 Baseline)
 
-**Status:** Proposed  
+**Status:** Historical (v0.1 Minecraft MVP Baseline — superseded by v3.x Multi-Game Intelligence + Local AI Auto Clipper; see `README.md` and `docs/STATUS.md` for current scope)
 **Date:** 2026-07-08  
-**Audience:** Cursor agent, implementation agents, product/architecture reviewers  
-**Source:** Requirements extracted from `README.md` conversation transcript
+**Audience:** Product and architecture reviewers  
+**Source:** Original requirements extracted from initial design conversation
 
 ## 1. Product Definition
 

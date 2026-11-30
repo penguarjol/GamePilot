@@ -44,7 +44,9 @@ struct CurrencyLine {
     currency_type_name: String,
     chaos_equivalent: f64,
     #[serde(default)]
-    receive_spot_moving_average: f64,
+    receive_spark_line: Option<Sparkline>,
+    #[serde(default)]
+    pay_spark_line: Option<Sparkline>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,7 +133,7 @@ fn candidate_paths(dir_name: &str) -> Vec<PathBuf> {
 pub async fn fetch_currency_prices(league: &str) -> Result<Vec<CurrencyPrice>, String> {
     let url = format!(
         "https://poe.ninja/api/data/currencyoverview?league={}&type=Currency",
-        league
+        urlencoding::encode(league)
     );
 
     let resp: CurrencyOverviewResponse = reqwest::get(&url)
@@ -144,10 +146,18 @@ pub async fn fetch_currency_prices(league: &str) -> Result<Vec<CurrencyPrice>, S
     let prices = resp
         .lines
         .into_iter()
-        .map(|line| CurrencyPrice {
-            name: line.currency_type_name,
-            chaos_equivalent: line.chaos_equivalent,
-            change_percent: line.receive_spot_moving_average,
+        .map(|line| {
+            let change = line
+                .receive_spark_line
+                .as_ref()
+                .or(line.pay_spark_line.as_ref())
+                .map(|s| s.total_change)
+                .unwrap_or(0.0);
+            CurrencyPrice {
+                name: line.currency_type_name,
+                chaos_equivalent: line.chaos_equivalent,
+                change_percent: change,
+            }
         })
         .collect();
 
@@ -157,7 +167,8 @@ pub async fn fetch_currency_prices(league: &str) -> Result<Vec<CurrencyPrice>, S
 pub async fn fetch_item_prices(league: &str, item_type: &str) -> Result<Vec<CurrencyPrice>, String> {
     let url = format!(
         "https://poe.ninja/api/data/itemoverview?league={}&type={}",
-        league, item_type
+        urlencoding::encode(league),
+        urlencoding::encode(item_type)
     );
 
     let resp: ItemOverviewResponse = reqwest::get(&url)

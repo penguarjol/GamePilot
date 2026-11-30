@@ -27,6 +27,36 @@ REACTION_WORDS = STRONG_REACTION_PHRASES | SUPPORT_REACTION_WORDS
 
 _WHISPER_MODEL = None
 _WHISPER_DEVICE = "cpu"
+_WHISPER_LOCK = threading.Lock()
+
+
+def unload_whisper_model() -> bool:
+    """Release cached Whisper model, run Python GC, and trim Windows process working set."""
+    import gc
+    import sys
+
+    global _WHISPER_MODEL, _WHISPER_DEVICE
+    released = False
+    with _WHISPER_LOCK:
+        if _WHISPER_MODEL is not None:
+            _WHISPER_MODEL = None
+            _WHISPER_DEVICE = "cpu"
+            released = True
+    gc.collect()
+    try:
+        import torch  # type: ignore
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.GetCurrentProcess()
+            ctypes.windll.kernel32.SetProcessWorkingSetSize(handle, -1, -1)
+        except Exception:
+            pass
+    return released
 
 
 def _fmt_time(seconds: float) -> str:

@@ -3,8 +3,8 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>GamePilot - Gaming Intelligence + Auto Clipper</title>
-  <meta name="description" content="GamePilot is a local-first Windows desktop app that optimizes your PC games and auto-clips your best moments. Detect highlights, score clips with local AI, edit with trending content, and auto-post to TikTok, YouTube Shorts, and more.">
+  <title>GamePilot - Local AI Auto Clipper + Multi-Game Intelligence</title>
+  <meta name="description" content="GamePilot is a local-first Windows desktop app that turns gameplay recordings into highlight clips with GPU Whisper and Ollama Qwen3, offers a real-time multi-track clip editor, and tracks PC game performance across your library.">
   <meta name="theme-color" content="#0f1419">
   <link rel="stylesheet" href="style.css">
 </head>
@@ -14,8 +14,8 @@
     <div class="container">
       <a href="#" class="nav-brand" aria-label="GamePilot home">Game<span>Pilot</span></a>
       <ul class="nav-links">
-        <li><a href="#clipper">Clipper</a></li>
-        <li><a href="#features">Features</a></li>
+        <li><a href="#clipper">Auto Clipper</a></li>
+        <li><a href="#features">Platform</a></li>
         <li><a href="#games">Games</a></li>
         <li><a href="#download">Download</a></li>
         <li><a href="https://github.com/penguarjol/GamePilot">GitHub</a></li>
@@ -26,80 +26,85 @@
   <section class="hero">
     <div class="container">
       <h1>Game<span>Pilot</span></h1>
-      <p class="tagline">Record. Detect. Score. Edit. Post.</p>
+      <p class="tagline">Watch Folders. Local AI Scoring. Multi-Track Editing.</p>
       <p class="description">
-        GamePilot sits alongside every game you play. It optimizes your
-        performance, auto-detects your best moments, scores them with
-        local AI, and posts them to social with one tap.
-        No cloud accounts. No subscriptions. Everything runs on your machine.
+        GamePilot sits alongside every game you play. Point it at your Medal, OBS,
+        or ShadowPlay folder to detect highlights on your NVIDIA GPU, grade them
+        transparently with local Ollama Qwen3 and editable Skill files, mix
+        multi-track Discord and mic audio in real time, and monitor PC performance
+        without subscriptions or cloud uploads.
       </p>
       <a href="#download" class="hero-cta">Download for Windows &#8595;</a>
-      <p class="hero-meta">Windows 10+ &middot; Open source &middot; Free &middot; v3.0.0</p>
+      <p class="hero-meta">Windows 10+ &middot; Open source &middot; Local-first &middot; Zero cloud lock-in</p>
     </div>
   </section>
 
   <section id="clipper">
     <div class="container">
-      <p class="section-label">New in v3.0</p>
-      <h2 class="section-title">Auto Clipper</h2>
+      <p class="section-label">Auto Clipper &amp; Editor</p>
+      <h2 class="section-title">From raw multi-game recordings to ready clips</h2>
       <p class="section-subtitle">
-        Your gaming highlights, on autopilot. Play your session, and
-        GamePilot does the rest: detection, scoring, editing, and posting.
+        Drop a file or point a recursive Watch Folder at your entire recording
+        library. GamePilot processes multiple videos in parallel, scores each
+        highlight with local AI, and frees RAM/VRAM automatically when done.
       </p>
 
       <div class="features-grid">
 
         <article class="feature-card feature-card--accent">
-          <h3>Multi-Signal Detection</h3>
+          <h3>GPU Highlight Detection</h3>
           <p>
-            Six detection signals analyze your recordings in parallel: audio
-            peaks, scene changes, speech transcription, YOLO game events, OCR
-            filtering, and VLM scene understanding. Works with any game.
+            Combines audio peak analysis, NVDEC scene-change detection,
+            CUDA-accelerated Whisper large-v3 speech transcription, and visual
+            gameplay motion scoring across any PC game.
           </p>
         </article>
 
         <article class="feature-card feature-card--accent">
-          <h3>Local AI Scoring</h3>
+          <h3>Transparent Local AI Scoring</h3>
           <p>
-            Decima scores every clip candidate in 20ms on your CPU. Uncertain
-            clips escalate to Qwen3 for deeper analysis and a written rationale
-            explaining why the clip scored the way it did. Zero cloud, zero cost.
+            Local Ollama (Qwen3) grades clips across Skill, Funny, Montage, and
+            Viral moods, separates Standalone bangers from themed Compilations,
+            learns from your Agree/Disagree feedback, and exposes the exact LLM
+            prompt and raw JSON output.
           </p>
         </article>
 
         <article class="feature-card feature-card--accent">
-          <h3>Mood Profiles</h3>
+          <h3>Editable AI Skill Files</h3>
           <p>
-            Score the same clip differently depending on your intent. Skill mode
-            finds mechanical plays. Funny mode finds reactions. Montage mode
-            finds rhythm. Viral mode finds hooks. Switch profiles in the review queue.
+            Customize how AI grades clips using Markdown Skill files (.md). Switch
+            between built-in profiles like Default Gaming, Funny &amp; Comms Chaos,
+            Skill Montage, or Strict Viral, or author your own rules.
           </p>
         </article>
 
         <article class="feature-card feature-card--accent">
-          <h3>Three Editor Modes</h3>
+          <h3>Pre-Rendered AI Edits + Real-Time Editor</h3>
           <p>
-            Quick Post for one-tap publishing. Recipe Editor for template-based
-            edits (TikTok Montage, YouTube Highlight, Skill Showcase, and more).
-            Full Timeline for multi-track editing with effects and overlays.
+            Compare Original vs pre-rendered AI Edit with one click in Review.
+            Open any clip in the unified Editor for real-time playback speed,
+            trim in/out, 9:16 vertical crop pan, burn-in ASS captions, voice mods,
+            transitions, and H.264/HEVC export.
           </p>
         </article>
 
         <article class="feature-card feature-card--accent">
-          <h3>Trending Content</h3>
+          <h3>Multi-Track Audio Mixer &amp; Overlays</h3>
           <p>
-            Browse trending TikTok sounds, GIPHY stickers, and memes directly
-            in the editor. Drag onto the timeline. Beat-sync your montage cuts
-            to the music. Add voice mods, captions, and impact effects.
+            Automatically extracts separate audio tracks (Main Mix, Game, Mic,
+            Discord) with up to 300% per-track boost and live mute controls. Add
+            bundled SFX, local music, Freesound CC audio, GIPHY GIFs/Stickers,
+            or optional TikTok trending sounds.
           </p>
         </article>
 
         <article class="feature-card feature-card--accent">
-          <h3>Auto-Post to 27 Platforms</h3>
+          <h3>Recursive Watch Folders &amp; Self-Hosted Posting</h3>
           <p>
-            Connected via Postiz: TikTok, YouTube Shorts, Instagram Reels, X,
-            Discord, Reddit, and more. Schedule 2-4 clips per day, and
-            GamePilot handles formatting per platform automatically.
+            Watch multi-game folder trees recursively with parallel processing
+            workers, filter clips by source video, game, or format, and publish
+            through a free self-hosted Postiz Docker instance or Postiz Cloud.
           </p>
         </article>
 
@@ -109,63 +114,61 @@
 
   <section id="features">
     <div class="container">
-      <p class="section-label">Platform</p>
-      <h2 class="section-title">Intelligent optimization for every game</h2>
+      <p class="section-label">Platform &amp; Performance</p>
+      <h2 class="section-title">Diagnostics, tracking, and resource hygiene</h2>
       <p class="section-subtitle">
-        GamePilot runs passively in the background. Launch any game and it
-        automatically starts working.
+        Designed to stay out of the way while you play. AI models automatically
+        unload from RAM and VRAM after clip processing completes.
       </p>
 
       <div class="features-grid">
 
         <article class="feature-card">
-          <h3>Auto Game Detection</h3>
+          <h3>Auto Game &amp; Library Discovery</h3>
           <p>
-            Detects 14+ games automatically from running processes. Minecraft,
-            League, Tarkov, RuneScape, Path of Exile, CS2, Fortnite,
-            VALORANT, and more. Plus full Steam library scanning.
+            Detects running games automatically, scans your Steam library, and
+            infers game tags directly from multi-game recording folders.
           </p>
         </article>
 
         <article class="feature-card">
           <h3>Real-Time Overlay</h3>
           <p>
-            A transparent, always-on-top overlay shows performance metrics,
-            resource hog warnings, and recommendations during gameplay.
+            An optional always-on-top overlay displays active game detection and
+            live CPU/RAM performance telemetry during gameplay.
           </p>
         </article>
 
         <article class="feature-card">
-          <h3>Hardware Diagnostics</h3>
+          <h3>Hardware &amp; Process Diagnostics</h3>
           <p>
-            Profiles your CPU, RAM, GPU, and storage. Detects 20+ background
-            processes that steal performance and warns you before launch.
+            Profiles your CPU, RAM, GPU, display refresh rate, and storage.
+            Surfaces background resource hogs with normalized Task Manager CPU
+            percentages, ignore rules, and bloatware cleanup.
           </p>
         </article>
 
         <article class="feature-card">
-          <h3>Smart Recommendations</h3>
+          <h3>Smart Recommendations &amp; Rollback</h3>
           <p>
-            Rules-based optimization engine with safe, reversible actions.
-            JVM tuning, performance mod suggestions, config optimization,
-            all with preview, backup, and rollback.
+            Rules-based tuning with config previews, automatic backups, and
+            one-click rollback for Minecraft modpacks and system settings.
           </p>
         </article>
 
         <article class="feature-card">
-          <h3>Mod Store</h3>
+          <h3>Automatic Resource Unloading</h3>
           <p>
-            Search, download, and install mods directly from Modrinth.
-            One-click performance mod installation for Minecraft.
+            Ollama and Whisper models release RAM and GPU VRAM as soon as a
+            batch finishes, plus a manual Unload AI Models button in Settings.
           </p>
         </article>
 
         <article class="feature-card">
           <h3>Session Tracking</h3>
           <p>
-            Automatically tracks gaming sessions. Detects when a game starts
-            and stops, records performance data, and generates post-session
-            reports. Clip processing triggers on session end.
+            Tracks gaming sessions across supported games, logs CPU/RAM
+            telemetry, and builds post-session performance summaries.
           </p>
         </article>
 
@@ -176,59 +179,60 @@
   <section id="games">
     <div class="container">
       <p class="section-label">Supported Games</p>
-      <h2 class="section-title">Works with the games you play</h2>
+      <h2 class="section-title">Built for your whole library</h2>
       <p class="section-subtitle">
-        Deep integration for Minecraft. Game intelligence for League, RuneScape,
-        Path of Exile, and Tarkov. Clip detection for every PC game.
+        Dedicated companion panels for popular PC titles, plus universal AI
+        highlight clipping for any game you record.
       </p>
 
       <div class="features-grid">
 
         <article class="feature-card">
-          <h3>Minecraft</h3>
-          <p>
-            Full optimization: launcher discovery, modpack analysis, JVM tuning,
-            mod store, log tailing, health scoring, and session reports.
-          </p>
-        </article>
-
-        <article class="feature-card">
           <h3>League of Legends</h3>
           <p>
-            Live Client Data API integration for real-time game stats.
-            Kill/death detection for auto-clipping.
+            Live Client Data API integration for match time, players, KDA, CS,
+            and live match events alongside hardware telemetry.
           </p>
         </article>
 
         <article class="feature-card">
-          <h3>Competitive FPS</h3>
+          <h3>Minecraft</h3>
           <p>
-            YOLO event detection for CS2, Valorant, Fortnite, Overwatch, and
-            Apex Legends with pre-trained models. Kill feeds, headshots,
-            multi-kills, and clutches detected automatically.
+            Launcher discovery, modpack health scoring, Modrinth mod store,
+            JVM argument tuning, crash log diagnosis, and safe rollback.
           </p>
         </article>
 
         <article class="feature-card">
           <h3>RuneScape / OSRS</h3>
           <p>
-            Player stat lookup, Grand Exchange prices, RuneLite detection.
+            OSRS and RS3 Hiscores player lookup and live Grand Exchange item
+            guide prices.
           </p>
         </article>
 
         <article class="feature-card">
-          <h3>Path of Exile + Tarkov</h3>
+          <h3>Path of Exile</h3>
           <p>
-            PoE currency rates from poe.ninja. Tarkov ammo ballistics and
-            market prices from tarkov.dev.
+            Live poe.ninja currency exchange rates and 24-hour trend changes
+            across leagues.
           </p>
         </article>
 
         <article class="feature-card">
-          <h3>Every Other Game</h3>
+          <h3>Escape from Tarkov</h3>
           <p>
-            Generic audio + scene + speech detection works with any game.
-            Performance monitoring and resource optimization are universal.
+            Sortable tarkov.dev ammo ballistics charts by caliber and live Flea
+            Market item price search.
+          </p>
+        </article>
+
+        <article class="feature-card">
+          <h3>Every Recorded Game</h3>
+          <p>
+            CS2, Valorant, Call of Duty, ARC Raiders, Battlefield, Rocket
+            League, PUBG, Roblox, TFT, and any other game folder work out of the
+            box with recursive Watch Folders and AI clipping.
           </p>
         </article>
 
@@ -241,7 +245,8 @@
       <p class="section-label">Download</p>
       <h2 class="section-title">Get GamePilot</h2>
       <p class="section-subtitle">
-        Free, open source, and runs entirely on your machine. No accounts required.
+        Free, open source, and runs locally on Windows. Bundled with the clip
+        processing engine and FFmpeg.
       </p>
 
       <div class="download-content">
@@ -253,18 +258,18 @@
           <div class="sys-requirements">
             <h3>System Requirements</h3>
             <ul>
-              <li>Windows 10 or later</li>
-              <li>4 GB RAM minimum (8 GB for Clipper)</li>
-              <li>NVIDIA GPU recommended for detection (CPU fallback available)</li>
-              <li>FFmpeg (installed automatically or via winget)</li>
+              <li>Windows 10 or later (64-bit)</li>
+              <li>8 GB RAM minimum (16 GB recommended for local AI scoring)</li>
+              <li>NVIDIA GPU recommended for NVDEC/NVENC &amp; CUDA Whisper (CPU fallback works)</li>
+              <li>FFmpeg and Clipper sidecar bundled in installer</li>
             </ul>
           </div>
 
           <div class="sys-requirements" style="margin-top: 1.5rem;">
-            <h3>Optional (for AI Scoring)</h3>
+            <h3>Optional Local AI Scoring</h3>
             <ul>
-              <li>Ollama with Qwen3 for scoring rationale</li>
-              <li>NVIDIA GPU with 6+ GB VRAM for VLM scene analysis</li>
+              <li>Install <a href="https://ollama.com">Ollama</a> and run <code>ollama pull qwen3:8b</code></li>
+              <li>Optional free API keys in Settings: GIPHY (GIFs/Stickers) and Freesound (CC SFX)</li>
             </ul>
           </div>
         </div>
@@ -288,9 +293,9 @@
       <span>
         GamePilot is
         <a href="https://github.com/penguarjol/GamePilot">open source</a>.
-        Built with Tauri 2 + Rust + Python.
+        Built with Tauri 2 + Rust + React 19 + Python.
       </span>
-      <span>v3.0.0</span>
+      <span>Latest on GitHub Releases</span>
     </div>
   </footer>
 

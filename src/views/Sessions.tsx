@@ -168,7 +168,9 @@ export function Sessions() {
       }
 
       try {
-        const running = await invoke<boolean>("is_game_running", { processName: "java" });
+        const detected = await invoke<unknown>("detect_running_game").catch(() => null);
+        const javaRunning = detected ? true : await invoke<boolean>("is_game_running", { processName: "java" });
+        const running = Boolean(detected) || javaRunning;
         if (!cancelled) setGameRunning(running);
         if (!running && active) {
           const { cpu, ram } = samplesRef.current;
@@ -239,19 +241,23 @@ export function Sessions() {
       }
       if (r.session.duration_secs != null && r.session.duration_secs < 600) {
         steps.push(
-          `Session lasted only ${formatDuration(r.session.duration_secs)} — check for crashes in Minecraft logs`
+          `Session lasted only ${formatDuration(r.session.duration_secs)} — check game logs if it crashed unexpectedly`
         );
       }
-      try {
-        const recs = await invoke<Recommendation[]>("get_recommendations_for_path", {
-          instancePath: "",
-          launcher: "Custom",
-        }).catch(() => [] as Recommendation[]);
-        if (recs.length > 0 && r.recommendations_applied === 0) {
-          steps.push(`You have ${recs.length} unreviewed recommendations for this instance`);
+      const savedList = await invoke<Array<{ id: string; path: string; launcher?: string }>>("get_saved_instances").catch(() => []);
+      const matchedInstance = savedList.find((inst) => inst.id === session.instance_id);
+      if (matchedInstance?.path) {
+        try {
+          const recs = await invoke<Recommendation[]>("get_recommendations_for_path", {
+            instancePath: matchedInstance.path,
+            launcher: matchedInstance.launcher ?? "Custom",
+          }).catch(() => [] as Recommendation[]);
+          if (recs.length > 0 && r.recommendations_applied === 0) {
+            steps.push(`You have ${recs.length} unreviewed recommendations for this instance`);
+          }
+        } catch {
+          // non-fatal
         }
-      } catch {
-        // non-fatal
       }
       setNextSteps(steps);
     } catch (err) {
@@ -440,7 +446,7 @@ export function Sessions() {
               <div className="flex flex-col items-center justify-center h-40 text-muted-foreground">
                 <span className="text-3xl mb-2">{"\u25F7"}</span>
                 <p className="text-sm">No sessions recorded</p>
-                <p className="text-xs">Launch a Minecraft instance to start recording</p>
+                <p className="text-xs">Launch any supported game to start recording telemetry and sessions</p>
               </div>
             )}
           </CardContent>

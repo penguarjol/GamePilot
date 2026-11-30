@@ -80,8 +80,62 @@ export function Settings() {
   const [privacySessionTracking, setPrivacySessionTracking] = useState(true);
   const [privacyModAnalysis, setPrivacyModAnalysis] = useState(true);
   const [privacyScreenCapture, setPrivacyScreenCapture] = useState(false);
+  const [ollamaUrl, setOllamaUrl] = useState("http://localhost:11434");
+  const [watchFolders, setWatchFolders] = useState<string[]>([]);
+  const [parallelWorkers, setParallelWorkers] = useState<number>(2);
+  const [postizUrl, setPostizUrl] = useState("https://api.postiz.com");
+  const [postizApiKey, setPostizApiKey] = useState("");
+  const [giphyApiKey, setGiphyApiKey] = useState("");
+  const [scrapebadgerApiKey, setScrapebadgerApiKey] = useState("");
+  const [freesoundApiKey, setFreesoundApiKey] = useState("");
+  const [activeSkill, setActiveSkill] = useState("default-gaming");
+  const [skills, setSkills] = useState<Array<{ id: string; name: string; description: string; content: string; path: string; builtin: boolean }>>([]);
+  const [editingSkillId, setEditingSkillId] = useState<string>("default-gaming");
+  const [skillDraft, setSkillDraft] = useState<string>("");
+  const [newSkillName, setNewSkillName] = useState<string>("");
+  const [unloadingAi, setUnloadingAi] = useState(false);
   const ignoreRules = useInvoke<IgnoreRule[]>("get_ignore_rules");
   const history = useInvoke<OptimizationAction[]>("get_optimization_history");
+
+  const loadSkills = useCallback(async (preferredId?: string) => {
+    try {
+      const list = await invoke<Array<{ id: string; name: string; description: string; content: string; path: string; builtin: boolean }>>("list_processing_skills");
+      setSkills(list);
+      const targetId = preferredId || editingSkillId;
+      const found = list.find(s => s.id === targetId) || list[0];
+      if (found) {
+        setEditingSkillId(found.id);
+        setSkillDraft(found.content);
+      }
+    } catch { /* ignore */ }
+  }, [editingSkillId]);
+
+  const initClipperConfig = useCallback(async () => {
+    try {
+      const cfg = await invoke<Record<string, unknown>>("get_clipper_config");
+      if (typeof cfg.ollama_url === "string" && cfg.ollama_url) setOllamaUrl(cfg.ollama_url);
+      if (typeof cfg.postiz_url === "string" && cfg.postiz_url) setPostizUrl(cfg.postiz_url);
+      if (typeof cfg.postiz_api_key === "string") setPostizApiKey(cfg.postiz_api_key);
+      if (typeof cfg.giphy_api_key === "string") setGiphyApiKey(cfg.giphy_api_key);
+      if (typeof cfg.scrapebadger_api_key === "string") setScrapebadgerApiKey(cfg.scrapebadger_api_key);
+      if (typeof cfg.freesound_api_key === "string") setFreesoundApiKey(cfg.freesound_api_key);
+      if (typeof cfg.active_skill === "string" && cfg.active_skill) {
+        setActiveSkill(cfg.active_skill);
+        loadSkills(cfg.active_skill);
+      } else {
+        loadSkills();
+      }
+      if (typeof cfg.parallel_workers === "number") setParallelWorkers(cfg.parallel_workers);
+      if (Array.isArray(cfg.watch_folders)) {
+        const normalized = (cfg.watch_folders as unknown[])
+          .map(f => typeof f === "string" ? f : (typeof f === "object" && f !== null && "path" in f ? String((f as { path: unknown }).path) : ""))
+          .filter(Boolean);
+        setWatchFolders(normalized);
+      }
+    } catch {
+      loadSkills();
+    }
+  }, [loadSkills]);
 
   useEffect(() => {
     ignoreRules.execute();
@@ -89,6 +143,7 @@ export function Settings() {
     initTheme();
     initDiscordWebhook();
     initPrivacyPrefs();
+    initClipperConfig();
     getVersion().then(setAppVersion).catch(() => setAppVersion("unknown"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -220,27 +275,64 @@ export function Settings() {
 
       {/* Clipper */}
       <Card>
-        <CardHeader>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0">
           <CardTitle>Clip Processing</CardTitle>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={unloadingAi}
+            onClick={async () => {
+              setUnloadingAi(true);
+              try {
+                const res = await invoke<{ whisper_freed?: boolean; ollama_unloaded?: string[] }>("unload_ai_resources");
+                const models = (res?.ollama_unloaded || []).join(", ");
+                toast.success(
+                  models
+                    ? `Freed RAM/VRAM (unloaded ${models})`
+                    : "AI models unloaded & memory reclaimed"
+                );
+              } catch (e) {
+                toast.error(`Cleanup failed: ${e}`);
+              } finally {
+                setUnloadingAi(false);
+              }
+            }}
+          >
+            {unloadingAi ? "Freeing RAM..." : "Unload AI Models (Free RAM)"}
+          </Button>
         </CardHeader>
         <CardContent className="space-y-4">
           <ClipProcessingStatus />
-          <p className="text-xs text-muted-foreground">ML models (Whisper, YOLO) download automatically on first use. First clip processing may take a few extra minutes.</p>
+          <p className="text-xs text-muted-foreground">
+            Whisper speech recognition downloads automatically on first use. Ollama and Whisper models automatically unload after processing finishes so RAM and VRAM stay free while gaming.
+          </p>
 
           <Separator />
 
           <div>
-            <p className="text-sm font-medium">Ollama (AI Scoring)</p>
+            <p className="text-sm font-medium">Ollama (Local AI Scoring)</p>
             <p className="text-xs text-muted-foreground mb-2">
-              Provides written rationale for why clips scored the way they did.
-              Install from ollama.com, then run: ollama pull qwen3:8b
+              Scores highlights, explains rationale, and pre-renders AI edits locally. Install from ollama.com, then run: ollama pull qwen3:8b
             </p>
             <div className="flex gap-2">
-              <input type="text" className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5" defaultValue="http://localhost:11434"
-                onBlur={async (e) => { try { await invoke("set_clipper_config", { key: "ollama_url", value: e.target.value }); } catch {} }} />
+              <input
+                type="text"
+                aria-label="Ollama URL"
+                className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5"
+                value={ollamaUrl}
+                onChange={e => setOllamaUrl(e.target.value)}
+                onBlur={async () => {
+                  try {
+                    await invoke("set_clipper_config", { key: "ollama_url", value: ollamaUrl.trim() || "http://localhost:11434" });
+                    toast.success("Ollama URL saved");
+                  } catch {}
+                }}
+              />
               <Button variant="outline" size="sm" onClick={async () => {
+                const targetUrl = ollamaUrl.trim() || "http://localhost:11434";
                 try {
-                  const result = await invoke<Record<string, unknown>>("test_ollama", { url: "http://localhost:11434" });
+                  await invoke("set_clipper_config", { key: "ollama_url", value: targetUrl });
+                  const result = await invoke<Record<string, unknown>>("test_ollama", { url: targetUrl });
                   const modelList = (result.models || result.Models || []) as Array<Record<string, string>>;
                   const names = modelList.map(m => m.name || m.model || "unknown").filter(Boolean).join(", ");
                   if (modelList.length > 0) {
@@ -255,40 +347,258 @@ export function Settings() {
 
           <Separator />
 
-          <div>
-            <p className="text-sm font-medium">Watch Folders</p>
-            <p className="text-xs text-muted-foreground mb-2">Folders monitored for new recordings after each session</p>
-            <Button variant="outline" size="sm" onClick={async () => {
-              try {
-                const folder = await (await import("@tauri-apps/plugin-dialog")).open({ directory: true });
-                if (folder) { await invoke("set_clipper_config", { key: "watch_folders", value: JSON.stringify([folder]) }); toast.success(`Watch folder added: ${folder}`); }
-              } catch (e) { toast.error(`Failed: ${e}`); }
-            }}>Add Folder</Button>
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-sm font-medium">Watch Folders (Recursive Multi-Game)</p>
+                <p className="text-xs text-muted-foreground">
+                  Point at a parent recording folder (e.g. Medal\Clips) to automatically watch all game subfolders recursively.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs text-muted-foreground">Parallel:</label>
+                <select
+                  aria-label="Parallel Workers"
+                  className="text-xs bg-muted border border-border rounded px-2 py-1"
+                  value={parallelWorkers}
+                  onChange={async (e) => {
+                    const n = Number(e.target.value) || 2;
+                    setParallelWorkers(n);
+                    try {
+                      await invoke("set_clipper_config", { key: "parallel_workers", value: String(n) });
+                      toast.success(`Parallel workers set to ${n}`);
+                    } catch {}
+                  }}
+                >
+                  <option value={1}>1 video</option>
+                  <option value={2}>2 parallel</option>
+                  <option value={3}>3 parallel</option>
+                  <option value={4}>4 parallel</option>
+                </select>
+                <Button variant="outline" size="sm" onClick={async () => {
+                  try {
+                    const folder = await (await import("@tauri-apps/plugin-dialog")).open({ directory: true });
+                    if (typeof folder === "string" && folder.trim()) {
+                      const next = Array.from(new Set([...watchFolders, folder.trim()]));
+                      setWatchFolders(next);
+                      await invoke("set_clipper_config", { key: "watch_folders", value: JSON.stringify(next) });
+                      toast.success(`Watch folder added: ${folder}`);
+                    }
+                  } catch (e) { toast.error(`Failed: ${e}`); }
+                }}>Add Folder</Button>
+              </div>
+            </div>
+            {watchFolders.length > 0 ? (
+              <div className="space-y-1.5">
+                {watchFolders.map(folder => (
+                  <div key={folder} className="flex items-center justify-between bg-muted/60 rounded px-3 py-1.5 text-xs">
+                    <span className="font-mono truncate">{folder}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-xs h-6 px-2 text-destructive"
+                      onClick={async () => {
+                        const next = watchFolders.filter(f => f !== folder);
+                        setWatchFolders(next);
+                        try {
+                          await invoke("set_clipper_config", { key: "watch_folders", value: JSON.stringify(next) });
+                          toast.success("Watch folder removed");
+                        } catch {}
+                      }}
+                    >
+                      Remove
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground italic">No watch folders configured yet.</p>
+            )}
           </div>
 
           <Separator />
 
-          <div>
-            <p className="text-sm font-medium">Social Posting (Postiz)</p>
-            <p className="text-xs text-muted-foreground mb-2">Auto-post clips to TikTok, YouTube Shorts, Instagram, and more</p>
-            <div className="space-y-2">
-              <input type="text" className="w-full text-sm bg-muted border border-border rounded px-3 py-1.5" placeholder="Postiz instance URL"
-                defaultValue="https://api.postiz.com" onBlur={async (e) => { try { await invoke("set_clipper_config", { key: "postiz_url", value: e.target.value }); toast.success("Saved"); } catch {} }} />
-              <input type="password" className="w-full text-sm bg-muted border border-border rounded px-3 py-1.5" placeholder="Postiz API key"
-                onBlur={async (e) => { if (!e.target.value) return; try { await invoke("set_clipper_config", { key: "postiz_api_key", value: e.target.value }); toast.success("Saved"); } catch {} }} />
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <p className="text-sm font-medium">AI Processing Skills (.md Profiles)</p>
+                <p className="text-xs text-muted-foreground">
+                  Control how Ollama/Qwen3 grades clips, chooses themes, and suggests edits using editable Markdown skill files.
+                </p>
+              </div>
+              <select
+                aria-label="Active Processing Skill"
+                className="text-xs bg-muted border border-border rounded px-2 py-1"
+                value={activeSkill}
+                onChange={async (e) => {
+                  const id = e.target.value;
+                  setActiveSkill(id);
+                  const found = skills.find(s => s.id === id);
+                  if (found) {
+                    setEditingSkillId(found.id);
+                    setSkillDraft(found.content);
+                  }
+                  try {
+                    await invoke("set_clipper_config", { key: "active_skill", value: id });
+                    toast.success(`Active AI skill: ${found?.name ?? id}`);
+                  } catch {}
+                }}
+              >
+                {skills.map(s => (
+                  <option key={s.id} value={s.id}>{s.name}</option>
+                ))}
+              </select>
+            </div>
+            <textarea
+              aria-label="Skill File Content"
+              className="w-full font-mono text-xs bg-muted border border-border rounded p-2.5 h-32 resize-y"
+              value={skillDraft}
+              onChange={e => setSkillDraft(e.target.value)}
+            />
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button
+                variant="outline"
+                size="sm"
+                className="text-xs"
+                onClick={async () => {
+                  try {
+                    await invoke("save_processing_skill", { id: editingSkillId, content: skillDraft });
+                    await loadSkills(editingSkillId);
+                    toast.success(`Saved skill "${editingSkillId}.md"`);
+                  } catch (e) { toast.error(`Save failed: ${e}`); }
+                }}
+              >
+                Save Skill
+              </Button>
+              <input
+                type="text"
+                aria-label="New Skill Name"
+                className="text-xs bg-muted border border-border rounded px-2 py-1 w-44"
+                placeholder="New skill id (e.g. valorant-ace)"
+                value={newSkillName}
+                onChange={e => setNewSkillName(e.target.value)}
+              />
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-xs"
+                onClick={async () => {
+                  if (!newSkillName.trim()) return;
+                  try {
+                    const created = await invoke<{ id: string }>("save_processing_skill", {
+                      id: newSkillName.trim(),
+                      content: `# ${newSkillName.trim()}\n\n## Goal\nCustom grading instructions for this game or style.\n\n## Rules\n- Describe what makes a clip standalone vs montage here.\n`,
+                    });
+                    setNewSkillName("");
+                    setActiveSkill(created.id);
+                    await invoke("set_clipper_config", { key: "active_skill", value: created.id });
+                    await loadSkills(created.id);
+                    toast.success(`Created skill "${created.id}.md"`);
+                  } catch (e) { toast.error(`Create failed: ${e}`); }
+                }}
+              >
+                Create Custom Skill
+              </Button>
             </div>
           </div>
 
           <Separator />
 
           <div>
-            <p className="text-sm font-medium">API Keys (Optional)</p>
-            <p className="text-xs text-muted-foreground mb-2">For trending sounds and GIF browser in the editor</p>
+            <p className="text-sm font-medium">Social Posting (Self-Hosted or Cloud Postiz)</p>
+            <p className="text-xs text-muted-foreground mb-2">
+              Point at your own free self-hosted Postiz Docker instance (e.g. http://localhost:5000) or Postiz Cloud to schedule posts.
+            </p>
             <div className="space-y-2">
-              <input type="text" className="w-full text-sm bg-muted border border-border rounded px-3 py-1.5" placeholder="GIPHY API key (free at developers.giphy.com)"
-                onBlur={async (e) => { if (!e.target.value) return; try { await invoke("set_clipper_config", { key: "giphy_api_key", value: e.target.value }); toast.success("Saved"); } catch {} }} />
-              <input type="text" className="w-full text-sm bg-muted border border-border rounded px-3 py-1.5" placeholder="ScrapeBadger API key (for TikTok trending sounds)"
-                onBlur={async (e) => { if (!e.target.value) return; try { await invoke("set_clipper_config", { key: "scrapebadger_api_key", value: e.target.value }); toast.success("Saved"); } catch {} }} />
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="Postiz URL"
+                  className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5"
+                  placeholder="Postiz instance URL (e.g. http://localhost:5000)"
+                  value={postizUrl}
+                  onChange={e => setPostizUrl(e.target.value)}
+                  onBlur={async () => { try { await invoke("set_clipper_config", { key: "postiz_url", value: postizUrl.trim() }); } catch {} }}
+                />
+                <Button variant="outline" size="sm" onClick={async () => {
+                  try {
+                    await invoke("set_clipper_config", { key: "postiz_url", value: postizUrl.trim() });
+                    await invoke("set_clipper_config", { key: "postiz_api_key", value: postizApiKey.trim() });
+                    toast.success("Postiz settings saved");
+                  } catch (e) { toast.error(`Save failed: ${e}`); }
+                }}>Save</Button>
+              </div>
+              <input
+                type="password"
+                aria-label="Postiz API Key"
+                className="w-full text-sm bg-muted border border-border rounded px-3 py-1.5"
+                placeholder="Postiz API key"
+                value={postizApiKey}
+                onChange={e => setPostizApiKey(e.target.value)}
+                onBlur={async () => { try { await invoke("set_clipper_config", { key: "postiz_api_key", value: postizApiKey.trim() }); } catch {} }}
+              />
+            </div>
+          </div>
+
+          <Separator />
+
+          <div>
+            <p className="text-sm font-medium">Editor Media API Keys (Optional)</p>
+            <p className="text-xs text-muted-foreground mb-2">
+              For GIPHY GIFs & Stickers, Freesound free CC audio, and optional ScrapeBadger TikTok trending sounds in the Editor.
+            </p>
+            <div className="space-y-2">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="GIPHY API key"
+                  className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5"
+                  placeholder="GIPHY API key (free at developers.giphy.com)"
+                  value={giphyApiKey}
+                  onChange={e => setGiphyApiKey(e.target.value)}
+                  onBlur={async () => { try { await invoke("set_clipper_config", { key: "giphy_api_key", value: giphyApiKey.trim() }); } catch {} }}
+                />
+                <Button variant="outline" size="sm" onClick={async () => {
+                  try {
+                    await invoke("set_clipper_config", { key: "giphy_api_key", value: giphyApiKey.trim() });
+                    toast.success("GIPHY API key saved");
+                  } catch (e) { toast.error(`Save failed: ${e}`); }
+                }}>Save</Button>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="ScrapeBadger API key"
+                  className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5"
+                  placeholder="ScrapeBadger API key (optional TikTok trending sounds)"
+                  value={scrapebadgerApiKey}
+                  onChange={e => setScrapebadgerApiKey(e.target.value)}
+                  onBlur={async () => { try { await invoke("set_clipper_config", { key: "scrapebadger_api_key", value: scrapebadgerApiKey.trim() }); } catch {} }}
+                />
+                <Button variant="outline" size="sm" onClick={async () => {
+                  try {
+                    await invoke("set_clipper_config", { key: "scrapebadger_api_key", value: scrapebadgerApiKey.trim() });
+                    toast.success("ScrapeBadger API key saved");
+                  } catch (e) { toast.error(`Save failed: ${e}`); }
+                }}>Save</Button>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="Freesound API key"
+                  className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5"
+                  placeholder="Freesound API key (free CC sound effects at freesound.org)"
+                  value={freesoundApiKey}
+                  onChange={e => setFreesoundApiKey(e.target.value)}
+                  onBlur={async () => { try { await invoke("set_clipper_config", { key: "freesound_api_key", value: freesoundApiKey.trim() }); } catch {} }}
+                />
+                <Button variant="outline" size="sm" onClick={async () => {
+                  try {
+                    await invoke("set_clipper_config", { key: "freesound_api_key", value: freesoundApiKey.trim() });
+                    toast.success("Freesound API key saved");
+                  } catch (e) { toast.error(`Save failed: ${e}`); }
+                }}>Save</Button>
+              </div>
             </div>
           </div>
         </CardContent>
@@ -633,8 +943,8 @@ export function Settings() {
             <dd>Tauri 2 + React 19</dd>
             <dt className="text-muted-foreground">Purpose</dt>
             <dd>
-              Minecraft performance analysis and optimization. Scans instances,
-              analyzes mods, provides JVM tuning recommendations, and tracks gaming sessions.
+              Multi-game AI auto-clipper, multi-track clip editor, and PC performance hub.
+              Detects and grades highlights locally with Whisper and Ollama, tracks sessions and hardware diagnostics, and integrates with League of Legends, Minecraft, RuneScape, Path of Exile, Escape from Tarkov, and Steam.
             </dd>
           </dl>
         </CardContent>

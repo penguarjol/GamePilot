@@ -1,123 +1,143 @@
-/* GamePilot Clipper Themes
+/* GamePilot UI Themes
    Applied via data-theme attribute on the root element.
-   Each theme overrides CSS custom properties from the base shadcn/ui dark theme. */
+   Uses valid hsl(...) values for Tailwind v4 CSS custom properties. */
 
-/* 1. Phantom Dark — deep black + violet accent, stealth overlay */
-[data-theme="phantom"] {
-  --background: 240 10% 4%;
-  --foreground: 240 5% 90%;
-  --card: 240 10% 8%;
-  --card-foreground: 240 5% 90%;
-  --popover: 240 10% 6%;
-  --popover-foreground: 240 5% 90%;
-  --primary: 262 83% 65%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 239 84% 67%;
-  --secondary-foreground: 0 0% 100%;
-  --muted: 240 10% 12%;
-  --muted-foreground: 240 5% 55%;
-  --accent: 262 83% 65%;
-  --accent-foreground: 0 0% 100%;
-  --border: 240 10% 15%;
-  --ring: 262 83% 65%;
-  --sidebar-background: 240 10% 5%;
-  --sidebar-foreground: 240 5% 80%;
-  --sidebar-border: 240 10% 12%;
-  --sidebar-accent: 262 83% 65%;
+/* 1. Phantom Dark — deep obsidian + violet accent */
+:root[data-theme="phantom"],
+.dark[data-theme="phantom"] {
+  --background: hsl(240 10% 4%);
+  --foreground: hsl(240 5% 92%);
+  --card: hsl(240 10% 8%);
+  --card-foreground: hsl(240 5% 92%);
+  --popover: hsl(240 10% 6%);
+  --popover-foreground: hsl(240 5% 92%);
+  --primary: hsl(262 83% 65%);
+  --primary-foreground: hsl(0 0% 100%);
+  --secondary: hsl(240 12% 16%);
+  --secondary-foreground: hsl(240 5% 92%);
+  --muted: hsl(240 10% 12%);
+  --muted-foreground: hsl(240 5% 60%);
+  --accent: hsl(262 50% 24%);
+  --accent-foreground: hsl(0 0% 100%);
+  --border: hsl(240 10% 18%);
+  --input: hsl(240 10% 18%);
+  --ring: hsl(262 83% 65%);
+  --sidebar: hsl(240 10% 5%);
+  --sidebar-background: hsl(240 10% 5%);
+  --sidebar-foreground: hsl(240 5% 84%);
+  --sidebar-border: hsl(240 10% 14%);
+  --sidebar-accent: hsl(262 40% 20%);
+  --sidebar-accent-foreground: hsl(0 0% 100%);
 }
 
-/* 2. Neon Edge — charcoal + cyan/magenta, cyberpunk */
-[data-theme="neon"] {
-  --background: 240 8% 7%;
-  --foreground: 240 5% 95%;
-  --card: 240 8% 10%;
-  --card-foreground: 240 5% 95%;
-  --popover: 240 8% 8%;
-  --popover-foreground: 240 5% 95%;
-  --primary: 187 72% 43%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 330 80% 60%;
-  --secondary-foreground: 0 0% 100%;
-  --muted: 240 8% 14%;
-  --muted-foreground: 240 5% 55%;
-  --accent: 187 72% 43%;
-  --accent-foreground: 0 0% 100%;
-  --border: 187 30% 20%;
-  --ring: 187 72% 43%;
-  --sidebar-background: 240 8% 6%;
-  --sidebar-foreground: 240 5% 85%;
-  --sidebar-border: 240 8% 12%;
-  --sidebar-accent: 187 72% 43%;
+/* 2. Neon Edge — charcoal + cyan/magenta */
+:root[data-theme="neon"],
+.dark[data-theme="neon"] {
+  --background: hsl(240 8% 7%);
+  --foreground: hsl(240 5% 95%);
+  --card: hsl(240 8% 10%);
+  --card-foreground: hsl(240 5% 95%);
+  --popover: hsl(240 8% 8%);
+  --popover-foreground: hsl(240 5% 95%);
+  --primary: hsl(187 72% 45%);
+  --primary-foreground: hsl(0 0% 100%);
+  --secondary: hsl(240 10% 16%);
+  --secondary-foreground: hsl(240 5% 95%);
+  --muted: hsl(240 8% 14%);
+  --muted-foreground: hsl(240 5% 60%);
+  --accent: hsl(187 50% 20%);
+  --accent-foreground: hsl(0 0% 100%);
+  --border: hsl(187 30% 22%);
+  --input: hsl(187 30% 22%);
+  --ring: hsl(187 72% 45%);
+  --sidebar: hsl(240 8% 6%);
+  --sidebar-background: hsl(240 8% 6%);
+  --sidebar-foreground: hsl(240 5% 85%);
+  --sidebar-border: hsl(240 8% 14%);
+  --sidebar-accent: hsl(187 40% 18%);
+  --sidebar-accent-foreground: hsl(0 0% 100%);
 }
 
-/* 3. Carbon Pro — matte dark + orange, professional NLE */
-[data-theme="carbon"] {
-  --background: 0 0% 9.5%;
-  --foreground: 0 0% 85%;
-  --card: 0 0% 12%;
-  --card-foreground: 0 0% 85%;
-  --popover: 0 0% 10%;
-  --popover-foreground: 0 0% 85%;
-  --primary: 25 95% 53%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 0 0% 40%;
-  --secondary-foreground: 0 0% 100%;
-  --muted: 0 0% 15%;
-  --muted-foreground: 0 0% 50%;
-  --accent: 25 95% 53%;
-  --accent-foreground: 0 0% 100%;
-  --border: 0 0% 17%;
-  --ring: 25 95% 53%;
-  --sidebar-background: 0 0% 8%;
-  --sidebar-foreground: 0 0% 75%;
-  --sidebar-border: 0 0% 14%;
-  --sidebar-accent: 25 95% 53%;
+/* 3. Carbon Pro — matte dark + orange NLE style */
+:root[data-theme="carbon"],
+.dark[data-theme="carbon"] {
+  --background: hsl(0 0% 9%);
+  --foreground: hsl(0 0% 90%);
+  --card: hsl(0 0% 12%);
+  --card-foreground: hsl(0 0% 90%);
+  --popover: hsl(0 0% 10%);
+  --popover-foreground: hsl(0 0% 90%);
+  --primary: hsl(25 95% 53%);
+  --primary-foreground: hsl(0 0% 100%);
+  --secondary: hsl(0 0% 18%);
+  --secondary-foreground: hsl(0 0% 90%);
+  --muted: hsl(0 0% 15%);
+  --muted-foreground: hsl(0 0% 58%);
+  --accent: hsl(25 60% 22%);
+  --accent-foreground: hsl(0 0% 100%);
+  --border: hsl(0 0% 20%);
+  --input: hsl(0 0% 20%);
+  --ring: hsl(25 95% 53%);
+  --sidebar: hsl(0 0% 7%);
+  --sidebar-background: hsl(0 0% 7%);
+  --sidebar-foreground: hsl(0 0% 80%);
+  --sidebar-border: hsl(0 0% 16%);
+  --sidebar-accent: hsl(25 50% 18%);
+  --sidebar-accent-foreground: hsl(0 0% 100%);
 }
 
-/* 4. Arctic Clean — light mode, white + indigo */
-[data-theme="arctic"] {
-  --background: 0 0% 98%;
-  --foreground: 222 47% 11%;
-  --card: 0 0% 100%;
-  --card-foreground: 222 47% 11%;
-  --popover: 0 0% 100%;
-  --popover-foreground: 222 47% 11%;
-  --primary: 239 84% 67%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 215 16% 47%;
-  --secondary-foreground: 0 0% 100%;
-  --muted: 210 40% 94%;
-  --muted-foreground: 215 16% 47%;
-  --accent: 239 84% 67%;
-  --accent-foreground: 0 0% 100%;
-  --border: 214 32% 86%;
-  --ring: 239 84% 67%;
-  --sidebar-background: 210 40% 96%;
-  --sidebar-foreground: 222 47% 11%;
-  --sidebar-border: 214 32% 90%;
-  --sidebar-accent: 239 84% 67%;
+/* 4. Arctic Clean — crisp light mode + indigo */
+:root[data-theme="arctic"],
+.dark[data-theme="arctic"] {
+  --background: hsl(0 0% 98%);
+  --foreground: hsl(222 47% 11%);
+  --card: hsl(0 0% 100%);
+  --card-foreground: hsl(222 47% 11%);
+  --popover: hsl(0 0% 100%);
+  --popover-foreground: hsl(222 47% 11%);
+  --primary: hsl(239 84% 60%);
+  --primary-foreground: hsl(0 0% 100%);
+  --secondary: hsl(210 40% 93%);
+  --secondary-foreground: hsl(222 47% 11%);
+  --muted: hsl(210 40% 94%);
+  --muted-foreground: hsl(215 16% 42%);
+  --accent: hsl(239 84% 94%);
+  --accent-foreground: hsl(239 84% 40%);
+  --border: hsl(214 32% 86%);
+  --input: hsl(214 32% 86%);
+  --ring: hsl(239 84% 60%);
+  --sidebar: hsl(210 40% 96%);
+  --sidebar-background: hsl(210 40% 96%);
+  --sidebar-foreground: hsl(222 47% 11%);
+  --sidebar-border: hsl(214 32% 90%);
+  --sidebar-accent: hsl(239 84% 92%);
+  --sidebar-accent-foreground: hsl(239 84% 38%);
 }
 
-/* 5. Warm Command — warm dark + amber, gaming den */
-[data-theme="warm"] {
-  --background: 20 14% 9%;
-  --foreground: 20 6% 90%;
-  --card: 20 10% 14%;
-  --card-foreground: 20 6% 90%;
-  --popover: 20 14% 10%;
-  --popover-foreground: 20 6% 90%;
-  --primary: 38 92% 50%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 0 84% 60%;
-  --secondary-foreground: 0 0% 100%;
-  --muted: 20 10% 18%;
-  --muted-foreground: 20 6% 52%;
-  --accent: 38 92% 50%;
-  --accent-foreground: 0 0% 100%;
-  --border: 20 10% 22%;
-  --ring: 38 92% 50%;
-  --sidebar-background: 20 14% 7%;
-  --sidebar-foreground: 20 6% 80%;
-  --sidebar-border: 20 10% 15%;
-  --sidebar-accent: 38 92% 50%;
+/* 5. Warm Command — warm charcoal + amber */
+:root[data-theme="warm"],
+.dark[data-theme="warm"] {
+  --background: hsl(20 14% 9%);
+  --foreground: hsl(20 6% 92%);
+  --card: hsl(20 10% 13%);
+  --card-foreground: hsl(20 6% 92%);
+  --popover: hsl(20 14% 10%);
+  --popover-foreground: hsl(20 6% 92%);
+  --primary: hsl(38 92% 50%);
+  --primary-foreground: hsl(20 14% 8%);
+  --secondary: hsl(20 12% 18%);
+  --secondary-foreground: hsl(20 6% 92%);
+  --muted: hsl(20 10% 17%);
+  --muted-foreground: hsl(20 6% 58%);
+  --accent: hsl(38 55% 22%);
+  --accent-foreground: hsl(0 0% 100%);
+  --border: hsl(20 10% 22%);
+  --input: hsl(20 10% 22%);
+  --ring: hsl(38 92% 50%);
+  --sidebar: hsl(20 14% 7%);
+  --sidebar-background: hsl(20 14% 7%);
+  --sidebar-foreground: hsl(20 6% 84%);
+  --sidebar-border: hsl(20 10% 16%);
+  --sidebar-accent: hsl(38 45% 18%);
+  --sidebar-accent-foreground: hsl(0 0% 100%);
 }

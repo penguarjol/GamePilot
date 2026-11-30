@@ -92,7 +92,7 @@ function App() {
               <CardTitle className="text-lg">
                 {onboarding === 0 && "Welcome to GamePilot"}
                 {onboarding === 1 && "Scanning Your System"}
-                {onboarding === 2 && "Select an Instance"}
+                {onboarding === 2 && "Minecraft Instances (Optional)"}
                 {onboarding === 3 && "Setup Complete"}
               </CardTitle>
             </CardHeader>
@@ -160,7 +160,7 @@ function App() {
                     </div>
                   ) : (
                     <p className="text-muted-foreground text-sm">
-                      No instances detected. You can add one manually from the Minecraft tab.
+                      No Minecraft instances detected. You can skip this step and jump straight into AI Auto-Clipping, Watch Folders, or any other game module.
                     </p>
                   )}
                   <div className="flex gap-2 justify-end">

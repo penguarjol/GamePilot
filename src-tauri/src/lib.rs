@@ -38,6 +38,95 @@ fn active_detect_tasks() -> &'static std::sync::Mutex<HashMap<String, (String, S
     ACTIVE_DETECT_TASKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+static WATCHER_HANDLE: std::sync::OnceLock<std::sync::Mutex<Option<notify::RecommendedWatcher>>> =
+    std::sync::OnceLock::new();
+
+fn watcher_handle() -> &'static std::sync::Mutex<Option<notify::RecommendedWatcher>> {
+    WATCHER_HANDLE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn load_watch_folders(db: &Database) -> Vec<String> {
+    let Ok(conn) = db.conn() else {
+        return Vec::new();
+    };
+    let pref_json: Option<String> = conn
+        .query_row(
+            "SELECT value FROM user_preferences WHERE key = 'watch_folders'",
+            [],
+            |row| row.get(0),
+        )
+        .ok();
+    let raw = pref_json.unwrap_or_else(|| {
+        conn.query_row(
+            "SELECT watch_folders FROM recording_config WHERE id = 'default'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or_else(|_| "[]".to_string())
+    });
+
+    serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| {
+            if let Some(s) = v.as_str() {
+                Some(s.to_string())
+            } else {
+                v.get("path").and_then(|p| p.as_str()).map(|s| s.to_string())
+            }
+        })
+        .filter(|s| !s.trim().is_empty())
+        .collect()
+}
+
+fn reload_file_watcher(app_handle: tauri::AppHandle) {
+    let folders = {
+        let state = app_handle.state::<AppState>();
+        load_watch_folders(&state.db)
+    };
+    if folders.is_empty() {
+        if let Ok(mut guard) = watcher_handle().lock() {
+            *guard = None;
+        }
+        return;
+    }
+
+    let config = clipper::watcher::WatcherConfig {
+        folders: folders
+            .iter()
+            .map(|p| clipper::watcher::WatchFolder {
+                path: p.clone(),
+                source: "Watch Folder".to_string(),
+                active: true,
+            })
+            .collect(),
+    };
+
+    let handle_for_cb = app_handle.clone();
+    match clipper::watcher::start_watcher(config, move |event| {
+        log::info!(
+            "Watch folder detected new recording: {} (game={:?}, {} bytes)",
+            event.path,
+            event.game_id,
+            event.size_bytes
+        );
+        let h = handle_for_cb.clone();
+        let vp = event.path.clone();
+        let gid = event.game_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = execute_video_processing(h, vp, gid, None).await;
+        });
+    }) {
+        Ok(new_watcher) => {
+            if let Ok(mut guard) = watcher_handle().lock() {
+                *guard = Some(new_watcher);
+            }
+            log::info!("Live recursive watcher active on {} folder(s)", folders.len());
+        }
+        Err(e) => log::warn!("File watcher failed to start: {}", e),
+    }
+}
+
 // --- Hardware & Process ---
 
 #[tauri::command]
@@ -114,7 +203,8 @@ async fn analyze_disk_for_instance(
 async fn get_governor_status() -> Result<governor::GovernorStatus, String> {
     tokio::task::spawn_blocking(|| {
         let metrics = hardware::collect_self_metrics();
-        let game_running = hardware::is_process_running("java");
+        let game_running = vision::game_detect::detect_running_game().is_some()
+            || hardware::is_process_running("java");
         let mode = governor::evaluate(metrics.cpu_percent, metrics.ram_mb, game_running);
         governor::GovernorStatus {
             mode: format!("{:?}", mode),
@@ -284,6 +374,9 @@ async fn discover_all_games() -> Result<Vec<gamemodule::GameInfo>, String> {
         let tarkov = games::tarkov::TarkovModule;
         let osrs = games::runescape::OsrsModule;
         let rs3 = games::runescape::Rs3Module;
+        let mc_launchers = minecraft::discovery::discover_launchers();
+        let mc_installed = !mc_launchers.is_empty();
+        let mc_path = mc_launchers.first().map(|l| l.path.to_string_lossy().to_string());
         let mut infos = vec![steam.game_info(), league.game_info(), poe.game_info(), tarkov.game_info(), osrs.game_info(), rs3.game_info()];
         infos.insert(
             0,
@@ -291,8 +384,8 @@ async fn discover_all_games() -> Result<Vec<gamemodule::GameInfo>, String> {
                 id: "minecraft".to_string(),
                 name: "Minecraft".to_string(),
                 icon: "\u{25A3}".to_string(),
-                installed: true,
-                install_path: None,
+                installed: mc_installed,
+                install_path: mc_path,
             },
         );
         infos
@@ -329,8 +422,9 @@ async fn search_tarkov_item(name: String) -> Result<Vec<games::tarkov::ItemPrice
 #[tauri::command]
 async fn get_recommendations(
     instance_json: String,
+    state: tauri::State<'_, AppState>,
 ) -> Result<Vec<minecraft::rules::Recommendation>, String> {
-    tokio::task::spawn_blocking(move || {
+    let (instance_path, recs) = tokio::task::spawn_blocking(move || {
         let instance: minecraft::instance::MinecraftInstance =
             serde_json::from_str(&instance_json).unwrap_or_else(|_| {
                 minecraft::instance::parse_instance(std::path::Path::new(""), "unknown")
@@ -343,10 +437,41 @@ async fn get_recommendations(
             .as_ref()
             .map(|p| minecraft::mods::analyze_mods(p, instance.loader_type.as_deref()));
 
-        minecraft::rules::generate_recommendations(&hw, &instance, mod_analysis.as_ref())
+        let path_str = instance.path.to_string_lossy().to_string();
+        let generated = minecraft::rules::generate_recommendations(&hw, &instance, mod_analysis.as_ref());
+        (path_str, generated)
     })
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+
+    let instance_id = compute_instance_id(&instance_path);
+    let mut ignored_titles: Vec<String> = Vec::new();
+    if let Ok(conn) = state.db.conn() {
+        if let Ok(mut stmt) = conn.prepare("SELECT pattern FROM ignore_rules WHERE rule_type = 'recommendation'") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                ignored_titles = rows.flatten().map(|s| s.to_lowercase()).collect();
+            }
+        }
+        for rec in &recs {
+            conn.execute(
+                "INSERT OR IGNORE INTO recommendations \
+                 (id, instance_id, category, severity, confidence, title, description, evidence, \
+                  expected_impact, risk_level, action_type, action_data, status) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'new')",
+                rusqlite::params![
+                    rec.id, instance_id, rec.category, rec.severity, rec.confidence,
+                    rec.title, rec.description, rec.evidence, rec.expected_impact,
+                    rec.risk_level, rec.action_type, rec.action_data,
+                ],
+            ).ok();
+        }
+    }
+
+    let filtered = recs
+        .into_iter()
+        .filter(|r| !ignored_titles.iter().any(|pat| r.title.to_lowercase().contains(pat)))
+        .collect();
+    Ok(filtered)
 }
 
 #[tauri::command]
@@ -686,8 +811,14 @@ async fn get_recommendations_for_path(
 
     let instance_id = compute_instance_id(&instance_path);
 
+    let mut ignored_titles: Vec<String> = Vec::new();
     {
         let conn = state.db.conn()?;
+        if let Ok(mut stmt) = conn.prepare("SELECT pattern FROM ignore_rules WHERE rule_type = 'recommendation'") {
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                ignored_titles = rows.flatten().map(|s| s.to_lowercase()).collect();
+            }
+        }
         for rec in &recs {
             conn.execute(
                 "INSERT OR IGNORE INTO recommendations \
@@ -703,7 +834,11 @@ async fn get_recommendations_for_path(
         }
     }
 
-    Ok(recs)
+    let filtered = recs
+        .into_iter()
+        .filter(|r| !ignored_titles.iter().any(|pat| r.title.to_lowercase().contains(pat)))
+        .collect();
+    Ok(filtered)
 }
 
 #[tauri::command]
@@ -1514,7 +1649,7 @@ fn export_user_data(
 
     Ok(serde_json::json!({
         "exported_at": chrono::Utc::now().to_rfc3339(),
-        "version": "0.5.0",
+        "version": env!("CARGO_PKG_VERSION"),
         "instances": query_json_array("SELECT * FROM game_instances"),
         "sessions": query_json_array("SELECT * FROM sessions"),
         "recommendations": query_json_array("SELECT * FROM recommendations"),
@@ -2069,8 +2204,19 @@ async fn get_sidecar_status() -> Result<clipper::sidecar::SidecarStatus, String>
 async fn process_video_file(
     video_path: String,
     game_id: Option<String>,
+    skill_id: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
+    execute_video_processing(state.app_handle.clone(), video_path, game_id, skill_id).await
+}
+
+async fn execute_video_processing(
+    app_handle: tauri::AppHandle,
+    video_path: String,
+    game_id: Option<String>,
+    skill_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let state = app_handle.state::<AppState>();
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing is starting up. Try again in a moment, or check Settings if the issue persists.")?;
 
     // Prevent duplicate concurrent jobs for the exact same video file
@@ -2086,25 +2232,37 @@ async fn process_video_file(
         .filter(|g| !g.trim().is_empty())
         .or_else(|| clipper::clips::infer_game_from_path(&video_path));
 
-    let ollama_url = {
+    let (ollama_url, preferred_skill) = {
         let conn = state.db.conn()?;
-        conn.query_row(
+        let url = conn.query_row(
             "SELECT value FROM user_preferences WHERE key = 'ollama_url'",
             [],
             |row| row.get::<_, String>(0),
         )
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://localhost:11434".to_string())
+        .unwrap_or_else(|| "http://localhost:11434".to_string());
+        let saved_skill = conn.query_row(
+            "SELECT value FROM user_preferences WHERE key = 'active_skill'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+        (url, saved_skill)
     };
 
-    let clip_output_dir = state
-        .app_handle
+    let app_data_dir = app_handle
         .path()
         .app_data_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("clips");
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let clip_output_dir = app_data_dir.join("clips");
     let _ = std::fs::create_dir_all(&clip_output_dir);
+
+    let chosen_skill_id = skill_id
+        .filter(|s| !s.trim().is_empty())
+        .or(preferred_skill);
+    let loaded_skill = clipper::skills::load_skill(&app_data_dir, chosen_skill_id.as_deref());
 
     let job_id = uuid::Uuid::new_v4().to_string();
 
@@ -2117,7 +2275,7 @@ async fn process_video_file(
         ).map_err(|e| format!("DB error: {}", e))?;
     }
 
-    let _ = state.app_handle.emit(
+    let _ = app_handle.emit(
         "processing-progress",
         serde_json::json!({
             "id": &job_id,
@@ -2148,6 +2306,8 @@ async fn process_video_file(
         "ollama_model": "qwen3:8b",
         "clip_output_dir": clip_output_dir.to_string_lossy().to_string(),
         "feedback_context": feedback_context,
+        "skill_name": loaded_skill.as_ref().map(|s| s.name.clone()),
+        "skill_prompt": loaded_skill.as_ref().map(|s| s.content.clone()),
     });
 
     let start_res = clipper::sidecar::sidecar_request(sidecar, "POST", "/detect/start", Some(body)).await;
@@ -2493,21 +2653,52 @@ async fn get_processing_jobs(
 fn get_clipper_config(
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let conn = state.db.conn()?;
+    let (
+        ollama_url,
+        postiz_url,
+        postiz_api_key,
+        giphy_api_key,
+        scrapebadger_api_key,
+        freesound_api_key,
+        active_skill,
+        parallel_workers,
+    ) = {
+        let conn = state.db.conn()?;
+        let read_pref = |key: &str, default_val: &str| -> String {
+            conn.query_row(
+                "SELECT value FROM user_preferences WHERE key = ?1",
+                rusqlite::params![key],
+                |row| row.get(0),
+            )
+            .unwrap_or_else(|_| default_val.to_string())
+        };
 
-    let ollama_url: String = conn.query_row(
-        "SELECT value FROM user_preferences WHERE key = 'ollama_url'",
-        [], |row| row.get(0),
-    ).unwrap_or_else(|_| "http://localhost:11434".to_string());
-
-    let watch_folders: String = conn.query_row(
-        "SELECT watch_folders FROM recording_config WHERE id = 'default'",
-        [], |row| row.get(0),
-    ).unwrap_or_else(|_| "[]".to_string());
+        (
+            read_pref("ollama_url", "http://localhost:11434"),
+            read_pref("postiz_url", "https://api.postiz.com"),
+            read_pref("postiz_api_key", ""),
+            read_pref("giphy_api_key", ""),
+            read_pref("scrapebadger_api_key", ""),
+            read_pref("freesound_api_key", ""),
+            read_pref("active_skill", "default-gaming"),
+            read_pref("parallel_workers", "2")
+                .parse::<usize>()
+                .unwrap_or(2)
+                .clamp(1, 4),
+        )
+    };
+    let watch_folders = load_watch_folders(&state.db);
 
     Ok(serde_json::json!({
         "ollama_url": ollama_url,
-        "watch_folders": serde_json::from_str::<serde_json::Value>(&watch_folders).unwrap_or(serde_json::json!([])),
+        "postiz_url": postiz_url,
+        "postiz_api_key": postiz_api_key,
+        "giphy_api_key": giphy_api_key,
+        "scrapebadger_api_key": scrapebadger_api_key,
+        "freesound_api_key": freesound_api_key,
+        "active_skill": active_skill,
+        "parallel_workers": parallel_workers,
+        "watch_folders": watch_folders,
     }))
 }
 
@@ -2517,12 +2708,259 @@ fn set_clipper_config(
     value: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
-    let conn = state.db.conn()?;
-    conn.execute(
-        "INSERT OR REPLACE INTO user_preferences (key, value, updated_at) VALUES (?1, ?2, datetime('now'))",
-        rusqlite::params![key, value],
-    ).map_err(|e| format!("DB error: {}", e))?;
+    {
+        let conn = state.db.conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO user_preferences (key, value, updated_at) VALUES (?1, ?2, datetime('now'))",
+            rusqlite::params![&key, &value],
+        )
+        .map_err(|e| format!("DB error: {}", e))?;
+
+        if key == "watch_folders" {
+            let _ = conn.execute(
+                "INSERT INTO recording_config (id, watch_folders) VALUES ('default', ?1) \
+                 ON CONFLICT(id) DO UPDATE SET watch_folders = excluded.watch_folders",
+                rusqlite::params![&value],
+            );
+        }
+    }
+
+    if key == "watch_folders" {
+        reload_file_watcher(state.app_handle.clone());
+    }
     Ok(())
+}
+
+#[tauri::command]
+async fn scan_watch_folders(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<clipper::watcher::ScannedVideo>, String> {
+    let folders = load_watch_folders(&state.db);
+    let processed_paths: std::collections::HashSet<String> = {
+        let conn = state.db.conn()?;
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT source_video FROM clips UNION SELECT DISTINCT source_video FROM processing_jobs WHERE status = 'done'")
+            .map_err(|e| format!("DB error: {}", e))?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Query error: {}", e))?;
+        rows.flatten().map(|s| s.to_lowercase()).collect()
+    };
+
+    let mut videos = tokio::task::spawn_blocking(move || {
+        clipper::watcher::scan_folders_recursive(&folders, 4)
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+
+    for v in &mut videos {
+        v.already_processed = processed_paths.contains(&v.path.to_lowercase());
+    }
+    Ok(videos)
+}
+
+#[tauri::command]
+async fn process_batch_videos(
+    video_paths: Vec<String>,
+    max_concurrency: Option<usize>,
+    skill_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let default_workers: usize = state
+        .db
+        .conn()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT value FROM user_preferences WHERE key = 'parallel_workers'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(2);
+    let concurrency = max_concurrency.unwrap_or(default_workers).clamp(1, 4);
+
+    let mut unique_paths: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in video_paths {
+        let trimmed = p.trim().to_string();
+        if !trimmed.is_empty() && std::path::Path::new(&trimmed).exists() && seen.insert(trimmed.to_lowercase()) {
+            unique_paths.push(trimmed);
+        }
+    }
+
+    let queued = unique_paths.len();
+    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+    let app_handle = state.app_handle.clone();
+
+    for vp in unique_paths {
+        let permit_sem = sem.clone();
+        let h = app_handle.clone();
+        let sk = skill_id.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                return;
+            };
+            if let Err(e) = execute_video_processing(h, vp.clone(), None, sk).await {
+                log::warn!("Batch processing skipped/failed for {}: {}", vp, e);
+            }
+        });
+    }
+
+    Ok(serde_json::json!({
+        "queued": queued,
+        "concurrency": concurrency,
+    }))
+}
+
+#[tauri::command]
+async fn scan_and_process_watch_folders(
+    max_concurrency: Option<usize>,
+    skill_id: Option<String>,
+    include_processed: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let scanned = scan_watch_folders(state.clone()).await?;
+    let inc = include_processed.unwrap_or(false);
+    let to_process: Vec<String> = scanned
+        .into_iter()
+        .filter(|v| inc || !v.already_processed)
+        .map(|v| v.path)
+        .collect();
+    if to_process.is_empty() {
+        return Ok(serde_json::json!({
+            "queued": 0,
+            "concurrency": max_concurrency.unwrap_or(2).clamp(1, 4),
+        }));
+    }
+    process_batch_videos(to_process, max_concurrency, skill_id, state).await
+}
+
+#[tauri::command]
+fn list_processing_skills(state: tauri::State<'_, AppState>) -> Result<Vec<clipper::skills::ProcessingSkill>, String> {
+    let dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    Ok(clipper::skills::list_skills(&dir))
+}
+
+#[tauri::command]
+fn save_processing_skill(
+    id: String,
+    content: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::skills::ProcessingSkill, String> {
+    let dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    clipper::skills::save_skill(&dir, &id, &content)
+}
+
+#[tauri::command]
+fn delete_processing_skill(id: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    clipper::skills::delete_skill(&dir, &id)
+}
+
+#[tauri::command]
+fn shell_open(path: String) -> Result<(), String> {
+    let target = path.trim();
+    if target.eq_ignore_ascii_case("cleanmgr") {
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("cleanmgr.exe")
+                .spawn()
+                .map_err(|e| format!("Failed to open Disk Cleanup: {}", e))?;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "windows"))]
+        return Err("Disk Cleanup is only available on Windows".to_string());
+    }
+    let p = std::path::Path::new(target);
+    if !p.exists() {
+        return Err(format!("Path does not exist: {}", target));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("Failed to open path: {}", e))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Open path only supported on Windows".to_string())
+    }
+}
+
+#[tauri::command]
+async fn proxy_freesound(query: String, api_key: String) -> Result<serde_json::Value, String> {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let url = format!(
+        "https://freesound.org/apiv2/search/text/?query={}&fields=id,name,username,duration,previews&page_size=20&token={}",
+        urlencoding::encode(if query.trim().is_empty() { "gaming sfx" } else { query.trim() }),
+        urlencoding::encode(&api_key),
+    );
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("Freesound error: {}", e))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Freesound returned {}: {}", status, text));
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .map_err(|e| format!("Parse error: {}", e))
+}
+
+#[tauri::command]
+async fn unload_ai_resources(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let ollama_url = state
+        .db
+        .conn()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT value FROM user_preferences WHERE key = 'ollama_url'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://localhost:11434".to_string());
+
+    let mut sidecar_result = serde_json::json!({"status": "skipped"});
+    if let Some(sidecar) = SIDECAR_STATE.get() {
+        if let Ok(res) = clipper::sidecar::sidecar_request(
+            sidecar,
+            "POST",
+            "/cleanup",
+            Some(serde_json::json!({ "ollama_url": ollama_url })),
+        )
+        .await
+        {
+            sidecar_result = res;
+        }
+    }
+    Ok(sidecar_result)
 }
 
 #[tauri::command]
@@ -2946,11 +3384,34 @@ async fn post_to_postiz(
 }
 
 #[tauri::command]
-async fn proxy_giphy(endpoint: String, query: String, api_key: String) -> Result<serde_json::Value, String> {
-    let url = format!("https://api.giphy.com/v1/{}?api_key={}&q={}&limit=20&rating=pg-13",
-        endpoint, api_key, urlencoding::encode(&query));
-    let client = reqwest::Client::new();
+async fn proxy_giphy(
+    endpoint: String,
+    query: String,
+    api_key: String,
+    offset: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let safe_endpoint = match endpoint.as_str() {
+        "gifs/search" | "gifs/trending" | "stickers/search" | "stickers/trending" => endpoint.as_str(),
+        _ => "gifs/trending",
+    };
+    let off = offset.unwrap_or(0);
+    let url = format!(
+        "https://api.giphy.com/v1/{}?api_key={}&q={}&limit=20&offset={}&rating=pg-13",
+        safe_endpoint,
+        urlencoding::encode(&api_key),
+        urlencoding::encode(&query),
+        off
+    );
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
     let resp = client.get(&url).send().await.map_err(|e| format!("GIPHY error: {}", e))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("GIPHY returned {}: {}", status, text));
+    }
     resp.json::<serde_json::Value>().await.map_err(|e| format!("Parse error: {}", e))
 }
 
@@ -3045,16 +3506,7 @@ pub fn run() {
                 }
             });
 
-            let watcher_config = clipper::watcher::WatcherConfig::default();
-            match clipper::watcher::start_watcher(watcher_config, |event| {
-                log::info!("New recording: {} from {} ({} bytes)", event.path, event.source, event.size_bytes);
-            }) {
-                Ok(_watcher) => {
-                    log::info!("File watcher started for recording folders");
-                    std::mem::forget(_watcher);
-                }
-                Err(e) => log::warn!("File watcher failed to start: {}", e),
-            }
+            reload_file_watcher(app.handle().clone());
 
             Ok(())
         })
@@ -3142,6 +3594,7 @@ pub fn run() {
             migrate_instance_to_drive,
             delete_migrated_instance,
             scan_bloatware,
+            shell_open,
             list_clips,
             get_clip,
             update_clip_status,
@@ -3151,6 +3604,13 @@ pub fn run() {
             get_sidecar_status,
             get_log_path,
             process_video_file,
+            process_batch_videos,
+            scan_watch_folders,
+            scan_and_process_watch_folders,
+            list_processing_skills,
+            save_processing_skill,
+            delete_processing_skill,
+            unload_ai_resources,
             cancel_processing_job,
             get_processing_jobs,
             get_clipper_config,
@@ -3174,6 +3634,7 @@ pub fn run() {
             download_model,
             test_ollama,
             proxy_giphy,
+            proxy_freesound,
             get_sfx_list,
             proxy_trending_sounds,
             post_to_postiz,

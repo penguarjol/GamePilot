@@ -34,14 +34,11 @@ export function DistributionHub() {
 
     try {
       const config = await invoke<Record<string, unknown>>("get_clipper_config");
-      const url = config?.postiz_url as string || "";
+      const url = (config?.postiz_url as string) || "https://api.postiz.com";
+      const key = (config?.postiz_api_key as string) || "";
       setPostizUrl(url);
-      setPostizConfigured(url.length > 0 && url !== "https://api.postiz.com");
-    } catch {}
-
-    try {
-      const key = await invoke<string | null>("get_preference", { key: "postiz_api_key" });
-      setPostizKey(key || "");
+      setPostizKey(key);
+      setPostizConfigured(key.trim().length > 0 && url.trim().length > 0);
     } catch {}
 
     try {
@@ -69,8 +66,8 @@ export function DistributionHub() {
           <h2 className="text-2xl font-bold tracking-tight">Posting</h2>
           <p className="text-muted-foreground text-sm">
             {postizConfigured
-              ? "Connected to Postiz. Approved clips post on schedule."
-              : "Configure Postiz in Settings > Clipper to enable auto-posting."}
+              ? `Connected to Postiz (${postizUrl}). Approved clips can be published directly.`
+              : "Configure a free self-hosted Postiz instance (or Postiz Cloud) in Settings > Clip Processing to enable auto-posting."}
           </p>
         </div>
         <Button variant="outline" onClick={() => navigate("/settings")}>Configure Postiz</Button>
@@ -123,41 +120,9 @@ export function DistributionHub() {
           <CardContent className="py-12 text-center">
             <p className="text-muted-foreground text-lg mb-2">No posts yet</p>
             <p className="text-muted-foreground text-sm mb-4">
-              Connect Postiz to start auto-posting your approved clips to TikTok, YouTube Shorts, Instagram Reels, and more.
+              Connect a self-hosted Postiz instance (free via Docker) or Postiz Cloud in Settings to publish approved clips to TikTok, YouTube Shorts, and Instagram Reels.
             </p>
             <Button onClick={() => navigate("/settings")}>Set Up Postiz</Button>
-          </CardContent>
-        </Card>
-      )}
-
-      {postizConfigured && approvedClips.length > 0 && (
-        <Card>
-          <CardContent className="py-4 space-y-3">
-            <p className="text-sm font-medium">Post a Clip</p>
-            <div className="flex gap-2 flex-wrap">
-              {approvedClips.slice(0, 5).map(clip => (
-                <div key={clip.id} className="bg-muted/50 rounded px-3 py-2 text-xs space-y-1">
-                  <p className="font-medium">{clip.title ?? "Untitled"}</p>
-                  <p className="text-muted-foreground">{clip.game_id} - {clip.duration_ms ? `${(clip.duration_ms/1000).toFixed(0)}s` : ""}</p>
-                  <div className="flex gap-1">
-                    {["tiktok", "youtube", "instagram"].map(platform => (
-                      <Button key={platform} variant="ghost" size="sm" className="text-xs h-5 px-1 capitalize" onClick={async () => {
-                        try {
-                          toast.info(`Posting to ${platform}...`);
-                          await invoke("post_to_postiz", {
-                            postizUrl, apiKey: postizKey, platform,
-                            clipTitle: clip.title ?? clip.id, content: `${clip.title ?? "Check out this clip!"} #gaming`,
-                            postType: "now", scheduleDate: null,
-                          });
-                          toast.success(`Posted to ${platform}`);
-                          loadData();
-                        } catch (e) { toast.error(`Post failed: ${e}`); }
-                      }}>{platform}</Button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
           </CardContent>
         </Card>
       )}

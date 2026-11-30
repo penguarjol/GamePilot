@@ -74,9 +74,11 @@ function parseTranscriptSegments(raw: string | null | undefined): CaptionSegment
 }
 
 function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
-  const [tab, setTab] = useState<"sfx" | "trending">("sfx");
+  const [tab, setTab] = useState<"sfx" | "trending" | "freesound">("sfx");
   const [sfxList, setSfxList] = useState<Array<{ id: string; name: string; path: string; size_kb: number }>>([]);
-  const [trendingSounds, setTrendingSounds] = useState<Array<{ title: string; artist: string; rank: number; user_count: number; play_url: string }>>([]);
+  const [trendingSounds, setTrendingSounds] = useState<Array<{ title: string; author?: string; artist?: string; rank?: number; user_count?: number; play_url: string }>>([]);
+  const [freesoundQuery, setFreesoundQuery] = useState("gaming");
+  const [freesoundList, setFreesoundList] = useState<Array<{ id: number; name: string; username: string; duration: number; previewUrl: string }>>([]);
   const [loading, setLoading] = useState(false);
 
   const loadSfx = async () => {
@@ -91,10 +93,44 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
     try {
       const key = await invoke<string | null>("get_preference", { key: "scrapebadger_api_key" }).catch(() => null);
       if (!key) { toast.error("Set ScrapeBadger API key in Settings first"); setLoading(false); return; }
-      const result = await invoke<{ songs: typeof trendingSounds }>("proxy_trending_sounds", { apiKey: key });
+      const result = await invoke<{ songs?: typeof trendingSounds }>("proxy_trending_sounds", { apiKey: key });
       setTrendingSounds(result.songs || []);
     } catch (e) { toast.error(`Failed to load trending: ${e}`); }
     setLoading(false);
+  };
+
+  const searchFreesound = async (q: string) => {
+    setLoading(true);
+    try {
+      const key = await invoke<string | null>("get_preference", { key: "freesound_api_key" }).catch(() => null);
+      if (!key) { toast.error("Set free Freesound API key in Settings first"); setLoading(false); return; }
+      const res = await invoke<{ results?: Array<{ id: number; name: string; username: string; duration: number; previews?: Record<string, string> }> }>(
+        "proxy_freesound",
+        { query: q || "gaming sfx", apiKey: key }
+      );
+      setFreesoundList((res.results || []).map(r => ({
+        id: r.id,
+        name: r.name,
+        username: r.username,
+        duration: r.duration,
+        previewUrl: r.previews?.["preview-hq-mp3"] || r.previews?.["preview-lq-mp3"] || "",
+      })).filter(r => Boolean(r.previewUrl)));
+    } catch (e) { toast.error(`Freesound error: ${e}`); }
+    setLoading(false);
+  };
+
+  const addLocalAudio = async () => {
+    try {
+      const picked = await (await import("@tauri-apps/plugin-dialog")).open({
+        multiple: false,
+        filters: [{ name: "Audio", extensions: ["mp3", "wav", "m4a", "ogg", "flac"] }],
+      });
+      if (typeof picked === "string" && picked) {
+        const name = picked.split(/[/\\]/).pop() || "Local Audio";
+        onAdd({ type: "audio", url: picked, name, artist: "Local File" } as SegmentSource);
+        toast.success(`Added local audio "${name}" — click Apply & Render Preview to mix`);
+      }
+    } catch (e) { toast.error(`Audio import failed: ${e}`); }
   };
 
   useEffect(() => { loadSfx(); }, []);
@@ -102,9 +138,13 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
   return (
     <div className="space-y-2">
       <div className="flex gap-1">
-        <Button variant={tab === "sfx" ? "default" : "outline"} size="sm" className="text-xs flex-1" onClick={() => setTab("sfx")}>Sound Effects</Button>
+        <Button variant={tab === "sfx" ? "default" : "outline"} size="sm" className="text-xs flex-1" onClick={() => setTab("sfx")}>SFX</Button>
         <Button variant={tab === "trending" ? "default" : "outline"} size="sm" className="text-xs flex-1" onClick={() => { setTab("trending"); if (trendingSounds.length === 0) loadTrending(); }}>Trending</Button>
+        <Button variant={tab === "freesound" ? "default" : "outline"} size="sm" className="text-xs flex-1" onClick={() => { setTab("freesound"); if (freesoundList.length === 0) searchFreesound(freesoundQuery); }}>Freesound</Button>
       </div>
+      <Button variant="outline" size="sm" className="w-full text-xs h-7" onClick={addLocalAudio}>
+        Import Local Audio / Music...
+      </Button>
 
       {tab === "sfx" && (
         <div className="space-y-1 max-h-48 overflow-y-auto">
@@ -117,7 +157,7 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
                   const audio = new Audio(convertFileSrc(s.path));
                   audio.play().catch(() => toast.error("Cannot play audio"));
                 }}>Play</Button>
-                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} to composition`); }}>Add</Button>
+                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} — click Apply & Render Preview`); }}>Add</Button>
               </div>
             </div>
           ))}
@@ -128,21 +168,60 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
         <div className="space-y-1 max-h-48 overflow-y-auto">
           {loading && <p className="text-xs text-muted-foreground">Loading trending sounds...</p>}
           {!loading && trendingSounds.length === 0 && <p className="text-xs text-muted-foreground">No trending sounds. Set ScrapeBadger API key in Settings.</p>}
-          {trendingSounds.map((s, i) => (
-            <div key={i} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
-              <div className="min-w-0 flex-1">
-                <p className="text-xs font-medium truncate">{s.title}</p>
-                <p className="text-xs text-muted-foreground truncate">{s.artist} - {(s.user_count / 1000).toFixed(0)}K uses</p>
+          {trendingSounds.map((s, i) => {
+            const creator = s.author || s.artist || "TikTok Audio";
+            const uses = typeof s.user_count === "number" ? `${(s.user_count / 1000).toFixed(0)}K uses` : "";
+            return (
+              <div key={i} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-medium truncate">{s.title}</p>
+                  <p className="text-xs text-muted-foreground truncate">{creator}{uses ? ` · ${uses}` : ""}</p>
+                </div>
+                <div className="flex gap-1 shrink-0">
+                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                    const audio = new Audio(s.play_url);
+                    audio.play().catch(() => toast.error("Cannot play preview stream"));
+                  }}>Play</Button>
+                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "audio", url: s.play_url, name: s.title, artist: creator }); toast.success(`Added "${s.title}" — click Apply & Render Preview`); }}>Add</Button>
+                </div>
               </div>
-              <div className="flex gap-1 shrink-0">
-                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                  const audio = new Audio(s.play_url);
-                  audio.play().catch(() => toast.error("Cannot play"));
-                }}>Play</Button>
-                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "audio", url: s.play_url, name: s.title, artist: s.artist }); toast.success(`Added "${s.title}" to composition`); }}>Add</Button>
+            );
+          })}
+        </div>
+      )}
+
+      {tab === "freesound" && (
+        <div className="space-y-1.5">
+          <div className="flex gap-1">
+            <input
+              type="text"
+              className="flex-1 text-xs bg-muted border border-border rounded px-2 py-1"
+              placeholder="Search free CC audio..."
+              value={freesoundQuery}
+              onChange={e => setFreesoundQuery(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter") searchFreesound(freesoundQuery); }}
+            />
+            <Button variant="outline" size="sm" className="text-xs h-7" onClick={() => searchFreesound(freesoundQuery)}>Go</Button>
+          </div>
+          <div className="space-y-1 max-h-40 overflow-y-auto">
+            {loading && <p className="text-xs text-muted-foreground">Searching Freesound...</p>}
+            {!loading && freesoundList.length === 0 && <p className="text-xs text-muted-foreground">Set a free Freesound API key in Settings to search Creative Commons audio.</p>}
+            {freesoundList.map(s => (
+              <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
+                <div className="min-w-0 flex-1">
+                  <p className="text-xs font-medium truncate">{s.name}</p>
+                  <p className="text-[11px] text-muted-foreground truncate">{s.username} · {s.duration.toFixed(1)}s</p>
+                </div>
+                <div className="flex gap-1 shrink-0">
+                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                    const audio = new Audio(s.previewUrl);
+                    audio.play().catch(() => toast.error("Cannot play audio"));
+                  }}>Play</Button>
+                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "audio", url: s.previewUrl, name: s.name, artist: s.username }); toast.success(`Added "${s.name}"`); }}>Add</Button>
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       )}
     </div>
@@ -150,49 +229,68 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
 }
 
 function GiphyBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
+  const [kind, setKind] = useState<"gifs" | "stickers">("gifs");
   const [query, setQuery] = useState("");
+  const [offset, setOffset] = useState(0);
   const [results, setResults] = useState<Array<{ id: string; title: string; url: string; preview: string }>>([]);
   const [loading, setLoading] = useState(false);
 
-  const search = async (q: string) => {
+  const search = async (q: string, mediaKind: "gifs" | "stickers" = kind, nextOffset = 0, append = false) => {
     setLoading(true);
     try {
       const key = await invoke<string | null>("get_preference", { key: "giphy_api_key" }).catch(() => null);
       if (!key) { toast.error("Set GIPHY API key in Settings first"); setLoading(false); return; }
-      const endpoint = q ? "gifs/search" : "gifs/trending";
+      const endpoint = q ? `${mediaKind}/search` : `${mediaKind}/trending`;
       const result = await invoke<{ data: Array<{ id: string; title: string; images: { fixed_height: { url: string }; fixed_height_still: { url: string } } }> }>(
-        "proxy_giphy", { endpoint, query: q || "", apiKey: key }
+        "proxy_giphy", { endpoint, query: q || "", apiKey: key, offset: nextOffset }
       );
-      setResults((result.data || []).map(g => ({
+      const mapped = (result.data || []).map(g => ({
         id: g.id,
-        title: g.title,
+        title: g.title || "GIF",
         url: g.images?.fixed_height?.url || "",
-        preview: g.images?.fixed_height_still?.url || "",
-      })));
+        preview: g.images?.fixed_height_still?.url || g.images?.fixed_height?.url || "",
+      })).filter(g => Boolean(g.url));
+      setResults(prev => append ? [...prev, ...mapped] : mapped);
+      setOffset(nextOffset);
     } catch (e) { toast.error(`GIPHY error: ${e}`); }
     setLoading(false);
   };
 
-  useEffect(() => { search(""); }, []);
+  useEffect(() => { search("", kind, 0, false); }, [kind]);
 
   return (
     <div className="space-y-2">
       <div className="flex gap-1">
-        <input type="text" className="flex-1 text-xs bg-muted border border-border rounded px-2 py-1" placeholder="Search GIFs..."
-          value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") search(query); }} />
-        <Button variant="outline" size="sm" className="text-xs" onClick={() => search(query)}>Search</Button>
+        <Button variant={kind === "gifs" ? "default" : "outline"} size="sm" className="text-xs flex-1 h-7" onClick={() => setKind("gifs")}>GIFs</Button>
+        <Button variant={kind === "stickers" ? "default" : "outline"} size="sm" className="text-xs flex-1 h-7" onClick={() => setKind("stickers")}>Stickers</Button>
+      </div>
+      <div className="flex gap-1">
+        <input type="text" aria-label="Search GIPHY" className="flex-1 text-xs bg-muted border border-border rounded px-2 py-1" placeholder={kind === "stickers" ? "Search Stickers..." : "Search GIFs..."}
+          value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") search(query, kind, 0, false); }} />
+        <Button variant="outline" size="sm" className="text-xs" onClick={() => search(query, kind, 0, false)}>Search</Button>
       </div>
       <div className="grid grid-cols-3 gap-1 max-h-48 overflow-y-auto">
-        {loading && <p className="col-span-3 text-xs text-muted-foreground">Loading...</p>}
+        {loading && results.length === 0 && <p className="col-span-3 text-xs text-muted-foreground">Loading...</p>}
         {results.map(g => (
-          <div key={g.id} className="relative group cursor-pointer rounded overflow-hidden" onClick={() => { onAdd({ type: "gif", giphy_id: g.id, url: g.url, width: 320, height: 320 }); toast.success(`Added GIF "${g.title}" as overlay`); }}>
+          <div key={`${g.id}-${g.url}`} className="relative group cursor-pointer rounded overflow-hidden bg-muted/40" onClick={() => {
+            onAdd(kind === "stickers"
+              ? { type: "sticker", giphy_id: g.id, url: g.url }
+              : { type: "gif", giphy_id: g.id, url: g.url, width: 320, height: 320 }
+            );
+            toast.success(`Added ${kind === "stickers" ? "Sticker" : "GIF"} "${g.title}" — click Apply & Render Preview`);
+          }}>
             <img src={g.preview || g.url} alt={g.title} className="w-full h-16 object-cover" loading="lazy" />
-            <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+            <div className="pointer-events-none absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
               <span className="text-white text-xs">Add</span>
             </div>
           </div>
         ))}
       </div>
+      {results.length > 0 && (
+        <Button variant="ghost" size="sm" className="w-full text-xs h-6" disabled={loading} onClick={() => search(query, kind, offset + 20, true)}>
+          {loading ? "Loading..." : "Load More"}
+        </Button>
+      )}
     </div>
   );
 }
@@ -434,6 +532,7 @@ export function ClipEditor() {
           transition,
           playback_speed: playbackSpeed,
           track_volumes: trackVolumesPayload(),
+          overlays: compSegments.map(s => s.source),
           codec: "h264",
           quality: "original",
         },
@@ -495,6 +594,7 @@ export function ClipEditor() {
           transition,
           playback_speed: playbackSpeed,
           track_volumes: trackVolumesPayload(),
+          overlays: compSegments.map(s => s.source),
           codec: exportCodec,
           quality: exportQuality,
         },
@@ -928,10 +1028,42 @@ export function ClipEditor() {
 
               <TabsContent value="audio" className="space-y-3 mt-3">
                 <AudioBrowser onAdd={addToComposition} />
+                {compSegments.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-border">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium">Added Overlays & Audio ({compSegments.length})</span>
+                      <Button variant="secondary" size="sm" className="text-[11px] h-6 px-2" disabled={renderingPreview} onClick={() => handleRenderPreview()}>
+                        {renderingPreview ? "Rendering..." : "Render Mix"}
+                      </Button>
+                    </div>
+                    {compSegments.map(seg => (
+                      <div key={seg.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1 text-[11px]">
+                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : seg.id)}</span>
+                        <Button variant="ghost" size="sm" className="h-5 px-1 text-[11px]" onClick={() => setCompSegments(prev => prev.filter(x => x.id !== seg.id))}>Remove</Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </TabsContent>
 
               <TabsContent value="gifs" className="space-y-3 mt-3">
                 <GiphyBrowser onAdd={addToComposition} />
+                {compSegments.length > 0 && (
+                  <div className="space-y-1.5 pt-2 border-t border-border">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-medium">Added Overlays & Audio ({compSegments.length})</span>
+                      <Button variant="secondary" size="sm" className="text-[11px] h-6 px-2" disabled={renderingPreview} onClick={() => handleRenderPreview()}>
+                        {renderingPreview ? "Rendering..." : "Render Overlays"}
+                      </Button>
+                    </div>
+                    {compSegments.map(seg => (
+                      <div key={seg.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1 text-[11px]">
+                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : seg.id)}</span>
+                        <Button variant="ghost" size="sm" className="h-5 px-1 text-[11px]" onClick={() => setCompSegments(prev => prev.filter(x => x.id !== seg.id))}>Remove</Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </TabsContent>
 
               <TabsContent value="export" className="space-y-3 mt-3">

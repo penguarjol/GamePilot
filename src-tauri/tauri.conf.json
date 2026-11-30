@@ -42,7 +42,7 @@
         "enable": true,
         "scope": ["**"]
       },
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https://api.modrinth.com https://cdn.modrinth.com https://github.com https://api.github.com https://127.0.0.1:* http://127.0.0.1:* http://localhost:* https://api.giphy.com https://api.postiz.com https://scrapebadger.com; img-src 'self' asset: http://asset.localhost https://asset.localhost https://cdn.modrinth.com https://media.giphy.com https://media*.giphy.com data:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob: http://127.0.0.1:* http://localhost:*"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' https://api.modrinth.com https://cdn.modrinth.com https://github.com https://api.github.com https://127.0.0.1:* http://127.0.0.1:* http://localhost:* https://api.giphy.com https://api.postiz.com https://scrapebadger.com https://freesound.org; img-src 'self' asset: http://asset.localhost https://asset.localhost https://cdn.modrinth.com https://media.giphy.com https://media*.giphy.com https://*.giphy.com https://*.tiktokcdn.com https://secure.runescape.com data:; media-src 'self' asset: http://asset.localhost https://asset.localhost blob: http://127.0.0.1:* http://localhost:* https://*.tiktokcdn.com https://*.muscdn.com https://cdn.freesound.org https://*.freesound.org"
     }
   },
   "bundle": {

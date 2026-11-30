@@ -83,6 +83,11 @@ export function ProcessingQueue() {
   const [jobs, setJobs] = useState<Job[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
   const [pickingFile, setPickingFile] = useState(false);
+  const [scanningWatch, setScanningWatch] = useState(false);
+  const [discovered, setDiscovered] = useState<Array<{ path: string; filename: string; game_id: string | null; size_bytes: number; already_processed: boolean }>>([]);
+  const [selectedSkill, setSelectedSkill] = useState<string>("default-gaming");
+  const [skills, setSkills] = useState<Array<{ id: string; name: string }>>([]);
+  const [parallelWorkers, setParallelWorkers] = useState<number>(2);
 
   const loadJobs = useCallback(async () => {
     try {
@@ -90,6 +95,50 @@ export function ProcessingQueue() {
       setJobs(result);
     } catch { setJobs([]); }
   }, []);
+
+  useEffect(() => {
+    invoke<Array<{ id: string; name: string }>>("list_processing_skills").then(setSkills).catch(() => {});
+    invoke<Record<string, unknown>>("get_clipper_config").then(cfg => {
+      if (typeof cfg?.active_skill === "string" && cfg.active_skill) setSelectedSkill(cfg.active_skill);
+      if (typeof cfg?.parallel_workers === "number") setParallelWorkers(cfg.parallel_workers);
+    }).catch(() => {});
+  }, []);
+
+  const scanWatchFolders = async () => {
+    setScanningWatch(true);
+    try {
+      const found = await invoke<Array<{ path: string; filename: string; game_id: string | null; size_bytes: number; already_processed: boolean }>>("scan_watch_folders");
+      setDiscovered(found);
+      const pendingCount = found.filter(v => !v.already_processed).length;
+      if (found.length === 0) {
+        toast.info("No videos found in configured watch folders. Add a folder in Settings.");
+      } else {
+        toast.success(`Found ${found.length} video${found.length !== 1 ? "s" : ""} (${pendingCount} unprocessed)`);
+      }
+    } catch (e) {
+      toast.error(`Scan failed: ${e}`);
+    } finally {
+      setScanningWatch(false);
+    }
+  };
+
+  const processWatchBatch = async (paths: string[]) => {
+    if (paths.length === 0) {
+      toast.info("No unprocessed videos selected.");
+      return;
+    }
+    try {
+      const res = await invoke<{ queued: number; concurrency: number }>("process_batch_videos", {
+        videoPaths: paths,
+        maxConcurrency: parallelWorkers,
+        skillId: selectedSkill,
+      });
+      toast.success(`Queued ${res.queued} video${res.queued !== 1 ? "s" : ""} (${res.concurrency} parallel workers)`);
+      setTimeout(() => { loadJobs(); }, 400);
+    } catch (e) {
+      toast.error(`Batch start failed: ${e}`);
+    }
+  };
 
   useEffect(() => {
     loadJobs();
@@ -171,7 +220,11 @@ export function ProcessingQueue() {
       if (!file) return;
       const name = typeof file === "string" ? file.split(/[/\\]/).pop() : String(file);
       toast.info(`Processing: ${name}`);
-      const promise = invoke<Record<string, unknown>>("process_video_file", { videoPath: file, gameId: null });
+      const promise = invoke<Record<string, unknown>>("process_video_file", {
+        videoPath: file,
+        gameId: null,
+        skillId: selectedSkill,
+      });
       setTimeout(() => { loadJobs(); }, 250);
       const result = await promise;
       toast.success(`Done. Found ${result.candidates ?? 0} highlight clips.`);
@@ -224,18 +277,79 @@ export function ProcessingQueue() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap gap-3">
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Processing</h2>
           <p className="text-muted-foreground text-sm">
-            Recordings are analyzed after each session. Clips appear in Review once scored.
+            Analyze single files or scan multi-game watch folders in parallel. Clips appear in Review once scored.
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {skills.length > 0 && (
+            <select
+              aria-label="Processing Skill"
+              className="text-xs bg-muted border border-border rounded px-2 py-1.5"
+              value={selectedSkill}
+              onChange={e => setSelectedSkill(e.target.value)}
+            >
+              {skills.map(s => (
+                <option key={s.id} value={s.id}>{s.name}</option>
+              ))}
+            </select>
+          )}
           <Button onClick={processFile}>Process Video File</Button>
+          <Button variant="secondary" disabled={scanningWatch} onClick={scanWatchFolders}>
+            {scanningWatch ? "Scanning..." : "Scan Watch Folders"}
+          </Button>
           <Button variant="outline" onClick={() => navigate("/settings")}>Watch Folders</Button>
         </div>
       </div>
+
+      {discovered.length > 0 && (
+        <Card>
+          <CardContent className="py-4 space-y-3">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <h3 className="text-sm font-semibold">Watch Folder Recordings ({discovered.length} found)</h3>
+                <p className="text-xs text-muted-foreground">
+                  {discovered.filter(v => !v.already_processed).length} unprocessed · running up to {parallelWorkers} parallel workers
+                </p>
+              </div>
+              <div className="flex gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => processWatchBatch(discovered.filter(v => !v.already_processed).map(v => v.path))}
+                >
+                  Process All New ({discovered.filter(v => !v.already_processed).length})
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setDiscovered([])}>Hide</Button>
+              </div>
+            </div>
+            <div className="space-y-1.5 max-h-52 overflow-y-auto">
+              {discovered.slice(0, 40).map(v => (
+                <div key={v.path} className="flex items-center justify-between gap-2 bg-muted/50 rounded px-2.5 py-1.5 text-xs">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <Badge variant="outline" className="text-[10px] shrink-0">{v.game_id ?? "unknown"}</Badge>
+                    <span className="truncate font-mono">{v.filename}</span>
+                    <span className="text-muted-foreground shrink-0">{(v.size_bytes / (1024 * 1024)).toFixed(0)} MB</span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {v.already_processed && <Badge variant="secondary" className="text-[10px]">Processed</Badge>}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="text-xs h-6 px-2"
+                      onClick={() => processWatchBatch([v.path])}
+                    >
+                      {v.already_processed ? "Re-run" : "Queue"}
+                    </Button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {activeJobs.length > 0 && (
         <div className="space-y-3">

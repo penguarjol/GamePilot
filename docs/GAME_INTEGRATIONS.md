@@ -1,11 +1,11 @@
-# GamePilot Game Integrations Research
+# GamePilot Game Integrations Reference
 
-**Status:** Research / Pre-implementation  
-**Date:** 2026-07-12  
-**Audience:** Implementation agents, architecture reviewers  
-**Related:** `docs/PRD.md` (sections 8.1–8.5), `docs/ADR.md` (ADR-0003, ADR-0014)
+**Status:** Partially Implemented (v3.4.x — Steam discovery, League Live Client API, OSRS/RS3 Hiscores + GE, PoE poe.ninja currency, and Tarkov tarkov.dev ammo + Flea search are live; Riot Match API, RuneLite plugin, and GGG OAuth remain planned)
+**Date:** Updated 2026-11-30  
+**Audience:** Engineers and architecture reviewers  
+**Related:** `README.md`, `docs/STATUS.md`, `docs/ADR.md`
 
-This document catalogs the APIs, data sources, compliance constraints, and integration strategies for each game GamePilot intends to support beyond the Minecraft MVP.
+This document catalogs the APIs, data sources, compliance constraints, and integration strategies for games integrated into GamePilot.
 
 ---
 

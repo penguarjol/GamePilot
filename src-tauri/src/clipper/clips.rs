@@ -179,12 +179,15 @@ pub fn delete_unreviewed_clips_for_source(db: &Database, source_video: &str) -> 
 }
 
 /// Infer canonical GamePilot game_id from a recording's folder path or filename.
+/// Falls back to a clean slug of the immediate parent folder when organized under a multi-game root
+/// (e.g. `Medal/Clips/ARC Raiders/clip.mp4` -> `arc-raiders`).
 pub fn infer_game_from_path(video_path: &str) -> Option<String> {
     let lower = video_path.to_lowercase();
     let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
 
     let patterns: &[(&str, &[&str])] = &[
         ("league", &["leagueoflegends", "league of legends"]),
+        ("tft", &["teamfighttactics", "teamfight tactics"]),
         ("valorant", &["valorant"]),
         ("cs2", &["counterstrike2", "counter-strike 2", "counterstrike", "csgo", "cs2"]),
         ("fortnite", &["fortnite"]),
@@ -195,6 +198,17 @@ pub fn infer_game_from_path(video_path: &str) -> Option<String> {
         ("poe", &["pathofexile", "path of exile"]),
         ("runescape", &["runescape", "oldschoolrunescape", "osrs", "runelite"]),
         ("cod", &["callofduty", "call of duty", "warzone", "blackops"]),
+        ("pubg", &["pubg", "playerunknownsbattlegrounds"]),
+        ("rocket-league", &["rocketleague", "rocket league"]),
+        ("roblox", &["roblox"]),
+        ("destiny2", &["destiny2", "destiny 2"]),
+        ("battlefield", &["battlefield"]),
+        ("arc-raiders", &["arcraiders", "arc raiders"]),
+        ("project-zomboid", &["projectzomboid", "project zomboid"]),
+        ("civ6", &["civilizationvi", "civilization vi"]),
+        ("yugioh", &["yugioh", "yu-gi-oh"]),
+        ("mtg-arena", &["magicthegathering", "mtg arena"]),
+        ("pokemmo", &["pokemmo"]),
     ];
 
     for (game_id, needles) in patterns {
@@ -204,6 +218,36 @@ pub fn infer_game_from_path(video_path: &str) -> Option<String> {
             }
         }
     }
+
+    // Dynamic fallback for multi-game libraries (e.g. Medal/Clips/<Game Folder>/<file>.mp4)
+    let generic_folders: &[&str] = &[
+        "temp", "tmp", "clips", "videos", "captures", "recordings", "medal", "obs",
+        "downloads", "desktop", "documents", "users", "media", "output", "exports",
+        "gamepilot", "nvidia", "shadowplay", "geforce", "outplayed",
+    ];
+    let p = std::path::Path::new(video_path);
+    if let Some(parent_name) = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) {
+        let trimmed = parent_name.trim();
+        let parent_lower = trimmed.to_lowercase();
+        if trimmed.len() >= 2
+            && !generic_folders.contains(&parent_lower.as_str())
+            && !parent_lower.starts_with("gp_")
+            && !parent_lower.starts_with("tmp")
+        {
+            let slug: String = parent_lower
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .split('-')
+                .filter(|seg| !seg.is_empty())
+                .collect::<Vec<_>>()
+                .join("-");
+            if slug.len() >= 2 {
+                return Some(slug);
+            }
+        }
+    }
+
     None
 }
 
@@ -216,6 +260,14 @@ mod tests {
         assert_eq!(
             infer_game_from_path(r"E:\Game Utilities\Medal\Clips\League of Legends\MedalTVLeagueofLegends20261109.mp4"),
             Some("league".to_string())
+        );
+        assert_eq!(
+            infer_game_from_path(r"E:\Game Utilities\Medal\Clips\ARC Raiders\raid1.mp4"),
+            Some("arc-raiders".to_string())
+        );
+        assert_eq!(
+            infer_game_from_path(r"E:\Game Utilities\Medal\Clips\Peak\climb.mp4"),
+            Some("peak".to_string())
         );
         assert_eq!(
             infer_game_from_path(r"C:\Videos\Valorant\ace_clutch.mp4"),

@@ -353,9 +353,10 @@ pub async fn lookup_ge_price(item_id: u32) -> Result<GrandExchangeItem, String> 
         description: item["description"].as_str().unwrap_or("").to_string(),
         current_price: item["current"]["price"]
             .as_str()
-            .or_else(|| item["current"]["price"].as_i64().map(|_| ""))
-            .unwrap_or("")
-            .to_string(),
+            .map(|s| s.to_string())
+            .or_else(|| item["current"]["price"].as_i64().map(|n| n.to_string()))
+            .or_else(|| item["current"]["price"].as_u64().map(|n| n.to_string()))
+            .unwrap_or_default(),
         icon: item["icon"].as_str().unwrap_or("").to_string(),
         members: item["members"].as_str() == Some("true"),
     })

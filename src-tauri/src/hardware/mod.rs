@@ -169,13 +169,16 @@ pub fn collect_process_info(ignore_patterns: &[String]) -> Vec<ProcessInfo> {
     std::thread::sleep(std::time::Duration::from_millis(200));
     sys.refresh_all();
 
+    let logical_cpus = sys.cpus().len().max(1) as f32;
+
     let mut processes: Vec<ProcessInfo> = sys
         .processes()
         .values()
         .map(|p| {
             let name = p.name().to_lowercase();
             let ram_mb = p.memory() as f64 / (1024.0 * 1024.0);
-            let cpu = p.cpu_usage();
+            // sysinfo reports per-core CPU (0..100*cores); normalize to 0..100% system CPU like Task Manager
+            let cpu = (p.cpu_usage() / logical_cpus).clamp(0.0, 100.0);
 
             let (category, is_hog, rec) = categorize_process(&name, ram_mb, cpu);
 
@@ -214,17 +217,19 @@ pub fn collect_telemetry_sample() -> TelemetrySample {
     std::thread::sleep(std::time::Duration::from_millis(100));
     sys.refresh_all();
 
+    let logical_cpus = sys.cpus().len().max(1) as f32;
+
     let top_processes: Vec<ProcessSnapshot> = {
         let mut procs: Vec<_> = sys
             .processes()
             .values()
-            .filter(|p| p.memory() > 50 * 1024 * 1024 || p.cpu_usage() > 2.0)
             .map(|p| ProcessSnapshot {
                 name: p.name().to_string(),
                 pid: p.pid().as_u32(),
-                cpu_percent: p.cpu_usage(),
+                cpu_percent: (p.cpu_usage() / logical_cpus).clamp(0.0, 100.0),
                 ram_mb: p.memory() as f64 / (1024.0 * 1024.0),
             })
+            .filter(|p| p.ram_mb > 50.0 || p.cpu_percent > 1.0)
             .collect();
         procs.sort_by(|a, b| {
             b.cpu_percent
@@ -237,7 +242,7 @@ pub fn collect_telemetry_sample() -> TelemetrySample {
 
     TelemetrySample {
         timestamp: chrono::Utc::now().to_rfc3339(),
-        cpu_percent: sys.global_cpu_info().cpu_usage(),
+        cpu_percent: sys.global_cpu_info().cpu_usage().clamp(0.0, 100.0),
         ram_used_mb: sys.used_memory() / (1024 * 1024),
         ram_available_mb: sys.available_memory() / (1024 * 1024),
         top_processes,
@@ -247,11 +252,12 @@ pub fn collect_telemetry_sample() -> TelemetrySample {
 pub fn collect_self_metrics() -> SelfMetrics {
     let mut sys = System::new_all();
     sys.refresh_all();
+    let logical_cpus = sys.cpus().len().max(1) as f32;
     let pid = sysinfo::get_current_pid().unwrap();
 
     match sys.process(pid) {
         Some(p) => SelfMetrics {
-            cpu_percent: p.cpu_usage(),
+            cpu_percent: (p.cpu_usage() / logical_cpus).clamp(0.0, 100.0),
             ram_mb: p.memory() as f64 / (1024.0 * 1024.0),
         },
         None => SelfMetrics {

@@ -812,6 +812,51 @@ def main() -> None:
                 has_ov_sfx = page.locator("[aria-label='Overlay Paired SFX']").count() > 0
                 record("Editor / Draggable Overlay Canvas + Overlay FX & Paired SFX selectors", has_drag_box and has_ov_fx and has_ov_sfx, f"draggable={has_drag_box}, overlay_fx={has_ov_fx}, overlay_sfx={has_ov_sfx}")
 
+                # Verify v3.5.1 Built-in Video FX panel + Rendered Preview Overlay Lock Badge
+                page.get_by_role("tab", name="Effects").click()
+                time.sleep(0.3)
+                has_vfx_panel = page.locator("[data-testid='builtin-vfx-panel']").count() > 0
+                vfx_exp_btn = page.locator("[data-testid='add-vfx-explosion']")
+                vfx_added_on_canvas = False
+                if vfx_exp_btn.count() > 0:
+                    vfx_exp_btn.first.click()
+                    time.sleep(0.3)
+                    vfx_added_on_canvas = (
+                        page.locator("[data-testid='overlay-canvas']").count() > 0
+                        and "Explosion" in page.locator("[data-testid='overlay-canvas']").inner_text()
+                    )
+                record(
+                    "Editor / Built-in Video FX panel adds draggable VFX overlay",
+                    has_vfx_panel and vfx_added_on_canvas,
+                    f"panel={has_vfx_panel}, explosion_on_canvas={vfx_added_on_canvas}",
+                )
+
+                # Switch to rendered preview (Custom Preview or AI Edit) -> overlay-canvas hidden & lock badge shown
+                rendered_btn = page.get_by_role("button", name="Custom Preview", exact=True)
+                if rendered_btn.count() == 0:
+                    rendered_btn = page.get_by_role("button", name="AI Edit", exact=True)
+                overlay_hidden_in_rendered = False
+                lock_badge_shown = False
+                restored_on_click = False
+                if rendered_btn.count() > 0:
+                    rendered_btn.first.click()
+                    time.sleep(0.35)
+                    overlay_hidden_in_rendered = page.locator("[data-testid='overlay-canvas']").count() == 0
+                    lock_badge = page.locator("[data-testid='rendered-overlay-lock-badge']")
+                    lock_badge_shown = lock_badge.count() > 0
+                    if lock_badge_shown:
+                        lock_badge.first.click()
+                        time.sleep(0.35)
+                        restored_on_click = (
+                            page.locator("[data-testid='overlay-canvas']").count() > 0
+                            and page.locator("[data-testid='rendered-overlay-lock-badge']").count() == 0
+                        )
+                record(
+                    "Editor / Rendered preview hides draggable overlays & lock badge restores Original",
+                    overlay_hidden_in_rendered and lock_badge_shown and restored_on_click,
+                    f"hidden={overlay_hidden_in_rendered}, badge={lock_badge_shown}, restored={restored_on_click}",
+                )
+
                 # Verify Speaker Voice Profiles CRUD & Caption Color Profiles
                 orig_sp = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_speaker_profiles')") or []
                 saved_sp = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('save_speaker_profile', { speakerId: 'speaker_e2e', name: 'E2E Teammate', color: '#ff00aa' })") or {}

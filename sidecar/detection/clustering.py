@@ -16,6 +16,53 @@ _DEATH_WORDS = (
     "missed", "throw", "banning", "not balanced", "died", "dead",
     "int", "feeding", "retarded", "trash", "dumbass",
 )
+_REACTION_KEYWORDS = (
+    "no way", "let's go", "lets go", "wtf", "holy", "insane", "crazy",
+    "bro", "bruh", "oh my god", "omg", "what the", "headshot", "one shot",
+    "clip it", "clip that", "unbelievable", "actually", "cooked",
+)
+_BRACKET_TAG_RE = re.compile(r"[\[\(][^\]\)]*[\]\)]")
+_WORD_RE = re.compile(r"[a-z0-9]+(?:['-][a-z0-9]+)?")
+_WHISPER_HALLUCINATION_PHRASES = (
+    "thank you for watching",
+    "thanks for watching",
+    "thanks for listening",
+    "thank you very much",
+    "thank you so much",
+    "thank you",
+    "like and subscribe",
+    "please subscribe",
+    "see you next time",
+    "see you in the next",
+    "bye bye",
+    "goodbye",
+    "blank audio",
+)
+_FILLER_WORDS = frozenset({
+    "you", "yeah", "yea", "yep", "nope", "uh", "um", "umm", "er", "erm",
+    "ok", "okay", "bye", "subscribe", "music", "applause", "laughter",
+    "silence", "thanks", "thank", "oh", "ah", "hmm", "hm", "mhm", "huh",
+})
+
+
+def has_meaningful_speech(transcript: str) -> bool:
+    """Return True only when transcript contains real spoken content beyond fillers/Whisper hallucinations."""
+    if not transcript or not transcript.strip():
+        return False
+    cleaned = _BRACKET_TAG_RE.sub(" ", transcript).lower()
+    cleaned = cleaned.replace("♪", " ")
+    for phrase in _WHISPER_HALLUCINATION_PHRASES:
+        cleaned = re.sub(rf"\b{re.escape(phrase)}\b", " ", cleaned)
+
+    words = _WORD_RE.findall(cleaned)
+    meaningful = [w for w in words if w not in _FILLER_WORDS]
+    if len(meaningful) >= 3:
+        return True
+    if len(meaningful) >= 2:
+        joined = " ".join(meaningful)
+        if any(k in joined for k in _KILL_WORDS) or any(k in joined for k in _DEATH_WORDS) or any(k in joined for k in _REACTION_KEYWORDS):
+            return True
+    return False
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -54,17 +101,62 @@ def _extract_transcript_window(
     return " ".join(parts).strip(), matched
 
 
-def compute_clip_motion_score(video_path: Optional[str], start_ms: int, end_ms: int) -> float:
-    """Estimate gameplay visual action intensity (0.0..1.0) by sampling frames across the clip window."""
+def _extract_extended_transcript_context(
+    segments: list[dict],
+    start_ms: int,
+    end_ms: int,
+    lookback_ms: int = 20000,
+    lookahead_ms: int = 25000,
+) -> str:
+    """Format timestamped lines covering [start_ms - lookback_ms, end_ms + lookahead_ms]
+    with BEFORE / IN CLIP / AFTER markers so the LLM can pick natural cut boundaries."""
+    if not segments:
+        return ""
+    win_start_s = max(0.0, (start_ms - lookback_ms) / 1000.0)
+    win_end_s = (end_ms + lookahead_ms) / 1000.0
+    clip_start_s = start_ms / 1000.0
+    clip_end_s = end_ms / 1000.0
+    lines: list[str] = []
+    for seg in segments:
+        s0 = float(seg.get("start", 0.0))
+        s1 = float(seg.get("end", 0.0))
+        if s1 < win_start_s or s0 > win_end_s:
+            continue
+        txt = str(seg.get("text", "")).strip()
+        if not txt:
+            continue
+        if s1 < clip_start_s:
+            tag = "BEFORE"
+        elif s0 > clip_end_s:
+            tag = "AFTER"
+        else:
+            tag = "IN CLIP"
+        spk = str(seg.get("speaker_id") or "").strip()
+        prefix = f"{spk}: " if spk else ""
+        lines.append(f"[{_fmt_time(int(round(s0 * 1000)))} | {s0:.1f}s] [{tag}] {prefix}{txt}")
+    return "\n".join(lines)
+
+
+def compute_clip_visual_metrics(
+    video_path: Optional[str],
+    start_ms: int,
+    end_ms: int,
+) -> tuple[float, float]:
+    """Estimate (motion_score, static_ratio) across the clip window.
+
+    Uses a robust median + 75th-percentile blend so a single lobby->loading cut cannot
+    fake high gameplay motion, and reports static_ratio (fraction of adjacent frame pairs
+    with mean abs diff < 2.5) to flag loading screens / menus.
+    """
     if not video_path:
-        return 0.45
+        return 0.45, 0.0
     try:
         import cv2
         import numpy as np
 
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
-            return 0.45
+            return 0.45, 0.0
         try:
             dur_ms = max(1000, end_ms - start_ms)
             sample_count = 10
@@ -82,14 +174,24 @@ def compute_clip_motion_score(video_path: Optional[str], start_ms: int, end_ms: 
                     diffs.append(float(np.mean(np.abs(gray - prev_gray))))
                 prev_gray = gray
             if not diffs:
-                return 0.45
-            mean_diff = sum(diffs) / len(diffs)
-            # Typical idle/grey screen diff ~2-6; active teamfight/combat diff ~14-35+
-            return round(min(1.0, max(0.1, (mean_diff - 3.0) / 25.0)), 3)
+                return 0.45, 0.0
+            arr = np.array(diffs, dtype=np.float32)
+            median_diff = float(np.median(arr))
+            p75_diff = float(np.percentile(arr, 75))
+            robust_diff = 0.7 * median_diff + 0.3 * p75_diff
+            static_ratio = round(sum(1 for d in diffs if d < 2.5) / len(diffs), 3)
+            # Typical idle/loading screen diff ~0-2.5; active teamfight/combat diff ~14-35+
+            motion_score = round(min(1.0, max(0.1, (robust_diff - 3.0) / 25.0)), 3)
+            return motion_score, static_ratio
         finally:
             cap.release()
     except Exception:
-        return 0.45
+        return 0.45, 0.0
+
+
+def compute_clip_motion_score(video_path: Optional[str], start_ms: int, end_ms: int) -> float:
+    """Estimate gameplay visual action intensity (0.0..1.0) by sampling frames across the clip window."""
+    return compute_clip_visual_metrics(video_path, start_ms, end_ms)[0]
 
 
 def _skill_keywords(game_skill: Optional[dict]) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
@@ -211,6 +313,7 @@ def _compute_baseline_scores(
     motion_score: float,
     feedback_context: Optional[dict] = None,
     game_skill: Optional[dict] = None,
+    static_ratio: float = 0.0,
 ) -> dict:
     """Compute calibrated multi-signal scores respecting Game Skill weights and learned feedback."""
     audio_confs = [float(c.get("confidence", 0.0)) for c in cluster if c.get("signal") == "audio"]
@@ -298,7 +401,25 @@ def _compute_baseline_scores(
     montage = int(round(min(cap, max(20.0, montage_raw))))
     viral = int(round(min(cap, max(20.0, viral_raw))))
 
-    if not transcript and whisper_val == 0.0 and not has_telemetry:
+    meaningful_speech = has_meaningful_speech(transcript)
+    is_loading_screen = (
+        static_ratio >= 0.70
+        and motion_score < 0.25
+        and not meaningful_speech
+        and not has_telemetry
+    )
+
+    if is_loading_screen:
+        skill = min(32, skill)
+        funny = min(32, funny)
+        montage = min(32, montage)
+        viral = min(32, viral)
+    elif not meaningful_speech and not has_telemetry and motion_score < 0.35:
+        skill = max(14, skill - 18)
+        funny = max(14, funny - 18)
+        montage = max(14, montage - 18)
+        viral = max(14, viral - 18)
+    elif not transcript and whisper_val == 0.0 and not has_telemetry:
         funny = max(18, funny - 14)
         viral = max(18, viral - 12)
 
@@ -317,7 +438,10 @@ def _compute_baseline_scores(
     low_motion_genre = game_skill is not None and w_motion <= 0.15
     motion_ok = True if (low_motion_genre or has_telemetry) else (motion_score >= 0.4)
 
-    if composite >= standalone_bar and (distinct_signals >= 2 or has_telemetry) and motion_ok:
+    if is_loading_screen:
+        fmt_rec = "skip"
+        theme = "Loading / Menu"
+    elif composite >= standalone_bar and (distinct_signals >= 2 or has_telemetry) and motion_ok:
         fmt_rec = "standalone"
         theme = "Highlight Plays" if has_play_evidence else "Hype Moments"
     elif has_frustration:
@@ -342,10 +466,11 @@ def _compute_baseline_scores(
         "format_recommendation": fmt_rec,
         "collection_theme": theme,
         "motion_score": motion_score,
+        "static_ratio": static_ratio,
     }
 
 
-def _describe_signal_summary(cluster: list[dict], motion_score: float) -> str:
+def _describe_signal_summary(cluster: list[dict], motion_score: float, static_ratio: float = 0.0) -> str:
     telemetry_items = [c for c in cluster if c.get("signal") == "telemetry"]
     audio_items = [c for c in cluster if c.get("signal") == "audio"]
     scene_items = [c for c in cluster if c.get("signal") == "scene"]
@@ -374,6 +499,8 @@ def _describe_signal_summary(cluster: list[dict], motion_score: float) -> str:
         parts.append(f"{len(whisper_items)} reaction word(s) ({', '.join(words[:5])})")
     motion_label = "high" if motion_score >= 0.6 else ("moderate" if motion_score >= 0.35 else "low")
     parts.append(f"visual gameplay motion: {motion_label} ({int(motion_score * 100)}%)")
+    if static_ratio >= 0.65:
+        parts.append(f"WARNING: {int(round(static_ratio * 100))}% static/loading frames detected")
     return "; ".join(parts)
 
 
@@ -408,7 +535,7 @@ def cluster_candidates(
     pre_pad_ms: int = 6000,
     post_pad_ms: int = 5000,
     min_clip_ms: int = 8000,
-    max_clip_ms: int = 35000,
+    max_clip_ms: int = 75000,
     max_clips: int = 16,
     game_skill: Optional[dict] = None,
     telemetry_events: Optional[list[dict]] = None,
@@ -533,9 +660,15 @@ def cluster_candidates(
         )
 
         transcript, win_segments = _extract_transcript_window(segments, start_ms, end_ms)
-        motion_score = compute_clip_motion_score(video_path, start_ms, end_ms)
+        ext_transcript = _extract_extended_transcript_context(segments, start_ms, end_ms)
+        motion_score, static_ratio = compute_clip_visual_metrics(video_path, start_ms, end_ms)
         scoring = _compute_baseline_scores(
-            cluster, transcript, motion_score, feedback_context, game_skill=game_skill
+            cluster,
+            transcript,
+            motion_score,
+            feedback_context,
+            game_skill=game_skill,
+            static_ratio=static_ratio,
         )
         title = _fallback_title(cluster, transcript, peak_ts)
 
@@ -580,12 +713,14 @@ def cluster_candidates(
             "format_recommendation": scoring["format_recommendation"],
             "collection_theme": scoring["collection_theme"],
             "motion_score": motion_score,
+            "static_ratio": static_ratio,
             "transcript": transcript or None,
             "transcript_segments": win_segments,
+            "extended_transcript": ext_transcript or None,
             "telemetry_events": clip_telemetry,
             "rationale": None,
             "signal": "+".join(sorted(distinct_signals)) or "composite",
-            "signal_summary": _describe_signal_summary(cluster, motion_score),
+            "signal_summary": _describe_signal_summary(cluster, motion_score, static_ratio=static_ratio),
             "signals": signals_list,
         })
 
@@ -609,3 +744,164 @@ def cluster_candidates(
 
     merged.sort(key=lambda c: (c["composite_score"], c["confidence"], len(c["signals"])), reverse=True)
     return merged[:eff_max_clips]
+
+
+def chain_adjacent_clips(
+    clips: list[dict],
+    transcript_segments: Optional[list[dict]] = None,
+    duration_ms: int = 0,
+    max_gap_ms: int = 12000,
+    max_chained_ms: int = 110000,
+) -> list[dict]:
+    """Merge consecutive non-skip clips that are adjacent or flagged with chain_with_next.
+
+    Preserves skip clips untouched (filtering is handled by the caller) and returns clips
+    sorted by (composite_score, confidence) descending.
+    """
+    if not clips:
+        return []
+
+    non_skip = [dict(c) for c in clips if str(c.get("format_recommendation") or "").lower() != "skip"]
+    skipped = [dict(c) for c in clips if str(c.get("format_recommendation") or "").lower() == "skip"]
+
+    if len(non_skip) <= 1:
+        combined = non_skip + skipped
+        combined.sort(key=lambda c: (float(c.get("composite_score", 0.0)), float(c.get("confidence", 0.0))), reverse=True)
+        return combined
+
+    non_skip.sort(key=lambda c: (int(c.get("start_time_ms", 0)), int(c.get("end_time_ms", 0))))
+    chained: list[dict] = [non_skip[0]]
+
+    for nxt in non_skip[1:]:
+        prev = chained[-1]
+        prev_start = int(prev.get("start_time_ms", 0))
+        prev_end = int(prev.get("end_time_ms", prev_start + int(prev.get("duration_ms", 10000))))
+        nxt_start = int(nxt.get("start_time_ms", 0))
+        nxt_end = int(nxt.get("end_time_ms", nxt_start + int(nxt.get("duration_ms", 10000))))
+
+        gap = nxt_start - prev_end
+        new_start = min(prev_start, nxt_start)
+        new_end = max(prev_end, nxt_end)
+        if duration_ms > 0:
+            new_end = min(duration_ms, new_end)
+        combined_dur = new_end - new_start
+
+        should_chain = (
+            combined_dur <= max_chained_ms
+            and (
+                gap <= max_gap_ms
+                or (bool(prev.get("chain_with_next")) and gap <= 20000)
+            )
+        )
+        if not should_chain:
+            chained.append(nxt)
+            continue
+
+        prev_rank = (float(prev.get("composite_score", 0.0)), float(prev.get("confidence", 0.0)))
+        nxt_rank = (float(nxt.get("composite_score", 0.0)), float(nxt.get("confidence", 0.0)))
+        primary = dict(prev) if prev_rank >= nxt_rank else dict(nxt)
+
+        prev_moods = prev.get("mood_scores") or {}
+        nxt_moods = nxt.get("mood_scores") or {}
+        merged_moods = {
+            k: int(max(int(prev_moods.get(k, 0)), int(nxt_moods.get(k, 0))))
+            for k in ("skill", "funny", "montage", "viral")
+        }
+        best_composite = max(
+            float(prev.get("composite_score", 0.0)),
+            float(nxt.get("composite_score", 0.0)),
+            float(max(merged_moods.values())),
+        )
+
+        # Combine & dedupe signals
+        merged_signals: list[dict] = []
+        seen_sig: set[tuple[str, int, str]] = set()
+        for src_clip in (prev, nxt):
+            for s in src_clip.get("signals") or []:
+                if not isinstance(s, dict):
+                    continue
+                key = (
+                    str(s.get("signal_type") or ""),
+                    int(s.get("timestamp_ms", 0)),
+                    str(s.get("signal_data") or ""),
+                )
+                if key not in seen_sig:
+                    seen_sig.add(key)
+                    merged_signals.append(s)
+        merged_signals.sort(key=lambda s: int(s.get("timestamp_ms", 0)))
+
+        # Combine & dedupe telemetry events
+        merged_telemetry: list[dict] = []
+        seen_tel: set[tuple[int, str, str]] = set()
+        for src_clip in (prev, nxt):
+            for ev in src_clip.get("telemetry_events") or []:
+                if not isinstance(ev, dict):
+                    continue
+                key = (
+                    int(ev.get("timestamp_ms", 0)),
+                    str(ev.get("event_type") or ev.get("type") or ""),
+                    str(ev.get("label") or ""),
+                )
+                if key not in seen_tel:
+                    seen_tel.add(key)
+                    merged_telemetry.append(ev)
+
+        # Re-extract transcript & segments over the full chained window
+        if transcript_segments is not None:
+            merged_txt, merged_segs = _extract_transcript_window(transcript_segments, new_start, new_end)
+        else:
+            seen_segs: set[tuple[float, float, str]] = set()
+            merged_segs = []
+            for src_clip in (prev, nxt):
+                for seg in src_clip.get("transcript_segments") or []:
+                    if not isinstance(seg, dict):
+                        continue
+                    s_key = (
+                        round(float(seg.get("start", 0.0)), 2),
+                        round(float(seg.get("end", 0.0)), 2),
+                        str(seg.get("text", "")).strip(),
+                    )
+                    if s_key[2] and s_key not in seen_segs:
+                        seen_segs.add(s_key)
+                        merged_segs.append(dict(seg))
+            merged_segs.sort(key=lambda seg: float(seg.get("start", 0.0)))
+            if merged_segs:
+                merged_txt = " ".join(str(seg.get("text", "")).strip() for seg in merged_segs if seg.get("text")).strip()
+            else:
+                parts = [str(p).strip() for p in (prev.get("transcript"), nxt.get("transcript")) if p and str(p).strip()]
+                merged_txt = " ".join(parts).strip()
+
+        sig_tokens: set[str] = set()
+        for src_clip in (prev, nxt):
+            for tok in str(src_clip.get("signal") or "").split("+"):
+                tok = tok.strip()
+                if tok:
+                    sig_tokens.add(tok)
+
+        fmt_rec = (
+            "standalone"
+            if ("standalone" in (prev.get("format_recommendation"), nxt.get("format_recommendation")))
+            else primary.get("format_recommendation")
+        )
+
+        primary["start_time_ms"] = int(new_start)
+        primary["end_time_ms"] = int(new_end)
+        primary["duration_ms"] = int(max(1000, new_end - new_start))
+        primary["mood_scores"] = merged_moods
+        primary["composite_score"] = best_composite
+        primary["confidence"] = max(float(prev.get("confidence", 0.0)), float(nxt.get("confidence", 0.0)))
+        primary["motion_score"] = max(float(prev.get("motion_score", 0.0)), float(nxt.get("motion_score", 0.0)))
+        primary["format_recommendation"] = fmt_rec
+        primary["signals"] = merged_signals
+        primary["telemetry_events"] = merged_telemetry
+        primary["signal"] = "+".join(sorted(sig_tokens)) or primary.get("signal") or "composite"
+        primary["transcript"] = merged_txt or None
+        primary["transcript_segments"] = merged_segs
+        primary["chain_with_next"] = bool(nxt.get("chain_with_next", False))
+        primary["chained"] = True
+
+        chained[-1] = primary
+
+    combined = chained + skipped
+    combined.sort(key=lambda c: (float(c.get("composite_score", 0.0)), float(c.get("confidence", 0.0))), reverse=True)
+    return combined

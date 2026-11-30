@@ -9,7 +9,11 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import type { Clip, KeyMoment, SegmentSource } from "@/types";
+import type { Clip, KeyMoment, SegmentSource as BaseSegmentSource } from "@/types";
+
+type SegmentSource =
+  | BaseSegmentSource
+  | { type: "vfx"; preset_id: string; label: string };
 
 const VOICE_PRESETS = [
   { id: "none", name: "Original" },
@@ -68,10 +72,41 @@ const DEFAULT_MEME_TEXTS: Array<{ id: string; text: string; style: string }> = [
 
 const FAVORITES_STORAGE_KEY = "gamepilot_giphy_favorites_v1";
 
+interface VfxPreset {
+  id: string;
+  label: string;
+  description?: string;
+  default_sfx?: string;
+  default_duration_s?: number;
+}
+
+const DEFAULT_VFX_PRESETS: VfxPreset[] = [
+  { id: "explosion", label: "Explosion", description: "Fiery burst blast", default_sfx: "explosion", default_duration_s: 0.85 },
+  { id: "shockwave", label: "Shockwave", description: "Expanding impact ring", default_sfx: "vine_boom", default_duration_s: 0.75 },
+  { id: "fire_sparks", label: "Fire Sparks", description: "Flying embers & sparks", default_sfx: "explosion", default_duration_s: 1.0 },
+  { id: "confetti", label: "Confetti", description: "Victory confetti burst", default_sfx: "ding", default_duration_s: 1.4 },
+  { id: "comic_boom", label: "Comic BOOM!", description: "Pop-art impact badge", default_sfx: "vine_boom", default_duration_s: 0.9 },
+  { id: "screen_flash", label: "Screen Flash", description: "Full-frame impact flash", default_sfx: "mlg_hitmarker", default_duration_s: 0.45 },
+  { id: "speed_lines", label: "Speed Lines", description: "Anime motion lines", default_sfx: "none", default_duration_s: 1.1 },
+  { id: "glitch_hit", label: "Glitch Hit", description: "RGB chromatic hit", default_sfx: "mlg_hitmarker", default_duration_s: 0.6 },
+];
+
+const VFX_ICON_MAP: Record<string, string> = {
+  explosion: "💥",
+  shockwave: "⚡",
+  fire_sparks: "✨",
+  confetti: "🎉",
+  comic_boom: "🗯️",
+  screen_flash: "⚡",
+  speed_lines: "💨",
+  glitch_hit: "📺",
+};
+
 interface NativeAssetsResponse {
   builtin_meme_texts?: Array<{ id: string; text: string; style: string; color?: string }>;
   meme_texts?: Array<{ id: string; text: string; style: string }>;
   badges?: Array<{ id: string; label: string }>;
+  vfx_presets?: VfxPreset[];
   local_stickers: Array<{ name: string; path: string }>;
   local_sfx: Array<{ name: string; path: string }>;
   local_music: Array<{ name: string; path: string }>;
@@ -175,7 +210,13 @@ type OverlayEffect =
   | "fade_inout"
   | "shake"
   | "spin"
-  | "explosion";
+  | "explosion"
+  | "shockwave"
+  | "fire_sparks"
+  | "confetti"
+  | "comic_boom"
+  | "screen_flash"
+  | "glitch_hit";
 
 type OverlayPairedSfx =
   | "none"
@@ -187,6 +228,21 @@ type OverlayPairedSfx =
   | "mlg_hitmarker"
   | "ding";
 
+function toOverlayPairedSfx(val?: string): OverlayPairedSfx {
+  if (
+    val === "explosion" ||
+    val === "vine_boom" ||
+    val === "airhorn" ||
+    val === "bruh" ||
+    val === "sad_violin" ||
+    val === "mlg_hitmarker" ||
+    val === "ding"
+  ) {
+    return val;
+  }
+  return "none";
+}
+
 const OVERLAY_EFFECTS: Array<{ id: OverlayEffect; label: string }> = [
   { id: "none", label: "None" },
   { id: "pop_in", label: "Pop In" },
@@ -195,6 +251,12 @@ const OVERLAY_EFFECTS: Array<{ id: OverlayEffect; label: string }> = [
   { id: "shake", label: "Shake" },
   { id: "spin", label: "Spin" },
   { id: "explosion", label: "Explosion Burst" },
+  { id: "shockwave", label: "Shockwave" },
+  { id: "fire_sparks", label: "Fire Sparks" },
+  { id: "confetti", label: "Confetti" },
+  { id: "comic_boom", label: "Comic Boom" },
+  { id: "screen_flash", label: "Screen Flash" },
+  { id: "glitch_hit", label: "Glitch Hit" },
 ];
 
 const OVERLAY_PAIRED_SFX: Array<{ id: OverlayPairedSfx; label: string }> = [
@@ -239,12 +301,15 @@ function isVisualOverlayItem(seg: CompositionOverlayItem): boolean {
     seg.source.type === "sticker" ||
     seg.source.type === "image" ||
     seg.source.type === "text" ||
+    seg.source.type === "vfx" ||
+    seg.type === "vfx" ||
     seg.type === "meme_text" ||
     seg.type === "badge"
   );
 }
 
 function overlayDisplayLabel(seg: CompositionOverlayItem): string {
+  if ("label" in seg.source && seg.source.label) return seg.source.label;
   if ("name" in seg.source && seg.source.name) return seg.source.name;
   if ("content" in seg.source && seg.source.content) return seg.source.content;
   if ("giphy_id" in seg.source && seg.source.giphy_id) return seg.source.giphy_id;
@@ -973,27 +1038,59 @@ export function ClipEditor() {
   const audioCtxRef = useRef<AudioContext | null>(null);
   const trackNodesRef = useRef<Map<number, { el: HTMLAudioElement; gain: GainNode }>>(new Map());
 
+  const vfxPresets = useMemo<VfxPreset[]>(
+    () =>
+      nativeAssets?.vfx_presets && nativeAssets.vfx_presets.length > 0
+        ? nativeAssets.vfx_presets
+        : DEFAULT_VFX_PRESETS,
+    [nativeAssets?.vfx_presets]
+  );
+
   const addToComposition = (source: SegmentSource) => {
     const id = crypto.randomUUID();
     const resolvedType =
       source.type === "text" && (source.style === "meme_text" || source.style === "badge")
         ? source.style
         : source.type;
-    const item: CompositionOverlayItem = {
-      id,
-      type: resolvedType,
-      source,
-      x: 0.5,
-      y: 0.35,
-      scale: 0.28,
-      start_s: Math.round(currentTime * 10) / 10,
-      duration_s: 2.5,
-      effect: "none",
-      paired_sfx: "none",
-    };
+    let item: CompositionOverlayItem;
+    if (source.type === "vfx") {
+      const preset =
+        vfxPresets.find(p => p.id === source.preset_id) ??
+        DEFAULT_VFX_PRESETS.find(p => p.id === source.preset_id);
+      const isFullFrameVfx =
+        source.preset_id === "screen_flash" ||
+        source.preset_id === "speed_lines" ||
+        source.preset_id === "glitch_hit";
+      item = {
+        id,
+        type: "vfx",
+        source,
+        x: 0.5,
+        y: 0.5,
+        scale: isFullFrameVfx ? 0.9 : 0.35,
+        start_s: Math.round(currentTime * 10) / 10,
+        duration_s: preset?.default_duration_s ?? 0.85,
+        effect: "none",
+        paired_sfx: toOverlayPairedSfx(preset?.default_sfx),
+      };
+    } else {
+      item = {
+        id,
+        type: resolvedType,
+        source,
+        x: 0.5,
+        y: 0.35,
+        scale: 0.28,
+        start_s: Math.round(currentTime * 10) / 10,
+        duration_s: 2.5,
+        effect: "none",
+        paired_sfx: "none",
+      };
+    }
     setCompSegments(prev => [...prev, item]);
     if (isVisualOverlayItem(item)) {
       setSelectedOverlayId(id);
+      setViewMode(prev => (prev !== "original" ? "original" : prev));
     }
   };
 
@@ -1234,16 +1331,32 @@ export function ClipEditor() {
       transition,
       playback_speed: playbackSpeed,
       track_volumes: trackVolumesPayload(),
-      overlays: compSegments.map(s => ({
-        ...s.source,
-        x: s.x,
-        y: s.y,
-        scale: s.scale,
-        start_s: s.start_s,
-        duration_s: s.duration_s,
-        effect: s.effect,
-        paired_sfx: s.paired_sfx,
-      })),
+      overlays: compSegments.map(s => {
+        if (s.source.type === "vfx") {
+          return {
+            type: "vfx",
+            preset_id: s.source.preset_id,
+            vfx_preset: s.source.preset_id,
+            x: s.x,
+            y: s.y,
+            scale: s.scale,
+            start_s: s.start_s,
+            duration_s: s.duration_s,
+            effect: s.effect,
+            paired_sfx: s.paired_sfx,
+          };
+        }
+        return {
+          ...s.source,
+          x: s.x,
+          y: s.y,
+          scale: s.scale,
+          start_s: s.start_s,
+          duration_s: s.duration_s,
+          effect: s.effect,
+          paired_sfx: s.paired_sfx,
+        };
+      }),
       trim_start_ms: isTrimmed ? startMs : undefined,
       trim_end_ms: isTrimmed ? endMs : undefined,
       music_path: musicPath.trim() || undefined,
@@ -1668,8 +1781,8 @@ export function ClipEditor() {
                           background: "#000",
                         }}
                       />
-                      {/* Interactive Overlay Positioning Layer (pointer-events only on overlay boxes) */}
-                      {visualOverlays.length > 0 && (
+                      {/* Interactive Overlay Positioning Layer (only in Original mode; baked into rendered previews) */}
+                      {viewMode === "original" && visualOverlays.length > 0 && (
                         <div
                           data-testid="overlay-canvas"
                           className="pointer-events-none absolute inset-0 overflow-hidden"
@@ -1723,6 +1836,15 @@ export function ClipEditor() {
                                   <div className="px-2 py-1 text-center font-black text-xs sm:text-sm tracking-wide uppercase text-yellow-300 drop-shadow">
                                     {ov.source.content}
                                   </div>
+                                ) : ov.source.type === "vfx" ? (
+                                  <div className="px-2.5 py-2 text-center rounded bg-gradient-to-br from-amber-500/35 via-orange-500/30 to-rose-500/35 border border-amber-400/70 shadow-[0_0_16px_rgba(251,146,60,0.45)]">
+                                    <div className="text-xs sm:text-sm font-bold text-amber-100 drop-shadow whitespace-nowrap truncate">
+                                      {VFX_ICON_MAP[ov.source.preset_id] ?? "✨"} {ov.source.label}
+                                    </div>
+                                    <div className="text-[9px] font-medium text-amber-200/90 uppercase tracking-wider mt-0.5">
+                                      Video FX · {ov.duration_s.toFixed(2)}s
+                                    </div>
+                                  </div>
                                 ) : (
                                   <div className="px-2 py-1 text-center text-[11px] font-semibold text-white truncate">
                                     {label}
@@ -1737,12 +1859,22 @@ export function ClipEditor() {
                           })}
                         </div>
                       )}
+                      {viewMode !== "original" && visualOverlays.length > 0 && (
+                        <button
+                          type="button"
+                          data-testid="rendered-overlay-lock-badge"
+                          onClick={() => setViewMode("original")}
+                          className="absolute top-2 right-2 z-10 rounded-full bg-black/80 hover:bg-black text-white/95 border border-white/20 px-2.5 py-1 text-[11px] font-medium shadow-md backdrop-blur-sm transition-colors cursor-pointer"
+                        >
+                          Overlays baked in · Edit Overlays
+                        </button>
+                      )}
                       {memeText.trim() && viewMode === "original" && (
                         <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-black/75 border border-yellow-400/70 text-yellow-300 font-black text-sm tracking-wider uppercase shadow-lg">
                           {memeText}
                         </div>
                       )}
-                      {activeCaption.text && (
+                      {viewMode === "original" && activeCaption.text && (
                         <div
                           data-testid="live-caption-overlay"
                           className="pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 px-3 py-1 text-center max-w-[90%]"
@@ -2170,6 +2302,41 @@ export function ClipEditor() {
                     {TRANSITIONS.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
                   </select>
                 </div>
+
+                {/* Built-in Video FX (1-click animated visual overlays) */}
+                <div
+                  data-testid="builtin-vfx-panel"
+                  className="space-y-1.5 rounded-md bg-muted/40 border border-border/60 p-2"
+                >
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium">Built-in Video FX</span>
+                    <span className="text-[10px] text-muted-foreground">1-click VFX</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {vfxPresets.map(preset => (
+                      <Button
+                        key={preset.id}
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid={`add-vfx-${preset.id}`}
+                        title={preset.description ?? `Add ${preset.label} visual effect`}
+                        className="h-7 px-2 text-[11px] justify-start gap-1 border-amber-500/30 hover:border-amber-400/70 hover:bg-amber-500/10"
+                        onClick={() => {
+                          addToComposition({
+                            type: "vfx",
+                            preset_id: preset.id,
+                            label: preset.label,
+                          });
+                          toast.success(`Added ${preset.label} VFX`);
+                        }}
+                      >
+                        <span>{VFX_ICON_MAP[preset.id] ?? "✨"}</span>
+                        <span className="truncate">{preset.label}</span>
+                      </Button>
+                    ))}
+                  </div>
+                </div>
                 <div className="flex items-center justify-between">
                   <span className="text-xs">Track subject (9:16)</span>
                   <Switch checked={trackSubject} onCheckedChange={(v) => { setTrackSubject(v); if (v) setFormat("9:16"); }} />
@@ -2289,7 +2456,12 @@ export function ClipEditor() {
                           className={`flex items-center justify-between rounded px-2 py-1 text-[11px] ${
                             visual ? "cursor-pointer" : ""
                           } ${isSel ? "bg-primary/15 border border-primary/50" : "bg-muted/50"}`}
-                          onClick={() => { if (visual) setSelectedOverlayId(seg.id); }}
+                          onClick={() => {
+                            if (visual) {
+                              setSelectedOverlayId(seg.id);
+                              setViewMode(prev => (prev !== "original" ? "original" : prev));
+                            }
+                          }}
                         >
                           <span className="truncate">{seg.type}: {overlayDisplayLabel(seg)}</span>
                           <Button
@@ -2338,7 +2510,12 @@ export function ClipEditor() {
                             className={`flex items-center justify-between rounded px-2 py-1 text-[11px] ${
                               visual ? "cursor-pointer" : ""
                             } ${isSel ? "bg-primary/15 border border-primary/50" : "bg-muted/50"}`}
-                            onClick={() => { if (visual) setSelectedOverlayId(seg.id); }}
+                            onClick={() => {
+                            if (visual) {
+                              setSelectedOverlayId(seg.id);
+                              setViewMode(prev => (prev !== "original" ? "original" : prev));
+                            }
+                          }}
                           >
                             <span className="truncate">
                               {seg.type}: {overlayDisplayLabel(seg)}
@@ -2380,12 +2557,12 @@ export function ClipEditor() {
                             type="range"
                             aria-label="Overlay Scale"
                             min={10}
-                            max={70}
+                            max={100}
                             step={1}
                             value={Math.round(selectedOverlay.scale * 100)}
                             onChange={e =>
                               updateOverlayItem(selectedOverlay.id, {
-                                scale: Math.min(0.7, Math.max(0.1, Number(e.target.value) / 100)),
+                                scale: Math.min(1.0, Math.max(0.1, Number(e.target.value) / 100)),
                               })
                             }
                             className="w-full"

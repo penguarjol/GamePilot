@@ -301,9 +301,12 @@ def list_native_assets(
 
     local_music = _scan_dir(music_dir, _AUDIO_EXTS, source="local")
 
+    from processing.vfx import BUILTIN_VFX_PRESETS
+
     return {
         "meme_texts": [dict(m) for m in NATIVE_MEME_TEXTS],
         "badges": [dict(b) for b in NATIVE_BADGES],
+        "vfx_presets": [dict(v) for v in BUILTIN_VFX_PRESETS],
         "local_stickers": local_stickers,
         "local_sfx": sfx_items,
         "local_music": local_music,

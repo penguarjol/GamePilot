@@ -83,6 +83,7 @@ def build():
         "processing.recipes",
         "processing.compilation",
         "processing.thumbnail",
+        "processing.vfx",
     ]
 
     cmd = [

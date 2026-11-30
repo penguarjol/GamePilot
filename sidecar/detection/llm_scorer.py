@@ -355,6 +355,12 @@ def _build_system_prompt(
         "- 72-87: Solid clip with clear entertainment or mechanical value.\n"
         "- 50-71: Situational moment (frustration, quick laugh, brief skirmish) that is weak alone and belongs in a themed COMPILATION or MONTAGE.\n"
         "- 0-49: Filler / unwatchable / skip.\n"
+        "ANTI-LOADING-SCREEN & SCRIPT/NARRATIVE INTERPRETATION:\n"
+        "- Interpret the spoken script and narrative carefully (story, joke, banter, callout, stakes, comedic timing) to judge whether the speech actually has meaning and matches the gameplay moment.\n"
+        "- Loading screens, queues, lobbies, menus, dead air, or clips with no meaningful speech (or only filler/hallucinated 'thank you' / 'thanks for watching' / music) MUST score 0-35 with format_recommendation: \"skip\".\n"
+        "DYNAMIC BOUNDARIES & CLIP CHAINING:\n"
+        "- Use the extended surrounding transcript (BEFORE / IN CLIP / AFTER) to recommend natural recommended_start_s and recommended_end_s (absolute seconds in source video) so clips finish complete sentences, jokes, or plays instead of cutting abruptly mid-thought.\n"
+        "- Set chain_with_next: true if the conversation, joke, or gameplay play clearly continues immediately after the clip ends.\n"
         "BEAT-SYNCED MONTAGE RUBRIC:\n"
         "- A high Montage clip (75-100) has a crisp kinetic impact moment (kill shot, sniper headshot, clutch finish, pentakill hit) with a clean visual build-up and low dependence on long dialogue — ideal for syncing to a song's bass drops with fast-forward lead-in and slow-motion impact.\n"
         "- Estimate impact_offset_s (seconds from clip start where the main kill/impact hit lands) and montage_role (opener, beat_drop, rapid_cut, or closer) for beat-synced editing.\n"
@@ -395,19 +401,24 @@ def _overlapping_telemetry_labels(
 
 
 def _format_clip_spec(clip: dict, telemetry_events: Optional[list[dict]] = None) -> str:
-    dur_s = round(clip.get("duration_ms", 10000) / 1000.0, 1)
-    start_s = int(clip.get("start_time_ms", 0) // 1000)
-    ts_str = f"{start_s // 60:02d}:{start_s % 60:02d}"
+    start_ms = int(clip.get("start_time_ms", 0))
+    end_ms = int(clip.get("end_time_ms", start_ms + int(clip.get("duration_ms", 10000))))
+    dur_s = round(clip.get("duration_ms", max(1000, end_ms - start_ms)) / 1000.0, 1)
+    start_s_int = int(start_ms // 1000)
+    ts_str = f"{start_s_int // 60:02d}:{start_s_int % 60:02d}"
     transcript = (clip.get("transcript") or "").strip()
+    ext_transcript = (clip.get("extended_transcript") or "").strip()
     signal_summary = clip.get("signal_summary") or clip.get("signal") or "audio/video highlight"
     lines = [
-        f"Clip timestamp: {ts_str} ({dur_s}s duration)",
+        f"Clip timestamp: {ts_str} ({start_ms / 1000.0:.1f}s - {end_ms / 1000.0:.1f}s, {dur_s}s duration)",
         f"Measured signals: {signal_summary}",
     ]
     tel_labels = _overlapping_telemetry_labels(clip, telemetry_events)
     if tel_labels:
         lines.append(f"Verified game telemetry: {', '.join(tel_labels[:6])}")
     lines.append(f"Spoken voice transcript: {transcript if transcript else '(no clear speech detected)'}")
+    if ext_transcript:
+        lines.append(f"Extended surrounding transcript (for cut timing & context):\n{ext_transcript}")
     return "\n".join(lines)
 
 
@@ -420,6 +431,9 @@ _CLIP_JSON_SCHEMA = (
     '  "viral": 0-100 integer,\n'
     '  "format_recommendation": "standalone" | "montage" | "compilation" | "skip",\n'
     '  "collection_theme": "Short theme if montage/compilation (e.g. Frustrating Moments, Teamfight Chaos, Clutch Plays, Funny Comms)",\n'
+    '  "recommended_start_s": float absolute seconds in source video (or null to keep current),\n'
+    '  "recommended_end_s": float absolute seconds in source video (or null to keep current),\n'
+    '  "chain_with_next": true | false (true if the conversation/play clearly continues past the end of the clip),\n'
     '  "impact_offset_s": float seconds from clip start where the main kill/impact hit lands,\n'
     '  "montage_role": "opener" | "beat_drop" | "rapid_cut" | "closer",\n'
     '  "what_happened": "1-2 concise sentences grounded strictly in transcript, visuals, and signals",\n'
@@ -609,6 +623,18 @@ def _clean_short_optional(val: object, max_len: int = 28, max_words: int = 4) ->
     return out or None
 
 
+def _parse_optional_finite_float(val: object) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)  # type: ignore[arg-type]
+        if num == num and abs(num) != float("inf"):
+            return num
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
 def _apply_llm_result_to_clip(
     clip: dict,
     llm: dict,
@@ -616,14 +642,27 @@ def _apply_llm_result_to_clip(
     skill_name: Optional[str],
     sent_prompt: str,
     raw_output: str,
+    all_transcript_segments: Optional[list[dict]] = None,
 ) -> None:
     base_moods = clip.get("mood_scores") or {"skill": 45, "funny": 45, "montage": 45, "viral": 45}
+    llm_moods: dict[str, int] = {
+        key: _clamp_score(llm.get(key), base_moods[key])
+        for key in ("skill", "funny", "montage", "viral")
+    }
+
+    raw_fmt = str(llm.get("format_recommendation") or clip.get("format_recommendation") or "compilation").lower().strip()
+    heavy_llm_override = raw_fmt == "skip" or max(llm_moods.values()) <= 42
+
     blended_moods: dict[str, int] = {}
     for key in ("skill", "funny", "montage", "viral"):
-        llm_val = _clamp_score(llm.get(key), base_moods[key])
-        blended_moods[key] = int(round(0.60 * llm_val + 0.40 * base_moods[key]))
+        if heavy_llm_override:
+            val = int(round(0.85 * llm_moods[key] + 0.15 * base_moods[key]))
+            cap = 38 if raw_fmt == "skip" else 42
+            blended_moods[key] = min(val, cap)
+        else:
+            blended_moods[key] = int(round(0.60 * llm_moods[key] + 0.40 * base_moods[key]))
 
-    fmt_rec = str(llm.get("format_recommendation") or clip.get("format_recommendation") or "compilation").lower().strip()
+    fmt_rec = raw_fmt
     if fmt_rec not in ("standalone", "montage", "compilation", "skip"):
         fmt_rec = "standalone" if max(blended_moods.values()) >= 75 else "compilation"
 
@@ -631,7 +670,7 @@ def _apply_llm_result_to_clip(
         blended_moods["viral"] = min(blended_moods["viral"], 74)
     elif fmt_rec == "skip":
         for k in blended_moods:
-            blended_moods[k] = min(blended_moods[k], 48)
+            blended_moods[k] = min(blended_moods[k], 38)
 
     theme = str(llm.get("collection_theme") or clip.get("collection_theme") or "").strip()[:48]
     clip["format_recommendation"] = fmt_rec
@@ -645,6 +684,36 @@ def _apply_llm_result_to_clip(
     clip["mood_scores"] = blended_moods
     clip["composite_score"] = float(max(blended_moods.values()))
     clip["scored_by"] = model_name
+    clip["chain_with_next"] = bool(llm.get("chain_with_next", False))
+
+    # Apply LLM-recommended dynamic clip boundaries when valid and within safe lookback/lookahead bounds
+    cur_start_ms = int(clip.get("start_time_ms", 0))
+    cur_end_ms = int(clip.get("end_time_ms", cur_start_ms + int(clip.get("duration_ms", 10000))))
+    cur_start_s = cur_start_ms / 1000.0
+    cur_end_s = cur_end_ms / 1000.0
+    min_bound_s = max(0.0, cur_start_s - 20.0)
+    max_bound_s = cur_end_s + 25.0
+
+    rec_start_s = _parse_optional_finite_float(llm.get("recommended_start_s"))
+    rec_end_s = _parse_optional_finite_float(llm.get("recommended_end_s"))
+    if rec_start_s is not None or rec_end_s is not None:
+        cand_start_s = rec_start_s if (rec_start_s is not None and min_bound_s <= rec_start_s <= max_bound_s) else cur_start_s
+        cand_end_s = rec_end_s if (rec_end_s is not None and min_bound_s <= rec_end_s <= max_bound_s) else cur_end_s
+        cand_dur_s = cand_end_s - cand_start_s
+        if 6.0 <= cand_dur_s <= 90.0 and (
+            (rec_start_s is None or min_bound_s <= rec_start_s <= max_bound_s)
+            and (rec_end_s is None or min_bound_s <= rec_end_s <= max_bound_s)
+        ):
+            new_start_ms = int(round(cand_start_s * 1000.0))
+            new_end_ms = int(round(cand_end_s * 1000.0))
+            clip["start_time_ms"] = new_start_ms
+            clip["end_time_ms"] = new_end_ms
+            clip["duration_ms"] = max(1000, new_end_ms - new_start_ms)
+            if all_transcript_segments is not None:
+                from .clustering import _extract_transcript_window
+                new_txt, new_segs = _extract_transcript_window(all_transcript_segments, new_start_ms, new_end_ms)
+                clip["transcript"] = new_txt or None
+                clip["transcript_segments"] = new_segs
 
     start_ms = int(clip.get("start_time_ms", 0))
     end_ms = int(clip.get("end_time_ms", start_ms + int(clip.get("duration_ms", 10000))))
@@ -714,6 +783,7 @@ def _apply_llm_result_to_clip(
         "collection_theme": theme,
         "impact_offset_ms": impact_offset_ms,
         "montage_role": montage_role,
+        "chain_with_next": clip["chain_with_next"],
         "edit_plan": normalized_plan,
         "llm_model": model_name,
         "skill_name": skill_name or "Default Gaming",
@@ -740,6 +810,7 @@ def score_clips_with_ollama(
     telemetry_events: Optional[list[dict]] = None,
     video_path: Optional[str] = None,
     vision_model: Optional[str] = None,
+    transcript_segments: Optional[list[dict]] = None,
 ) -> tuple[list[dict], bool]:
     """Enrich merged clips with calibrated Qwen3 (or optional local Vision-LLM) scores.
 
@@ -821,7 +892,13 @@ def score_clips_with_ollama(
                     llm = batch_results.get(local_idx)
                     if llm is not None:
                         _apply_llm_result_to_clip(
-                            clip, llm, model_name, skill_name, batch_prompt, json.dumps(llm)
+                            clip,
+                            llm,
+                            model_name,
+                            skill_name,
+                            batch_prompt,
+                            json.dumps(llm),
+                            all_transcript_segments=transcript_segments,
                         )
                         scored_count += 1
                         continue
@@ -851,7 +928,13 @@ def score_clips_with_ollama(
                                 )
                                 if v_llm:
                                     _apply_llm_result_to_clip(
-                                        clip, v_llm, active_vision_model, skill_name, v_prompt, v_raw
+                                        clip,
+                                        v_llm,
+                                        active_vision_model,
+                                        skill_name,
+                                        v_prompt,
+                                        v_raw,
+                                        all_transcript_segments=transcript_segments,
                                     )
                                     scored_count += 1
                                     continue
@@ -883,7 +966,13 @@ def score_clips_with_ollama(
                             )
                         if single_llm:
                             _apply_llm_result_to_clip(
-                                clip, single_llm, model_name, skill_name, sent_prompt, raw_output
+                                clip,
+                                single_llm,
+                                model_name,
+                                skill_name,
+                                sent_prompt,
+                                raw_output,
+                                all_transcript_segments=transcript_segments,
                             )
                             scored_count += 1
                     except InterruptedError:

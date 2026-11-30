@@ -859,74 +859,57 @@ def _resolve_or_synthesize_sfx(sfx_ref: str, tmp_files: list[Path]) -> Optional[
     return _synthesize_procedural_sfx(stem, tmp_files)
 
 
-def _generate_explosion_burst_png(tmp_files: list[Path], size: int = 320) -> Path:
-    """Create a procedural fiery RGBA burst sprite for the 'explosion' overlay effect (zero external assets)."""
-    import cv2
-    import numpy as np
-
-    ys, xs = np.mgrid[0:size, 0:size].astype(np.float32)
-    cx = cy = (size - 1) / 2.0
-    dx = (xs - cx) / (size * 0.5)
-    dy = (ys - cy) / (size * 0.5)
-    r = np.sqrt(dx * dx + dy * dy)
-    theta = np.arctan2(dy, dx)
-
-    # Starburst jagged spikes + shockwave ring
-    spikes = 0.72 + 0.28 * np.abs(np.cos(theta * 7.0)) * (0.75 + 0.25 * np.sin(theta * 11.0))
-    r_eff = r / np.maximum(0.25, spikes)
-
-    core = np.clip(1.0 - r_eff / 0.42, 0.0, 1.0)
-    fire = np.clip(1.0 - r_eff / 0.92, 0.0, 1.0)
-    ring = np.exp(-((r - 0.74) ** 2) / (2.0 * 0.055 ** 2)) * 0.85
-
-    alpha = np.clip(np.maximum(fire ** 1.15, ring), 0.0, 1.0)
-    # BGRA: hot white core -> vivid gold -> fiery orange -> red edge
-    b = np.clip((core ** 1.4) * 255.0 + ring * 60.0, 0, 255)
-    g = np.clip((core * 255.0) + (fire * 185.0) + ring * 180.0, 0, 255)
-    red = np.clip((fire ** 0.55) * 255.0 + ring * 255.0, 0, 255)
-    a = np.clip(alpha * 255.0, 0, 255)
-
-    bgra = np.stack([b, g, red, a], axis=-1).astype(np.uint8)
-    tmp = Path(tempfile.mktemp(suffix=".png", prefix="gp_burst_"))
-    cv2.imwrite(str(tmp), bgra)
-    tmp_files.append(tmp)
-    return tmp
-
-
-def _probe_video_width(video_path: str) -> int:
+def _probe_video_dimensions(video_path: str) -> tuple[int, int]:
     try:
         import cv2
         cap = cv2.VideoCapture(video_path)
         try:
             w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-            return w if w > 0 else 1280
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            return (w if w > 0 else 1280, h if h > 0 else 720)
         finally:
             cap.release()
     except Exception:
-        return 1280
+        return (1280, 720)
+
+
+def _probe_video_width(video_path: str) -> int:
+    return _probe_video_dimensions(video_path)[0]
 
 
 def _resolve_overlay_specs(
     overlays: Optional[list[dict]],
     duration_s: float,
     tmp_files: list[Path],
-) -> tuple[list[dict], list[dict], list[dict]]:
-    """Resolve visual overlays, timed SFX/audio overlays (including paired_sfx), and explosion bursts."""
+) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    """Resolve visual overlays, timed SFX/audio overlays, animated VFX overlays, and glitch_hit windows."""
     import urllib.request
+    from processing.vfx import (
+        ATTACHABLE_VFX_EFFECTS,
+        FULL_FRAME_VFX_IDS,
+        generate_animated_vfx_mov,
+        get_vfx_preset,
+    )
 
     visual_specs: list[dict] = []
     audio_specs: list[dict] = []
-    explosion_specs: list[dict] = []
+    vfx_specs: list[dict] = []
+    glitch_specs: list[dict] = []
     if not overlays:
-        return visual_specs, audio_specs, explosion_specs
+        return visual_specs, audio_specs, vfx_specs, glitch_specs
 
-    burst_png_cache: Optional[Path] = None
+    vfx_cache: dict[tuple[str, float], Path] = {}
 
-    def _get_burst_png() -> Path:
-        nonlocal burst_png_cache
-        if burst_png_cache is None:
-            burst_png_cache = _generate_explosion_burst_png(tmp_files)
-        return burst_png_cache
+    def _get_vfx_mov(preset_id: str, vfx_dur_s: float) -> Path:
+        dur_key = round(max(0.20, min(6.0, float(vfx_dur_s))), 2)
+        cache_key = (preset_id, dur_key)
+        if cache_key not in vfx_cache:
+            vfx_cache[cache_key] = generate_animated_vfx_mov(
+                preset_id=preset_id,
+                tmp_files=tmp_files,
+                duration_s=dur_key,
+            )
+        return vfx_cache[cache_key]
 
     visual_idx = 0
     for item in overlays[:12]:
@@ -940,11 +923,12 @@ def _resolve_overlay_specs(
         end_val = min(duration_s, max(start_val + 0.2, start_val + max(0.2, dur_val)))
         effect = str(item.get("effect") or "none").strip().lower() or "none"
 
-        default_x = 0.82 if otype in ("gif", "sticker") else (0.5 if otype == "meme_text" else 0.85)
-        default_y = min(0.85, 0.18 + visual_idx * 0.22) if otype in ("gif", "sticker") else 0.16
+        default_x = 0.82 if otype in ("gif", "sticker") else (0.5 if otype in ("meme_text", "vfx") else 0.85)
+        default_y = min(0.85, 0.18 + visual_idx * 0.22) if otype in ("gif", "sticker") else (0.5 if otype == "vfx" else 0.16)
         x_norm = max(0.0, min(1.0, float(item.get("x")) if item.get("x") is not None else default_x))
         y_norm = max(0.0, min(1.0, float(item.get("y")) if item.get("y") is not None else default_y))
-        scale_norm = max(0.08, min(0.85, float(item.get("scale")) if item.get("scale") is not None else 0.22))
+        max_scale = 1.0 if otype == "vfx" else 0.85
+        scale_norm = max(0.08, min(max_scale, float(item.get("scale")) if item.get("scale") is not None else 0.22))
 
         if otype in ("gif", "sticker"):
             url = str(item.get("url") or item.get("path") or "").strip()
@@ -978,6 +962,41 @@ def _resolve_overlay_specs(
                 })
                 visual_idx += 1
 
+        elif otype == "vfx":
+            raw_preset = str(item.get("vfx_preset") or item.get("preset_id") or "explosion").strip().lower()
+            preset_id = raw_preset.replace("-", "_").replace(" ", "_") or "explosion"
+            preset_meta = get_vfx_preset(preset_id) or {}
+            vfx_dur = (
+                max(0.2, float(raw_dur))
+                if raw_dur is not None
+                else float(preset_meta.get("default_duration_s", 0.85))
+            )
+            vfx_end = min(duration_s, max(start_val + 0.2, start_val + vfx_dur))
+            actual_dur = max(0.2, vfx_end - start_val)
+
+            if preset_id == "glitch_hit":
+                glitch_specs.append({"start_s": start_val, "end_s": vfx_end})
+            else:
+                is_full = preset_id in FULL_FRAME_VFX_IDS
+                vx = max(0.0, min(1.0, float(item.get("x")) if item.get("x") is not None else 0.5))
+                vy = max(0.0, min(1.0, float(item.get("y")) if item.get("y") is not None else 0.5))
+                default_vfx_scale = 1.0 if is_full else float(preset_meta.get("default_scale", 0.42))
+                vscale = max(
+                    0.08,
+                    min(1.0, float(item.get("scale")) if item.get("scale") is not None else default_vfx_scale),
+                )
+                vfx_specs.append({
+                    "path": _get_vfx_mov(preset_id, actual_dur),
+                    "preset_id": preset_id,
+                    "x": vx,
+                    "y": vy,
+                    "scale": vscale,
+                    "start_s": start_val,
+                    "end_s": vfx_end,
+                    "full_frame": bool(is_full and vscale >= 0.99),
+                    "shake": preset_id == "explosion",
+                })
+
         elif otype == "sfx":
             local_p = str(item.get("path") or "").strip()
             preset = str(item.get("preset_id") or item.get("sfx") or "").strip()
@@ -1004,18 +1023,32 @@ def _resolve_overlay_specs(
                 except Exception:
                     pass
 
-        # Explosion burst overlay for ANY overlay whose effect == "explosion"
-        if effect == "explosion":
-            explosion_specs.append({
-                "path": _get_burst_png(),
-                "x": x_norm,
-                "y": y_norm,
-                "scale": scale_norm,
-                "start_s": start_val,
-                "end_s": min(duration_s, start_val + 0.55),
-            })
+        # Effect-attached Visual VFX on GIF/Sticker/Text/Badge overlays
+        if otype != "vfx":
+            if effect in ATTACHABLE_VFX_EFFECTS:
+                eff_meta = get_vfx_preset(effect) or {}
+                eff_dur = float(eff_meta.get("default_duration_s", 0.75))
+                eff_end = min(duration_s, max(start_val + 0.2, start_val + eff_dur))
+                actual_eff_dur = max(0.2, eff_end - start_val)
+                is_full = effect in FULL_FRAME_VFX_IDS
+                vfx_specs.append({
+                    "path": _get_vfx_mov(effect, actual_eff_dur),
+                    "preset_id": effect,
+                    "x": 0.5 if is_full else x_norm,
+                    "y": 0.5 if is_full else y_norm,
+                    "scale": 1.0 if is_full else min(0.85, max(0.30, scale_norm * 1.45)),
+                    "start_s": start_val,
+                    "end_s": eff_end,
+                    "full_frame": is_full,
+                    "shake": effect == "explosion",
+                })
+            elif effect == "glitch_hit":
+                glitch_specs.append({
+                    "start_s": start_val,
+                    "end_s": min(duration_s, max(start_val + 0.2, start_val + 0.45)),
+                })
 
-        # Paired SFX on ANY overlay (gif, sticker, meme_text, badge, etc.)
+        # Paired SFX on ANY overlay (gif, sticker, meme_text, badge, vfx, etc.)
         paired_sfx = str(item.get("paired_sfx") or "").strip()
         if paired_sfx and paired_sfx.lower() != "none":
             sfx_path = _resolve_or_synthesize_sfx(paired_sfx, tmp_files)
@@ -1027,21 +1060,23 @@ def _resolve_overlay_specs(
                     "volume": sfx_vol,
                 })
 
-    return visual_specs[:6], audio_specs[:8], explosion_specs[:4]
+    return visual_specs[:6], audio_specs[:8], vfx_specs[:6], glitch_specs[:6]
 
 
 def _resolve_overlay_media(overlays: Optional[list[dict]], tmp_files: list[Path]) -> tuple[list[Path], list[Path]]:
     """Backwards-compatible wrapper returning (visual_paths, audio_paths)."""
-    vis, aud, _ = _resolve_overlay_specs(overlays, duration_s=60.0, tmp_files=tmp_files)
+    vis, aud, _, _ = _resolve_overlay_specs(overlays, duration_s=60.0, tmp_files=tmp_files)
     return [v["path"] for v in vis], [a["path"] for a in aud]
 
 
-def _visual_input_args(path: Path) -> list[str]:
+def _visual_input_args(path: Path, one_shot: bool = False) -> list[str]:
     ext = path.suffix.lower()
     if ext == ".gif":
         return ["-ignore_loop", "0", "-i", str(path)]
     if ext in (".png", ".jpg", ".jpeg", ".bmp"):
         return ["-loop", "1", "-framerate", "30", "-i", str(path)]
+    if one_shot or ext == ".mov":
+        return ["-i", str(path)]
     return ["-stream_loop", "-1", "-i", str(path)]
 
 
@@ -1097,7 +1132,7 @@ def render_clip_with_edits(
     overlay_tmp_files: list[Path] = []
 
     try:
-        visual_specs, audio_specs, explosion_specs = _resolve_overlay_specs(
+        visual_specs, audio_specs, vfx_specs, glitch_specs = _resolve_overlay_specs(
             overlays,
             duration_s=duration_s,
             tmp_files=overlay_tmp_files,
@@ -1151,6 +1186,14 @@ def render_clip_with_edits(
             )
         elif transition == "wipe" and duration_s > 1.0:
             vf_parts.append("fade=t=in:st=0:d=0.3")
+
+        # 4b. Timed glitch_hit RGB chromatic aberration bursts on the main video stream
+        for gspec in glitch_specs:
+            gst = float(gspec["start_s"])
+            gen = float(gspec["end_s"])
+            vf_parts.append(
+                f"rgbashift=rh=10:bh=-10:rv=-4:bv=4:enable='between(t,{gst:.3f},{gen:.3f})'"
+            )
 
         # 5. Burn-in ASS captions (with speaker colors), watermark, animated meme text, and native badges
         needs_ass = (
@@ -1212,17 +1255,24 @@ def render_clip_with_edits(
         use_filter_complex = (
             use_multi_mix
             or bool(visual_specs)
-            or bool(explosion_specs)
+            or bool(vfx_specs)
             or bool(audio_specs)
             or (v_layout_graph is not None)
             or (valid_music_path is not None)
         )
 
-        target_w = (
-            (2160 if quality == "4k" else 1080)
-            if vertical_crop
-            else (3840 if quality == "4k" else (1920 if quality == "1080p" else _probe_video_width(video_path)))
-        )
+        src_w, src_h = _probe_video_dimensions(video_path)
+        if vertical_crop:
+            target_w = 2160 if quality == "4k" else 1080
+            target_h = 3840 if quality == "4k" else 1920
+        elif quality == "4k":
+            target_w = 3840
+            target_h = 2160
+        elif quality == "1080p":
+            target_w = 1920
+            target_h = 1080
+        else:
+            target_w, target_h = src_w, src_h
 
         eff_dur_s = max(1.0, duration_s / spd)
         audio_bitrate_k = 96 if discord_fit else 192
@@ -1255,11 +1305,11 @@ def render_clip_with_edits(
                     visual_input_entries.append((next_input_idx, spec))
                     next_input_idx += 1
 
-                # Add procedural explosion burst inputs
-                explosion_input_entries: list[tuple[int, dict]] = []
-                for espec in explosion_specs:
-                    cmd.extend(_visual_input_args(espec["path"]))
-                    explosion_input_entries.append((next_input_idx, espec))
+                # Add animated RGBA VFX overlay inputs (one-shot .mov plays once from start_s)
+                vfx_input_entries: list[tuple[int, dict]] = []
+                for vspec in vfx_specs:
+                    cmd.extend(_visual_input_args(vspec["path"], one_shot=True))
+                    vfx_input_entries.append((next_input_idx, vspec))
                     next_input_idx += 1
 
                 # Add timed SFX / audio overlay inputs
@@ -1333,23 +1383,48 @@ def render_clip_with_edits(
                     )
                     cur_v = out_v
 
-                for b_pos, (b_idx, espec) in enumerate(explosion_input_entries):
-                    bw = max(96, (int(round(target_w * min(0.75, max(0.28, espec["scale"] * 1.45)))) // 2) * 2)
-                    bst = float(espec["start_s"])
-                    ben = float(espec["end_s"])
-                    bx = float(espec["x"])
-                    by = float(espec["y"])
-                    fc_lines.append(
-                        f"[{b_idx}:v]scale={bw}:-2,format=rgba,"
-                        f"fade=t=in:st={bst:.3f}:d=0.05:alpha=1,"
-                        f"fade=t=out:st={bst + 0.12:.3f}:d=0.40:alpha=1[exp{b_pos}]"
-                    )
-                    out_v = f"[vexp{b_pos}]"
-                    fc_lines.append(
-                        f"{cur_v}[exp{b_pos}]overlay=x='W*{bx:.4f}-w/2+14*sin(60*t)'"
-                        f":y='H*{by:.4f}-h/2+12*cos(65*t)'"
-                        f":enable='between(t,{bst:.3f},{ben:.3f})':shortest=1{out_v}"
-                    )
+                for b_pos, (b_idx, vspec) in enumerate(vfx_input_entries):
+                    bst = float(vspec["start_s"])
+                    ben = float(vspec["end_s"])
+                    bx = float(vspec["x"])
+                    by = float(vspec["y"])
+                    is_full = bool(vspec.get("full_frame"))
+                    is_mov = vspec["path"].suffix.lower() == ".mov"
+
+                    if is_full:
+                        scale_f = f"scale={max(64, (target_w // 2) * 2)}:{max(64, (target_h // 2) * 2)}"
+                        vx_expr = "0"
+                        vy_expr = "0"
+                    else:
+                        bw = max(64, (int(round(target_w * float(vspec["scale"]))) // 2) * 2)
+                        scale_f = f"scale={bw}:-2"
+                        if vspec.get("shake"):
+                            vx_expr = f"W*{bx:.4f}-w/2+10*sin(55*t)"
+                            vy_expr = f"H*{by:.4f}-h/2+8*cos(60*t)"
+                        else:
+                            vx_expr = f"W*{bx:.4f}-w/2"
+                            vy_expr = f"H*{by:.4f}-h/2"
+
+                    out_v = f"[vvfx{b_pos}]"
+                    if is_mov:
+                        fc_lines.append(
+                            f"[{b_idx}:v]{scale_f},format=rgba,"
+                            f"setpts=PTS-STARTPTS+{bst:.3f}/TB[vfx{b_pos}]"
+                        )
+                        fc_lines.append(
+                            f"{cur_v}[vfx{b_pos}]overlay=x='{vx_expr}':y='{vy_expr}'"
+                            f":enable='between(t,{bst:.3f},{ben:.3f})':eof_action=pass{out_v}"
+                        )
+                    else:
+                        fc_lines.append(
+                            f"[{b_idx}:v]{scale_f},format=rgba,"
+                            f"fade=t=in:st={bst:.3f}:d=0.05:alpha=1,"
+                            f"fade=t=out:st={bst + 0.12:.3f}:d=0.40:alpha=1[vfx{b_pos}]"
+                        )
+                        fc_lines.append(
+                            f"{cur_v}[vfx{b_pos}]overlay=x='{vx_expr}':y='{vy_expr}'"
+                            f":enable='between(t,{bst:.3f},{ben:.3f})':shortest=1{out_v}"
+                        )
                     cur_v = out_v
 
                 video_map = "0:v:0" if cur_v == "[0:v:0]" else cur_v

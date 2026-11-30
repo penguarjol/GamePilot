@@ -439,7 +439,7 @@ async def run_detection(
 
             # Cluster & merge raw detections with Game Skill, learned weights, telemetry, and 2s hook trim
             _check_cancel()
-            from .clustering import cluster_candidates
+            from .clustering import chain_adjacent_clips, cluster_candidates
             _emit("scoring", 0.68, "Clustering highlights & measuring gameplay motion...", active_device, len(raw_candidates))
             clips = await asyncio.to_thread(
                 cluster_candidates,
@@ -475,7 +475,22 @@ async def run_detection(
                     telemetry_events=telemetry_events,
                     video_path=str(path),
                     vision_model=vision_model,
+                    transcript_segments=transcript_segments,
                 )
+
+            # Chain adjacent / continuing clips and filter out loading-screen skips (with fallback)
+            if clips:
+                clips = chain_adjacent_clips(
+                    clips,
+                    transcript_segments=transcript_segments,
+                    duration_ms=duration_ms,
+                )
+                non_skip = [c for c in clips if str(c.get("format_recommendation") or "").lower() != "skip"]
+                if non_skip:
+                    clips = non_skip
+                else:
+                    clips = clips[:2]
+                _attach_speaker_ids_to_clips(clips, transcript_segments)
 
             for c in clips:
                 _ensure_clip_impact_offset(c)

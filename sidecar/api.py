@@ -61,6 +61,9 @@ class ProcessRequest(BaseModel):
     format: str = "mp4"
     vertical_crop: bool = False
     burn_captions: bool = False
+    voice_mod: Optional[str] = None
+    zoom_timestamps: Optional[list[dict]] = None
+    speed_segments: Optional[list[dict]] = None
 
 
 class ProcessResponse(BaseModel):
@@ -308,6 +311,111 @@ async def download_model_endpoint(req: ModelDownloadRequest):
         return {"status": "downloaded", "model": req.model_name}
 
     return {"status": "unknown_model", "model": req.model_name}
+
+
+# ── Beat Detection ────────────────────────────────────────────────────────────
+
+class BeatDetectRequest(BaseModel):
+    video_path: str
+
+
+@app.post("/beat-detect", dependencies=[Depends(verify_token)])
+async def beat_detect(req: BeatDetectRequest):
+    import asyncio
+
+    def _detect():
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        import librosa
+        import numpy as np
+
+        wav_path = Path(tempfile.mktemp(suffix=".wav"))
+        try:
+            subprocess.run(
+                ["ffmpeg", "-i", req.video_path, "-vn", "-acodec", "pcm_s16le",
+                 "-ar", "22050", "-ac", "1", str(wav_path), "-y"],
+                capture_output=True, check=True,
+            )
+            y, sr = librosa.load(str(wav_path), sr=22050, mono=True)
+            tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+            beat_times = librosa.frames_to_time(beat_frames, sr=sr).tolist()
+
+            rms = librosa.feature.rms(y=y)[0]
+            rms_times = librosa.frames_to_time(range(len(rms)), sr=sr)
+            threshold = float(np.percentile(rms, 90))
+            energy_peaks = [float(t) for t, r in zip(rms_times, rms) if r > threshold]
+
+            return {
+                "bpm": float(tempo) if not hasattr(tempo, '__len__') else float(tempo[0]),
+                "beat_timestamps": [round(t, 3) for t in beat_times],
+                "energy_timestamps": [round(t, 3) for t in energy_peaks[:50]],
+            }
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+    result = await asyncio.to_thread(_detect)
+    return result
+
+
+# ── Dead Air Detection ───────────────────────────────────────────────────────
+
+class DeadAirRequest(BaseModel):
+    video_path: str
+    threshold_db: float = -35.0
+    min_duration_s: float = 3.0
+
+
+@app.post("/dead-air", dependencies=[Depends(verify_token)])
+async def dead_air_detect(req: DeadAirRequest):
+    import asyncio
+
+    def _detect():
+        import subprocess
+        import tempfile
+        from pathlib import Path
+
+        import librosa
+        import numpy as np
+
+        wav_path = Path(tempfile.mktemp(suffix=".wav"))
+        try:
+            subprocess.run(
+                ["ffmpeg", "-i", req.video_path, "-vn", "-acodec", "pcm_s16le",
+                 "-ar", "22050", "-ac", "1", str(wav_path), "-y"],
+                capture_output=True, check=True,
+            )
+            y, sr = librosa.load(str(wav_path), sr=22050, mono=True)
+            rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
+            rms_db = librosa.amplitude_to_db(rms, ref=np.max)
+            times = librosa.frames_to_time(range(len(rms_db)), sr=sr, hop_length=512)
+
+            segments = []
+            in_silence = False
+            start = 0.0
+            for t, db_val in zip(times, rms_db):
+                if db_val < req.threshold_db:
+                    if not in_silence:
+                        start = float(t)
+                        in_silence = True
+                else:
+                    if in_silence:
+                        dur = float(t) - start
+                        if dur >= req.min_duration_s:
+                            segments.append({"start_s": round(start, 2), "end_s": round(float(t), 2), "duration_s": round(dur, 2)})
+                        in_silence = False
+            if in_silence:
+                dur = float(times[-1]) - start
+                if dur >= req.min_duration_s:
+                    segments.append({"start_s": round(start, 2), "end_s": round(float(times[-1]), 2), "duration_s": round(dur, 2)})
+
+            return {"segments": segments, "total_dead_air_s": round(sum(s["duration_s"] for s in segments), 2)}
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+    result = await asyncio.to_thread(_detect)
+    return result
 
 
 # ── Sound Effects ────────────────────────────────────────────────────────────

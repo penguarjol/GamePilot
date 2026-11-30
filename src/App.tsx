@@ -24,6 +24,11 @@ function App() {
       } catch { /* non-fatal */ }
 
       try {
+        const variant = await invoke<string | null>("get_preference", { key: "theme_variant" });
+        if (variant) document.documentElement.setAttribute("data-theme", variant);
+      } catch { /* non-fatal */ }
+
+      try {
         const done = await invoke<string | null>("get_preference", { key: "onboarding_complete" });
         if (done === null) setOnboarding(0);
       } catch { /* non-fatal */ }

@@ -224,6 +224,7 @@ export function Settings() {
         </CardHeader>
         <CardContent className="space-y-4">
           <ClipProcessingStatus />
+          <p className="text-xs text-muted-foreground">ML models (Whisper, YOLO) download automatically on first use. First clip processing may take a few extra minutes.</p>
 
           <Separator />
 
@@ -239,8 +240,13 @@ export function Settings() {
               <Button variant="outline" size="sm" onClick={async () => {
                 try {
                   const result = await invoke<Record<string, unknown>>("test_ollama", { url: "http://localhost:11434" });
-                  const models = ((result.models || []) as Array<Record<string, string>>).map(m => m.name).join(", ");
-                  toast.success(`Ollama connected. Models: ${models || "none installed"}`);
+                  const modelList = (result.models || result.Models || []) as Array<Record<string, string>>;
+                  const names = modelList.map(m => m.name || m.model || "unknown").filter(Boolean).join(", ");
+                  if (modelList.length > 0) {
+                    toast.success(`Ollama connected. ${modelList.length} model${modelList.length > 1 ? "s" : ""}: ${names}`);
+                  } else {
+                    toast.warning("Ollama connected but no models found. Run: ollama pull qwen3:8b");
+                  }
                 } catch (e) { toast.error(`Cannot reach Ollama: ${e}`); }
               }}>Test</Button>
             </div>
@@ -292,7 +298,7 @@ export function Settings() {
         <CardHeader>
           <CardTitle>Appearance</CardTitle>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-4">
           <div className="flex items-center justify-between">
             <div>
               <p className="text-sm font-medium">Dark Mode</p>
@@ -302,6 +308,33 @@ export function Settings() {
               checked={theme === "dark"}
               onCheckedChange={toggleTheme}
             />
+          </div>
+          <Separator />
+          <div>
+            <p className="text-sm font-medium">Theme</p>
+            <p className="text-xs text-muted-foreground mb-2">Choose a visual style for the app</p>
+            <div className="flex flex-wrap gap-1.5">
+              {[
+                { id: "", label: "Default" },
+                { id: "phantom", label: "Phantom Dark" },
+                { id: "neon", label: "Neon Edge" },
+                { id: "carbon", label: "Carbon Pro" },
+                { id: "arctic", label: "Arctic Clean" },
+                { id: "warm", label: "Warm Command" },
+              ].map(t => (
+                <Button key={t.id} variant="outline" size="sm" className="text-xs" onClick={async () => {
+                  if (t.id) {
+                    document.documentElement.setAttribute("data-theme", t.id);
+                  } else {
+                    document.documentElement.removeAttribute("data-theme");
+                  }
+                  try {
+                    await invoke("set_preference", { key: "theme_variant", value: t.id });
+                    toast.success(`Theme: ${t.label}`);
+                  } catch {}
+                }}>{t.label}</Button>
+              ))}
+            </div>
           </div>
         </CardContent>
       </Card>

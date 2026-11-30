@@ -81,7 +81,7 @@ impl SidecarState {
 
 pub async fn spawn_sidecar_with_retry(state: &SidecarState) -> Result<(), String> {
     // First: check if a sidecar is already running on common ports
-    for port in [8017, 8018, 8019, 8020] {
+    for port in [8017, 8018, 8019, 8020, 49152, 49153, 49154, 49155, 49156, 49157, 49158, 49159, 49160] {
         if let Ok(()) = try_connect_existing(state, port).await {
             log::info!("Connected to existing sidecar on port {}", port);
             return Ok(());
@@ -163,11 +163,22 @@ async fn spawn_sidecar(state: &SidecarState) -> Result<(), String> {
     let pid = child.id().unwrap_or(0);
     *state.child_pid.lock().await = Some(pid);
 
+    // Capture stderr so sidecar crash messages appear in gamepilot.log
+    if let Some(stderr) = child.stderr.take() {
+        tokio::spawn(async move {
+            let mut reader = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                log::warn!("[sidecar stderr] {}", line);
+            }
+        });
+    }
+
     let stdout = child.stdout.take().ok_or("No stdout from sidecar")?;
     let mut reader = tokio::io::BufReader::new(stdout).lines();
 
+    // 60s timeout: PyInstaller exe can take 30-45s to unpack on first run
     let handshake_line = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(60),
         reader.next_line(),
     )
     .await
@@ -252,7 +263,13 @@ fn find_sidecar_binary() -> Result<(String, Option<String>), String> {
         let name = "clipper-sidecar-x86_64-unknown-linux-gnu";
 
         let bundled = dir.join(name);
+        log::info!("Checking for bundled sidecar at: {}", bundled.display());
         if bundled.exists() {
+            let size = std::fs::metadata(&bundled).map(|m| m.len()).unwrap_or(0);
+            log::info!("Found bundled sidecar: {} ({} bytes)", bundled.display(), size);
+            if size < 1000 {
+                log::warn!("Sidecar binary is suspiciously small ({} bytes) — may be a placeholder", size);
+            }
             return Ok((bundled.to_string_lossy().to_string(), None));
         }
     }

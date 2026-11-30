@@ -9,7 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import type { Clip, KeyMoment } from "@/types";
+import type { Clip, KeyMoment, SegmentSource } from "@/types";
 
 const VOICE_PRESETS = [
   { id: "none", name: "Original" },
@@ -42,7 +42,7 @@ function markerColor(type: string): string {
   return "bg-blue-500";
 }
 
-function AudioBrowser() {
+function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
   const [tab, setTab] = useState<"sfx" | "trending">("sfx");
   const [sfxList, setSfxList] = useState<Array<{ id: string; name: string; path: string; size_kb: number }>>([]);
   const [trendingSounds, setTrendingSounds] = useState<Array<{ title: string; artist: string; rank: number; user_count: number; play_url: string }>>([]);
@@ -86,7 +86,7 @@ function AudioBrowser() {
                   const audio = new Audio(`file://${s.path}`);
                   audio.play().catch(() => toast.error("Cannot play audio"));
                 }}>Play</Button>
-                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => toast.success(`Added ${s.name} to composition`)}>Add</Button>
+                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} to composition`); }}>Add</Button>
               </div>
             </div>
           ))}
@@ -108,7 +108,7 @@ function AudioBrowser() {
                   const audio = new Audio(s.play_url);
                   audio.play().catch(() => toast.error("Cannot play"));
                 }}>Play</Button>
-                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => toast.success(`Added "${s.title}" to composition`)}>Add</Button>
+                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "audio", url: s.play_url, name: s.title, artist: s.artist }); toast.success(`Added "${s.title}" to composition`); }}>Add</Button>
               </div>
             </div>
           ))}
@@ -118,7 +118,7 @@ function AudioBrowser() {
   );
 }
 
-function GiphyBrowser() {
+function GiphyBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Array<{ id: string; title: string; url: string; preview: string }>>([]);
   const [loading, setLoading] = useState(false);
@@ -154,7 +154,7 @@ function GiphyBrowser() {
       <div className="grid grid-cols-3 gap-1 max-h-48 overflow-y-auto">
         {loading && <p className="col-span-3 text-xs text-muted-foreground">Loading...</p>}
         {results.map(g => (
-          <div key={g.id} className="relative group cursor-pointer rounded overflow-hidden" onClick={() => toast.success(`Added GIF "${g.title}" as overlay`)}>
+          <div key={g.id} className="relative group cursor-pointer rounded overflow-hidden" onClick={() => { onAdd({ type: "gif", giphy_id: g.id, url: g.url, width: 320, height: 320 }); toast.success(`Added GIF "${g.title}" as overlay`); }}>
             <img src={g.preview || g.url} alt={g.title} className="w-full h-16 object-cover" loading="lazy" />
             <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
               <span className="text-white text-xs">Add</span>
@@ -173,6 +173,11 @@ export function ClipEditor() {
 
   const [clip, setClip] = useState<Clip | null>(null);
   const [moments, setMoments] = useState<KeyMoment[]>([]);
+  const [compSegments, setCompSegments] = useState<Array<{ id: string; type: string; source: SegmentSource }>>([]);
+
+  const addToComposition = (source: SegmentSource) => {
+    setCompSegments(prev => [...prev, { id: crypto.randomUUID(), type: source.type, source }]);
+  };
   const [format, setFormat] = useState<"16:9" | "9:16">("16:9");
   const [captionsOn, setCaptionsOn] = useState(true);
   const [trackSubject, setTrackSubject] = useState(true);
@@ -226,7 +231,7 @@ export function ClipEditor() {
   const handleSaveDraft = async () => {
     if (!clipId) return;
     try {
-      const composition = JSON.stringify({ format, captionsOn, trackSubject, voicePreset, captionStyle, transition, moments });
+      const composition = JSON.stringify({ format, captionsOn, trackSubject, voicePreset, captionStyle, transition, moments, segments: compSegments });
       await invoke("save_composition", { clipId, compositionJson: composition, recipeId: null });
       toast.success("Draft saved");
     } catch (e) {
@@ -398,11 +403,11 @@ export function ClipEditor() {
               </TabsContent>
 
               <TabsContent value="audio" className="space-y-3 mt-3">
-                <AudioBrowser />
+                <AudioBrowser onAdd={addToComposition} />
               </TabsContent>
 
               <TabsContent value="gifs" className="space-y-3 mt-3">
-                <GiphyBrowser />
+                <GiphyBrowser onAdd={addToComposition} />
               </TabsContent>
 
               <TabsContent value="export" className="space-y-3 mt-3">

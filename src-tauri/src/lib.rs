@@ -539,6 +539,91 @@ fn auto_detect_and_manage_session(
                 },
             );
 
+            if let Ok(session_start) = chrono::DateTime::parse_from_rfc3339(&session.started_at) {
+                let session_start_system = std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(session_start.timestamp() as u64);
+
+                let conn_for_folders = state.db.conn().ok();
+                let watch_folders_json: String = conn_for_folders
+                    .and_then(|c| c.query_row(
+                        "SELECT watch_folders FROM recording_config WHERE id = 'default'",
+                        [], |row| row.get(0),
+                    ).ok())
+                    .unwrap_or_else(|| "[]".to_string());
+
+                let folders: Vec<String> = serde_json::from_str::<Vec<serde_json::Value>>(&watch_folders_json)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|v| v.get("path").and_then(|p| p.as_str()).map(String::from))
+                    .collect();
+
+                let game_id_for_clips = session.instance_id.strip_prefix("auto-").unwrap_or(&session.instance_id).to_string();
+
+                for folder in &folders {
+                    let dir = std::path::Path::new(folder);
+                    if !dir.exists() { continue; }
+                    let entries = match std::fs::read_dir(dir) {
+                        Ok(e) => e,
+                        Err(_) => continue,
+                    };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if !clipper::watcher::is_video_file(&path) { continue; }
+                        let modified = entry.metadata()
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        if let Some(mod_time) = modified {
+                            if mod_time >= session_start_system {
+                                log::info!("Post-session processing: {}", path.display());
+                                let video_str = path.to_string_lossy().to_string();
+                                let gid = Some(game_id_for_clips.clone());
+                                let sidecar_opt = SIDECAR_STATE.get().cloned();
+                                let db_ref = &state.db;
+                                if let Some(sidecar) = sidecar_opt {
+                                    let body = serde_json::json!({
+                                        "video_path": video_str,
+                                        "game_id": gid,
+                                        "signals": ["audio", "scene", "whisper"],
+                                    });
+                                    let rt_result = tauri::async_runtime::block_on(async {
+                                        clipper::sidecar::sidecar_request(&sidecar, "POST", "/detect", Some(body)).await
+                                    });
+                                    if let Ok(detect_result) = rt_result {
+                                        let cands = detect_result.get("candidates").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+                                        for c in &cands {
+                                            let ts = c.get("timestamp_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+                                            let label = c.get("label").and_then(|v| v.as_str()).unwrap_or("unknown");
+                                            let confidence = c.get("confidence").and_then(|v| v.as_f64());
+                                            let clip = clipper::clips::Clip {
+                                                id: uuid::Uuid::new_v4().to_string(),
+                                                session_id: Some(session_id.clone()),
+                                                game_id: gid.clone(),
+                                                source_video: video_str.clone(),
+                                                clip_path: None,
+                                                start_time_ms: (ts - 3000).max(0),
+                                                end_time_ms: ts + 5000,
+                                                duration_ms: Some((ts + 5000) - (ts - 3000).max(0)),
+                                                status: "detected".to_string(),
+                                                composite_score: None,
+                                                decima_confidence: confidence,
+                                                thumbnail_path: None,
+                                                title: Some(label.to_string()),
+                                                transcript: None,
+                                                rationale: None,
+                                                mood_scores: None,
+                                                created_at: chrono::Utc::now().to_rfc3339(),
+                                            };
+                                            clipper::clips::create_clip(db_ref, &clip).ok();
+                                        }
+                                        log::info!("Post-session: found {} candidates in {}", cands.len(), video_str);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Ok(Some(serde_json::json!({
                 "action": "session_ended",
                 "session_id": session.id,
@@ -1987,7 +2072,36 @@ async fn process_video_file(
         clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/detect", Some(body)).await
     }).await.map_err(|e| format!("Task error: {}", e))??;
 
-    let candidates = result.get("candidates").and_then(|c| c.as_array()).map(|a| a.len()).unwrap_or(0);
+    let candidate_array = result.get("candidates").and_then(|c| c.as_array()).cloned().unwrap_or_default();
+    let candidates = candidate_array.len();
+
+    for c in &candidate_array {
+        let timestamp_ms = c.get("timestamp_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+        let label = c.get("label").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let confidence = c.get("confidence").and_then(|v| v.as_f64());
+        let clip = clipper::clips::Clip {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: None,
+            game_id: game_id.clone(),
+            source_video: video_path.clone(),
+            clip_path: None,
+            start_time_ms: (timestamp_ms - 3000).max(0),
+            end_time_ms: timestamp_ms + 5000,
+            duration_ms: Some((timestamp_ms + 5000) - (timestamp_ms - 3000).max(0)),
+            status: "detected".to_string(),
+            composite_score: None,
+            decima_confidence: confidence,
+            thumbnail_path: None,
+            title: Some(label.to_string()),
+            transcript: None,
+            rationale: None,
+            mood_scores: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        if let Err(e) = clipper::clips::create_clip(&state.db, &clip) {
+            log::warn!("Failed to create clip for candidate at {}ms: {}", timestamp_ms, e);
+        }
+    }
 
     {
         let conn = state.db.conn()?;
@@ -2479,6 +2593,17 @@ pub fn run() {
                     Err(e) => log::warn!("Clipper sidecar failed to start: {} (clipper features unavailable until manually restarted from Settings)", e),
                 }
             });
+
+            let watcher_config = clipper::watcher::WatcherConfig::default();
+            match clipper::watcher::start_watcher(watcher_config, |event| {
+                log::info!("New recording: {} from {} ({} bytes)", event.path, event.source, event.size_bytes);
+            }) {
+                Ok(_watcher) => {
+                    log::info!("File watcher started for recording folders");
+                    std::mem::forget(_watcher);
+                }
+                Err(e) => log::warn!("File watcher failed to start: {}", e),
+            }
 
             Ok(())
         })

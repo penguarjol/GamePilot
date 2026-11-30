@@ -42,6 +42,7 @@ function ClipProcessingStatus() {
 import { getVersion } from "@tauri-apps/api/app";
 import { save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
 import { useInvoke } from "@/hooks/useInvoke";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -565,13 +566,9 @@ export function Settings() {
             <Button variant="outline" onClick={async () => {
               try {
                 const path = await invoke<string>("get_log_path");
-                await invoke("show_overlay"); // just to verify invoke works
                 toast.success(`Log file: ${path}`);
-                // Use the opener plugin to open the folder
-                const dir = path.substring(0, path.lastIndexOf("\\") || path.lastIndexOf("/"));
-                await invoke("open_path", { path: dir }).catch(() => {
-                  // fallback: just show the path
-                  navigator.clipboard.writeText(path);
+                await revealItemInDir(path).catch(() => {
+                  navigator.clipboard?.writeText(path).catch(() => {});
                   toast.info("Log path copied to clipboard");
                 });
               } catch {

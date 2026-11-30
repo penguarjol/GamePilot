@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
@@ -83,7 +83,7 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
               <span className="text-xs">{s.name}</span>
               <div className="flex gap-1">
                 <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                  const audio = new Audio(`file://${s.path}`);
+                  const audio = new Audio(convertFileSrc(s.path));
                   audio.play().catch(() => toast.error("Cannot play audio"));
                 }}>Play</Button>
                 <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} to composition`); }}>Add</Button>
@@ -253,7 +253,7 @@ export function ClipEditor() {
         preset: voicePreset,
       });
       if (result.preview_path && videoRef.current) {
-        videoRef.current.src = `file://${result.preview_path}`;
+        videoRef.current.src = convertFileSrc(result.preview_path);
         videoRef.current.play();
       }
     } catch (e) {
@@ -261,7 +261,7 @@ export function ClipEditor() {
     }
   };
 
-  const videoSrc = clip?.clip_path ? `file://${clip.clip_path}` : clip?.source_video ? `file://${clip.source_video}` : undefined;
+  const videoSrc = clip?.clip_path ? convertFileSrc(clip.clip_path) : clip?.source_video ? convertFileSrc(clip.source_video) : undefined;
 
   return (
     <div className="space-y-4">

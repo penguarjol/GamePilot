@@ -82,8 +82,19 @@ struct GqlResponse<T> {
 }
 
 #[derive(Deserialize)]
-struct GqlError {
-    message: String,
+#[serde(untagged)]
+enum GqlError {
+    Object { message: String },
+    Text(String),
+}
+
+impl GqlError {
+    fn message(&self) -> &str {
+        match self {
+            GqlError::Object { message } => message.as_str(),
+            GqlError::Text(text) => text.as_str(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -142,8 +153,8 @@ pub async fn fetch_ammo_data() -> Result<Vec<AmmoData>, String> {
         .await
         .map_err(|e| format!("Failed to parse Tarkov API response: {}", e))?;
 
-    if let Some(errors) = resp.errors {
-        let msgs: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+    if let Some(errors) = resp.errors.filter(|e| !e.is_empty()) {
+        let msgs: Vec<&str> = errors.iter().map(GqlError::message).collect();
         return Err(format!("Tarkov API errors: {}", msgs.join("; ")));
     }
 
@@ -183,8 +194,8 @@ pub async fn search_items(name: &str) -> Result<Vec<ItemPrice>, String> {
         .await
         .map_err(|e| format!("Failed to parse Tarkov API response: {}", e))?;
 
-    if let Some(errors) = resp.errors {
-        let msgs: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
+    if let Some(errors) = resp.errors.filter(|e| !e.is_empty()) {
+        let msgs: Vec<&str> = errors.iter().map(GqlError::message).collect();
         return Err(format!("Tarkov API errors: {}", msgs.join("; ")));
     }
 
@@ -255,5 +266,28 @@ mod tests {
     fn discover_instances_empty_on_non_windows() {
         let module = TarkovModule;
         assert!(module.discover_instances().is_empty());
+    }
+
+    #[test]
+    fn gql_error_deserializes_strings_and_objects() {
+        let str_resp: GqlResponse<AmmoRoot> =
+            serde_json::from_str(r#"{"errors":["GraphQL server unavailable"]}"#).unwrap();
+        let str_msgs: Vec<&str> = str_resp
+            .errors
+            .unwrap()
+            .iter()
+            .map(GqlError::message)
+            .collect();
+        assert_eq!(str_msgs, vec!["GraphQL server unavailable"]);
+
+        let obj_resp: GqlResponse<AmmoRoot> =
+            serde_json::from_str(r#"{"errors":[{"message":"Syntax error"}]}"#).unwrap();
+        let obj_msgs: Vec<&str> = obj_resp
+            .errors
+            .unwrap()
+            .iter()
+            .map(GqlError::message)
+            .collect();
+        assert_eq!(obj_msgs, vec!["Syntax error"]);
     }
 }

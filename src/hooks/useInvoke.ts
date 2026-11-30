@@ -15,7 +15,7 @@ export function useInvoke<T>(command: string) {
   });
 
   const execute = useCallback(
-    async (args?: Record<string, unknown>) => {
+    async (args?: Record<string, unknown>): Promise<T | null> => {
       setState((prev) => ({ ...prev, loading: true, error: null }));
       try {
         const result = await invoke<T>(command, args);
@@ -24,7 +24,7 @@ export function useInvoke<T>(command: string) {
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         setState((prev) => ({ ...prev, loading: false, error: message }));
-        throw err;
+        return null;
       }
     },
     [command]

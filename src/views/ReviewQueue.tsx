@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useRef } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -77,8 +77,12 @@ export function ReviewQueue() {
 
   const loadPending = useCallback(async () => {
     try {
-      const result = await invoke<Clip[]>("list_clips", { status: "scored", limit: 50 });
-      setClips(result);
+      const result = await invoke<Clip[]>("list_clips", {
+        gameId: null,
+        status: null,
+        limit: 50,
+      });
+      setClips(result.filter((c) => c.status === "detected" || c.status === "scored"));
     } catch {
       setClips([]);
     }
@@ -201,7 +205,7 @@ export function ReviewQueue() {
               {(clip.clip_path || clip.source_video) ? (
                 <video
                   ref={videoRef}
-                  src={`file://${clip.clip_path || clip.source_video}`}
+                  src={convertFileSrc(clip.clip_path || clip.source_video)}
                   controls
                   className="w-full rounded-lg mb-4"
                   style={{ maxHeight: 300, background: "#000" }}

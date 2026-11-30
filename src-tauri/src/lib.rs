@@ -2068,9 +2068,27 @@ async fn process_video_file(
 
     let job_id_clone = job_id.clone();
     let sidecar_clone = sidecar.clone();
-    let result = tokio::task::spawn(async move {
+    let detect_res = tokio::task::spawn(async move {
         clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/detect", Some(body)).await
-    }).await.map_err(|e| format!("Task error: {}", e))??;
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))
+    .and_then(|r| r);
+
+    let result = match detect_res {
+        Ok(val) => val,
+        Err(e) => {
+            if let Ok(conn) = state.db.conn() {
+                if let Err(db_err) = conn.execute(
+                    "UPDATE processing_jobs SET status = 'failed', error = ?1, completed_at = datetime('now') WHERE id = ?2",
+                    rusqlite::params![&e, &job_id_clone],
+                ) {
+                    log::warn!("Failed to mark processing job {} as failed: {}", job_id_clone, db_err);
+                }
+            }
+            return Err(e);
+        }
+    };
 
     let candidate_array = result.get("candidates").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let candidates = candidate_array.len();
@@ -2106,7 +2124,7 @@ async fn process_video_file(
     {
         let conn = state.db.conn()?;
         conn.execute(
-            "UPDATE processing_jobs SET status = 'done', clips_found = ?1, completed_at = datetime('now') WHERE id = ?2",
+            "UPDATE processing_jobs SET status = 'done', progress = 1.0, clips_found = ?1, completed_at = datetime('now') WHERE id = ?2",
             rusqlite::params![candidates as i64, job_id_clone],
         ).map_err(|e| format!("DB error: {}", e))?;
     }

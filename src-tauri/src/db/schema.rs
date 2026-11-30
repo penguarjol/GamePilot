@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS clips (
     game_id TEXT,
     source_video TEXT NOT NULL,
     clip_path TEXT,
+    edited_clip_path TEXT,
     start_time_ms INTEGER NOT NULL,
     end_time_ms INTEGER NOT NULL,
     duration_ms INTEGER,
@@ -198,8 +199,11 @@ CREATE TABLE IF NOT EXISTS clips (
     thumbnail_path TEXT,
     title TEXT,
     transcript TEXT,
+    transcript_segments TEXT,
     rationale TEXT,
     mood_scores TEXT,
+    format_recommendation TEXT,
+    collection_theme TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     FOREIGN KEY (session_id) REFERENCES sessions(id)
 );

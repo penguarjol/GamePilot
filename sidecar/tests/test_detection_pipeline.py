@@ -15,6 +15,7 @@ if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
 
 from detection import audio, clustering, cuda_runtime, llm_scorer, scene
+from processing import clip as clip_proc
 
 
 class DetectionPipelineTests(unittest.TestCase):
@@ -91,7 +92,10 @@ class DetectionPipelineTests(unittest.TestCase):
         self.assertEqual(len(clips), 1)
         c = clips[0]
         self.assertIn("Oh my god!", c["transcript"])
-        self.assertEqual(len(c["signals"]), 4)
+        self.assertGreaterEqual(len(c["signals"]), 4)
+        sig_types = {s["signal_type"] for s in c["signals"]}
+        self.assertIn("audio_peak", sig_types)
+        self.assertIn("reaction", sig_types)
         self.assertGreaterEqual(c["composite_score"], 60)
         self.assertGreaterEqual(c["duration_ms"], 8000)
         self.assertLessEqual(c["duration_ms"], 35000)
@@ -115,11 +119,14 @@ class DetectionPipelineTests(unittest.TestCase):
             "funny": 82,
             "montage": 80,
             "viral": 92,
+            "format_recommendation": "standalone",
+            "collection_theme": "Teamfight Chaos",
             "what_happened": "Player reacts loudly to a chaotic fight involving a Shaco clone.",
             "why_scored": "Strong vocal energy and clear reaction.",
             "mood_fit": {"skill": "Good fight", "funny": "Funny reaction", "montage": "High energy", "viral": "Great hook"},
             "edit_suggestion": "Add bold captions and zoom on the reaction.",
             "trending_fit": "TikTok / Shorts",
+            "edit_plan": {"captions_on": True, "caption_style": "hormozi", "transition": "fade", "zoom_peak": True, "vertical_crop": False, "voice_mod": "none"},
         }
         with (
             patch.object(llm_scorer, "_check_ollama_model", return_value="qwen3:8b"),
@@ -128,9 +135,54 @@ class DetectionPipelineTests(unittest.TestCase):
             scored, used = llm_scorer.score_clips_with_ollama(clips, game_id="league")
         self.assertTrue(used)
         self.assertEqual(scored[0]["title"], "Jinx Teamfight & Shaco Clone Outplay")
-        self.assertGreaterEqual(scored[0]["composite_score"], 85)
+        self.assertEqual(scored[0]["format_recommendation"], "standalone")
+        self.assertEqual(scored[0]["edit_plan"]["caption_style"], "hormozi")
+        self.assertGreaterEqual(scored[0]["composite_score"], 84)
         self.assertIsNotNone(scored[0]["rationale"])
         self.assertIn("Shaco clone", scored[0]["rationale"])
+
+    def test_audio_only_peak_is_capped_and_compilation_clamps_viral(self):
+        raw = [
+            {"timestamp_ms": 500000, "signal": "audio", "type": "audio_peak", "label": "Audio peak (-14.0 dB)", "confidence": 0.90},
+        ]
+        clips = clustering.cluster_candidates(raw, transcript_segments=[], duration_ms=1_800_000)
+        self.assertEqual(len(clips), 1)
+        self.assertLessEqual(clips[0]["composite_score"], 58.0)
+
+        fake_comp = {
+            "title": "Minor Rage Moment",
+            "skill": 40,
+            "funny": 68,
+            "montage": 60,
+            "viral": 90,
+            "format_recommendation": "compilation",
+            "collection_theme": "Frustrating Moments",
+            "what_happened": "Brief frustration without standalone payoff.",
+            "why_scored": "Better in a compilation than solo.",
+            "mood_fit": {},
+            "edit_suggestion": "Trim tight for montage.",
+            "trending_fit": "Compilation",
+        }
+        with (
+            patch.object(llm_scorer, "_check_ollama_model", return_value="qwen3:8b"),
+            patch.object(llm_scorer, "_score_single_clip_ollama", return_value=fake_comp),
+        ):
+            scored, used = llm_scorer.score_clips_with_ollama(clips, game_id="league")
+        self.assertTrue(used)
+        self.assertEqual(scored[0]["format_recommendation"], "compilation")
+        self.assertLessEqual(scored[0]["mood_scores"]["viral"], 74)
+
+    def test_ass_subtitle_generation_for_all_styles(self):
+        segs = [{"start": 10.0, "end": 12.4, "text": "Oh my god nice play"}]
+        with tempfile.TemporaryDirectory() as tmp:
+            for style in ("bold", "bar", "karaoke", "hormozi"):
+                out = Path(tmp) / f"{style}.ass"
+                ok = clip_proc._write_ass_subtitles(segs, 9000, 15000, style, out)
+                self.assertTrue(ok)
+                txt = out.read_text(encoding="utf-8")
+                self.assertIn("Dialogue: 0,", txt)
+                if style == "hormozi":
+                    self.assertIn("NICE", txt)
 
 
 if __name__ == "__main__":

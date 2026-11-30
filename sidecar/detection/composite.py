@@ -1,7 +1,6 @@
 """
-Composite detection — runs calibrated audio, GPU scene, and GPU Whisper signals,
-clusters overlapping detections into cohesive clips, scores them with local Ollama/Qwen3,
-and extracts playable H.264 preview clips with live progress reporting and cancellation.
+Composite detection — runs calibrated audio, GPU scene, GPU Whisper, visual motion scoring,
+feedback-aware Ollama/Qwen3 scoring, high-quality H.264 clip extraction, and pre-rendered AI edits.
 """
 from __future__ import annotations
 
@@ -37,6 +36,7 @@ async def run_detection(
     ollama_url: Optional[str] = None,
     ollama_model: str = "qwen3:8b",
     clip_output_dir: Optional[str] = None,
+    feedback_context: Optional[dict] = None,
     progress_cb: Optional[Callable[[str, float, str, Optional[str], int], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict:
@@ -77,7 +77,7 @@ async def run_detection(
                 shared_wav,
                 16000,
                 duration_s,
-                lambda f, d: _emit("audio", 0.01 + f * 0.06, d, active_device, len(raw_candidates)),
+                lambda f, d: _emit("audio", 0.01 + f * 0.05, d, active_device, len(raw_candidates)),
                 cancel_event,
             )
 
@@ -90,7 +90,7 @@ async def run_detection(
                 -17.0,
                 shared_wav,
                 duration_s,
-                lambda f, d: _emit("audio", 0.07 + f * 0.03, d, active_device, len(raw_candidates)),
+                lambda f, d: _emit("audio", 0.06 + f * 0.03, d, active_device, len(raw_candidates)),
                 cancel_event,
             )
             raw_candidates.extend(audio_result.get("peaks", []))
@@ -98,7 +98,7 @@ async def run_detection(
                 duration_ms = audio_result["duration_ms"]
                 duration_s = duration_ms / 1000.0
             signals_used.append("audio")
-            _emit("audio", 0.10, f"Audio peaks detected ({len(raw_candidates)} peaks)", active_device, len(raw_candidates))
+            _emit("audio", 0.09, f"Audio peaks detected ({len(raw_candidates)} peaks)", active_device, len(raw_candidates))
 
         if "scene" in signals:
             _check_cancel()
@@ -108,7 +108,7 @@ async def run_detection(
             def _scene_cb(frac: float, detail: str, scene_count: int, dev: str) -> None:
                 nonlocal active_device
                 active_device = dev
-                _emit("scene", 0.10 + frac * 0.25, detail, dev, base_cands + scene_count)
+                _emit("scene", 0.09 + frac * 0.22, detail, dev, base_cands + scene_count)
 
             scene_result = await asyncio.to_thread(
                 detect_scene_changes,
@@ -121,7 +121,7 @@ async def run_detection(
             raw_candidates.extend(scene_result.get("scenes", []))
             active_device = scene_result.get("device") or active_device
             signals_used.append("scene")
-            _emit("scene", 0.35, f"Scene scan complete ({len(raw_candidates)} raw signals)", active_device, len(raw_candidates))
+            _emit("scene", 0.31, f"Scene scan complete ({len(raw_candidates)} raw signals)", active_device, len(raw_candidates))
 
         if "whisper" in signals:
             _check_cancel()
@@ -131,7 +131,7 @@ async def run_detection(
             def _whisper_cb(frac: float, detail: str, reaction_count: int, dev: str) -> None:
                 nonlocal active_device
                 active_device = dev
-                _emit("whisper", 0.35 + frac * 0.40, detail, dev, base_cands + reaction_count)
+                _emit("whisper", 0.31 + frac * 0.36, detail, dev, base_cands + reaction_count)
 
             whisper_result = await transcribe_video(
                 str(path),
@@ -169,17 +169,20 @@ async def run_detection(
             raw_candidates = await asyncio.to_thread(filter_false_positives, raw_candidates, str(path))
             signals_used.append("ocr")
 
-        # Cluster & merge raw detections into cohesive, non-overlapping highlight clips
+        # Cluster & merge raw detections with visual gameplay motion scoring
         _check_cancel()
         from .clustering import cluster_candidates
-        _emit("scoring", 0.76, "Clustering highlight moments...", active_device, len(raw_candidates))
-        clips = cluster_candidates(
-            raw_candidates=raw_candidates,
-            transcript_segments=transcript_segments,
-            duration_ms=duration_ms,
+        _emit("scoring", 0.68, "Clustering highlights & measuring gameplay motion...", active_device, len(raw_candidates))
+        clips = await asyncio.to_thread(
+            cluster_candidates,
+            raw_candidates,
+            transcript_segments,
+            duration_ms,
+            str(path),
+            feedback_context,
         )
 
-        # Score clips with local Ollama (Qwen3) when available
+        # Score clips with local Ollama (Qwen3) using past user feedback
         used_llm = False
         if clips and ollama_url is not None:
             _check_cancel()
@@ -190,17 +193,21 @@ async def run_detection(
                 game_id,
                 ollama_url,
                 ollama_model,
-                lambda f, d: _emit("scoring", 0.77 + f * 0.11, d, active_device, len(clips)),
+                feedback_context,
+                lambda f, d: _emit("scoring", 0.70 + f * 0.12, d, active_device, len(clips)),
                 cancel_event,
             )
 
-        # Extract playable H.264 preview clips so HEVC/AV1 recordings render cleanly in WebView2
+        # Render high-quality H.264 originals + pre-rendered AI Edits for top clips
         if clips and clip_output_dir:
             _check_cancel()
-            from processing.clip import extract_preview_clip_h264
+            from processing.clip import extract_preview_clip_h264, render_clip_with_edits
+
             out_dir = Path(clip_output_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             total_clips = len(clips)
+            ai_edit_limit = min(total_clips, 6)
+
             for idx, clip in enumerate(clips):
                 _check_cancel()
                 clip_id = str(uuid.uuid4())
@@ -208,8 +215,8 @@ async def run_detection(
                 dst_path = out_dir / f"{clip_id}.mp4"
                 _emit(
                     "processing",
-                    0.88 + (idx / max(1, total_clips)) * 0.11,
-                    f"Rendering playable H.264 clip {idx + 1} / {total_clips}...",
+                    0.82 + (idx / max(1, total_clips)) * 0.10,
+                    f"Rendering high-quality H.264 clip {idx + 1} / {total_clips}...",
                     active_device,
                     total_clips,
                 )
@@ -227,6 +234,49 @@ async def run_detection(
                     raise
                 except Exception:
                     clip["clip_path"] = None
+
+                # Pre-render AI-edited version for top highlights so user can A/B compare Original vs AI Edit
+                clip["edited_clip_path"] = None
+                if idx < ai_edit_limit and clip.get("clip_path"):
+                    plan = clip.get("edit_plan") or {
+                        "captions_on": bool(clip.get("transcript_segments")),
+                        "caption_style": "bold",
+                        "transition": "fade",
+                        "zoom_peak": True,
+                        "vertical_crop": False,
+                        "voice_mod": "none",
+                    }
+                    ai_dst = out_dir / f"{clip_id}_ai_edit.mp4"
+                    peak_rel_s = max(0.5, (int(clip["timestamp_ms"]) - int(clip["start_time_ms"])) / 1000.0)
+                    _emit(
+                        "processing",
+                        0.92 + (idx / max(1, ai_edit_limit)) * 0.07,
+                        f"Pre-rendering AI Edit {idx + 1} / {ai_edit_limit}...",
+                        active_device,
+                        total_clips,
+                    )
+                    try:
+                        await asyncio.to_thread(
+                            render_clip_with_edits,
+                            video_path=str(path),
+                            start_ms=int(clip["start_time_ms"]),
+                            end_ms=int(clip["end_time_ms"]),
+                            output_path=str(ai_dst),
+                            vertical_crop=bool(plan.get("vertical_crop", False)),
+                            burn_captions=bool(plan.get("captions_on", True)),
+                            caption_style=str(plan.get("caption_style", "bold")),
+                            caption_segments=clip.get("transcript_segments") or [],
+                            voice_mod=str(plan.get("voice_mod", "none")),
+                            transition=str(plan.get("transition", "fade")),
+                            zoom_peak_s=peak_rel_s if plan.get("zoom_peak", True) else None,
+                            normalize_audio=True,
+                            cancel_event=cancel_event,
+                        )
+                        clip["edited_clip_path"] = str(ai_dst)
+                    except InterruptedError:
+                        raise
+                    except Exception:
+                        clip["edited_clip_path"] = None
 
         _emit("done", 1.0, f"Complete ({len(clips)} highlight clips)", active_device, len(clips))
 

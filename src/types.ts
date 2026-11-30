@@ -576,6 +576,7 @@ export interface Clip {
   game_id: string | null;
   source_video: string;
   clip_path: string | null;
+  edited_clip_path?: string | null;
   start_time_ms: number;
   end_time_ms: number;
   duration_ms: number | null;
@@ -585,8 +586,11 @@ export interface Clip {
   thumbnail_path: string | null;
   title: string | null;
   transcript: string | null;
+  transcript_segments?: string | null;
   rationale: string | null;
   mood_scores: MoodScores | null;
+  format_recommendation?: string | null;
+  collection_theme?: string | null;
   created_at: string;
 }
 

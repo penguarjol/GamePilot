@@ -1,13 +1,247 @@
-"""FFmpeg-based clip extraction and formatting."""
+"""FFmpeg-based high-quality H.264 clip extraction, multi-track audio, captions, and AI edit rendering."""
+from __future__ import annotations
 
 import asyncio
+import re
 import subprocess
 import sys
+import tempfile
 import threading
 from pathlib import Path
 from typing import Optional
 
 _WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+_AUDIO_STREAM_RE = re.compile(r"Stream #0:(\d+).*?:\s*Audio:\s*([^,\r\n]+)")
+_MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB")
+
+
+def _run_ffmpeg_drained(
+    cmd: list[str],
+    cancel_event: Optional[threading.Event] = None,
+) -> tuple[int, str]:
+    """Run FFmpeg while draining stderr on a background thread to prevent Windows pipe deadlocks."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        creationflags=_WIN_NO_WINDOW,
+    )
+    stderr_chunks: list[str] = []
+
+    def _drain():
+        if proc.stderr is not None:
+            stderr_chunks.append(proc.stderr.read())
+
+    err_thread = threading.Thread(target=_drain, daemon=True)
+    err_thread.start()
+    try:
+        while proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                proc.kill()
+                proc.wait(timeout=5)
+                raise InterruptedError("Cancelled by user")
+            try:
+                proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+        err_thread.join(timeout=3)
+        return proc.returncode or 0, "".join(stderr_chunks)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def _video_encoder_candidates(codec: str = "h264", high_quality: bool = True) -> list[list[str]]:
+    from detection.cuda_runtime import has_nvidia_gpu
+
+    has_nv = has_nvidia_gpu()
+    if codec == "hevc":
+        cands: list[list[str]] = []
+        if has_nv:
+            cands.append(["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", "18", "-b:v", "0"])
+        cands.append(["-c:v", "libx265", "-preset", "fast", "-crf", "20"])
+        return cands
+
+    # Default H.264 — browser/WebView2 compatible with near-lossless visual quality
+    cands = []
+    if has_nv:
+        cq = "16" if high_quality else "20"
+        cands.append(["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-cq", cq, "-b:v", "0"])
+    crf = "17" if high_quality else "21"
+    cands.append(["-c:v", "libx264", "-preset", "fast", "-crf", crf])
+    return cands
+
+
+def probe_audio_streams(video_path: str) -> list[dict]:
+    """Return metadata for every audio stream in video_path."""
+    rc, stderr = _run_ffmpeg_drained(["ffmpeg", "-nostdin", "-hide_banner", "-i", video_path])
+    tracks: list[dict] = []
+    audio_idx = 0
+    for line in stderr.splitlines():
+        m = _AUDIO_STREAM_RE.search(line)
+        if m:
+            stream_idx = int(m.group(1))
+            codec_desc = m.group(2).strip()
+            default_label = (
+                "Track 1 (Main Mix)" if audio_idx == 0 else
+                f"Track {audio_idx + 1} (Aux Audio)"
+            )
+            tracks.append({
+                "index": audio_idx,
+                "stream_index": stream_idx,
+                "codec": codec_desc,
+                "label": default_label,
+            })
+            audio_idx += 1
+    return tracks
+
+
+def extract_audio_tracks_for_clip(
+    video_path: str,
+    start_ms: int,
+    end_ms: int,
+    output_dir: str,
+    clip_id: str,
+) -> list[dict]:
+    """Extract each audio track of a clip window as a lightweight playable .m4a file."""
+    streams = probe_audio_streams(video_path)
+    if not streams:
+        return []
+
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    start_s = max(0.0, start_ms / 1000.0)
+    duration_s = max(1.0, (end_ms - start_ms) / 1000.0)
+
+    results: list[dict] = []
+    for st in streams:
+        idx = st["index"]
+        dst = out_root / f"{clip_id}_track_{idx}.m4a"
+        if not dst.exists() or dst.stat().st_size < 500:
+            cmd = [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+                "-ss", f"{start_s:.3f}",
+                "-i", video_path,
+                "-t", f"{duration_s:.3f}",
+                "-vn",
+                "-map", f"0:a:{idx}",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
+                str(dst),
+            ]
+            rc, _ = _run_ffmpeg_drained(cmd)
+            if rc != 0 or not dst.exists():
+                continue
+
+        # Measure track mean loudness so UI can label quiet tracks (e.g. Discord / Mic)
+        _, vol_err = _run_ffmpeg_drained([
+            "ffmpeg", "-nostdin", "-hide_banner",
+            "-i", str(dst), "-af", "volumedetect", "-f", "null", "-",
+        ])
+        vm = _MEAN_VOL_RE.search(vol_err)
+        mean_db = float(vm.group(1)) if vm else -40.0
+
+        label = st["label"]
+        if len(streams) > 1:
+            if idx == 0:
+                label = "Track 1 (Main Mix)"
+            elif idx == 1:
+                label = "Track 2 (Game / System)"
+            elif idx == 2:
+                label = "Track 3 (Mic / Voice)"
+            elif idx == 3:
+                label = "Track 4 (Discord / Chat)"
+            else:
+                label = f"Track {idx + 1}"
+
+        results.append({
+            "index": idx,
+            "label": label,
+            "path": str(dst),
+            "mean_db": round(mean_db, 1),
+            "default_volume": 1.0 if idx == 0 else 0.0,
+        })
+
+    return results
+
+
+def _fmt_ass_time(seconds: float) -> str:
+    s = max(0.0, seconds)
+    hrs = int(s // 3600)
+    mins = int((s % 3600) // 60)
+    secs = s % 60.0
+    return f"{hrs:d}:{mins:02d}:{secs:05.2f}"
+
+
+def _write_ass_subtitles(
+    segments: list[dict],
+    clip_start_ms: int,
+    clip_end_ms: int,
+    style: str,
+    ass_path: Path,
+) -> bool:
+    """Write a styled ASS subtitle file relative to clip start (0:00)."""
+    clip_start_s = clip_start_ms / 1000.0
+    clip_dur_s = max(1.0, (clip_end_ms - clip_start_ms) / 1000.0)
+
+    style_defs = {
+        # Style: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+        "bold": "Style: Default,Arial,44,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,42,1",
+        "bar": "Style: Default,Arial,38,&H00FFFFFF,&H0000FFFF,&H00000000,&HB0000000,-1,0,0,0,100,100,0,0,3,8,0,2,40,40,42,1",
+        "karaoke": "Style: Default,Arial,44,&H0000FFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,42,1",
+        "hormozi": "Style: Default,Impact,56,&H0000FFFF,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,100,100,1,0,1,4,2,2,40,40,54,1",
+    }
+    style_line = style_defs.get(style, style_defs["bold"])
+
+    events: list[str] = []
+    for seg in segments:
+        s0 = float(seg.get("start", 0.0)) - clip_start_s
+        s1 = float(seg.get("end", s0 + 2.0)) - clip_start_s
+        text = str(seg.get("text", "")).strip()
+        if not text or s1 <= 0.0 or s0 >= clip_dur_s:
+            continue
+        s0 = max(0.0, s0)
+        s1 = min(clip_dur_s, max(s0 + 0.3, s1))
+        safe = text.replace("\\", "\\\\").replace("{", "(").replace("}", ")")
+        if style == "hormozi":
+            words = safe.split()
+            if len(words) > 2:
+                chunk_dur = (s1 - s0) / len(words)
+                for idx, w in enumerate(words):
+                    ws0 = s0 + idx * chunk_dur
+                    ws1 = min(s1, ws0 + chunk_dur)
+                    events.append(f"Dialogue: 0,{_fmt_ass_time(ws0)},{_fmt_ass_time(ws1)},Default,,0,0,0,,{w.upper()}")
+                continue
+            safe = safe.upper()
+        events.append(f"Dialogue: 0,{_fmt_ass_time(s0)},{_fmt_ass_time(s1)},Default,,0,0,0,,{safe}")
+
+    if not events:
+        return False
+
+    header = (
+        "[Script Info]\n"
+        "ScriptType: v4.00+\n"
+        "PlayResX: 1280\n"
+        "PlayResY: 720\n"
+        "WrapStyle: 0\n\n"
+        "[V4+ Styles]\n"
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
+        "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
+        "Alignment, MarginL, MarginR, MarginV, Encoding\n"
+        f"{style_line}\n\n"
+        "[Events]\n"
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+    )
+    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
+    return True
+
+
+def _escape_ffmpeg_filter_path(path: Path) -> str:
+    """Escape Windows drive colons and backslashes for FFmpeg ass/subtitles filter."""
+    s = str(path).replace("\\", "/")
+    return s.replace(":", "\\:").replace("'", "\\'")
 
 
 def extract_preview_clip_h264(
@@ -17,23 +251,14 @@ def extract_preview_clip_h264(
     output_path: str,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict:
-    """Fast-extract a browser-playable H.264 MP4 clip (GPU NVENC with libx264 fallback)."""
-    from detection.cuda_runtime import has_nvidia_gpu
-
+    """Extract a high-quality browser-playable H.264 MP4 clip (GPU NVENC p5 CQ16 with libx264 CRF17 fallback)."""
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     start_s = max(0.0, start_ms / 1000.0)
     duration_s = max(1.0, (end_ms - start_ms) / 1000.0)
 
-    encoders: list[list[str]] = []
-    if has_nvidia_gpu():
-        encoders.append(["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24"])
-    encoders.append(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24"])
-
     last_err: Optional[Exception] = None
-    for enc_args in encoders:
-        if cancel_event and cancel_event.is_set():
-            raise InterruptedError("Cancelled by user")
+    for enc_args in _video_encoder_candidates("h264", high_quality=True):
         cmd = [
             "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
             "-ss", f"{start_s:.3f}",
@@ -43,51 +268,186 @@ def extract_preview_clip_h264(
             "-map", "0:a:0?",
             *enc_args,
             "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "160k",
+            "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart",
             str(dst),
         ]
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            creationflags=_WIN_NO_WINDOW,
-        )
-        stderr_chunks: list[str] = []
-
-        def _drain_stderr():
-            if proc.stderr is not None:
-                stderr_chunks.append(proc.stderr.read())
-
-        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
-        err_thread.start()
-        try:
-            while proc.poll() is None:
-                if cancel_event and cancel_event.is_set():
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    dst.unlink(missing_ok=True)
-                    raise InterruptedError("Cancelled by user")
-                try:
-                    proc.wait(timeout=0.25)
-                except subprocess.TimeoutExpired:
-                    pass
-            err_thread.join(timeout=2)
-            stderr_out = "".join(stderr_chunks)
-            if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 1000:
-                return {
-                    "output_path": str(dst),
-                    "duration_ms": int(duration_s * 1000),
-                    "format": "mp4",
-                }
-            last_err = RuntimeError(f"ffmpeg ({enc_args[1]}) rc={proc.returncode}: {stderr_out[-300:]}")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-                proc.wait(timeout=5)
+        rc, stderr_out = _run_ffmpeg_drained(cmd, cancel_event=cancel_event)
+        if rc == 0 and dst.exists() and dst.stat().st_size > 1000:
+            return {
+                "output_path": str(dst),
+                "duration_ms": int(duration_s * 1000),
+                "format": "mp4",
+            }
+        last_err = RuntimeError(f"ffmpeg ({enc_args[1]}) rc={rc}: {stderr_out[-300:]}")
 
     raise RuntimeError(f"Failed to extract H.264 preview clip: {last_err}")
+
+
+def render_clip_with_edits(
+    video_path: str,
+    start_ms: int,
+    end_ms: int,
+    output_path: str,
+    vertical_crop: bool = False,
+    crop_x: float = 0.5,
+    burn_captions: bool = False,
+    caption_style: str = "bold",
+    caption_segments: Optional[list[dict]] = None,
+    voice_mod: Optional[str] = None,
+    transition: str = "cut",
+    zoom_peak_s: Optional[float] = None,
+    playback_speed: float = 1.0,
+    track_volumes: Optional[list[dict]] = None,
+    normalize_audio: bool = False,
+    codec: str = "h264",
+    quality: str = "original",
+    cancel_event: Optional[threading.Event] = None,
+) -> dict:
+    """Render a clip with full real-time editor / AI-edit settings into playable H.264 or HEVC."""
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    start_s = max(0.0, start_ms / 1000.0)
+    duration_s = max(1.0, (end_ms - start_ms) / 1000.0)
+
+    vf_parts: list[str] = []
+    af_parts: list[str] = []
+    ass_tmp: Optional[Path] = None
+
+    try:
+        # 1. Vertical 9:16 crop with pan control (crop_x in 0.0..1.0)
+        if vertical_crop:
+            cx = max(0.0, min(1.0, float(crop_x)))
+            vf_parts.append(f"crop=ih*9/16:ih:(iw-ih*9/16)*{cx:.3f}:0")
+
+        # 2. Target resolution scaling
+        if quality == "1080p":
+            vf_parts.append("scale=-2:1080" if not vertical_crop else "scale=1080:-2")
+        elif quality == "4k":
+            vf_parts.append("scale=-2:2160" if not vertical_crop else "scale=2160:-2")
+
+        # 3. Punch-in zoom around peak moment (smooth crop+scale avoids zoompan 30fps stutter)
+        if zoom_peak_s is not None and 0.0 <= zoom_peak_s <= duration_s:
+            z0 = max(0.0, zoom_peak_s - 0.6)
+            z1 = min(duration_s, zoom_peak_s + 1.4)
+            vf_parts.append(
+                f"crop=w='if(between(t,{z0:.2f},{z1:.2f}),iw/1.22,iw)'"
+                f":h='if(between(t,{z0:.2f},{z1:.2f}),ih/1.22,ih)'"
+                f":x='(iw-out_w)/2':y='(ih-out_h)/2',scale=iw:ih"
+            )
+
+        # 4. Transition styling
+        if transition == "fade" and duration_s > 1.2:
+            fade_out_start = max(0.5, duration_s - 0.5)
+            vf_parts.append(f"fade=t=in:st=0:d=0.4,fade=t=out:st={fade_out_start:.2f}:d=0.5")
+            af_parts.append(f"afade=t=in:st=0:d=0.35,afade=t=out:st={fade_out_start:.2f}:d=0.45")
+        elif transition == "glitch" and duration_s > 1.0:
+            vf_parts.append("rgbashift=rh='if(lt(t,0.35),6,0)':bh='if(lt(t,0.35),-6,0)'")
+        elif transition == "zoom" and zoom_peak_s is None and duration_s > 1.0:
+            vf_parts.append(
+                "crop=w='if(lt(t,0.6),iw/(1+0.25*(1-t/0.6)),iw)'"
+                ":h='if(lt(t,0.6),ih/(1+0.25*(1-t/0.6)),ih)'"
+                ":x='(iw-out_w)/2':y='(ih-out_h)/2',scale=iw:ih"
+            )
+        elif transition == "wipe" and duration_s > 1.0:
+            vf_parts.append("fade=t=in:st=0:d=0.3")
+
+        # 5. Burn-in styled ASS captions
+        if burn_captions and caption_segments:
+            ass_tmp = Path(tempfile.mktemp(suffix=".ass", prefix="gp_cap_"))
+            if _write_ass_subtitles(caption_segments, start_ms, end_ms, caption_style, ass_tmp):
+                vf_parts.append(f"ass='{_escape_ffmpeg_filter_path(ass_tmp)}'")
+
+        # 6. Playback speed
+        spd = max(0.5, min(2.0, float(playback_speed or 1.0)))
+        if abs(spd - 1.0) > 0.01:
+            vf_parts.append(f"setpts={1.0 / spd:.4f}*PTS")
+            af_parts.extend(_atempo_chain(spd))
+
+        # 7. Voice Mod preset
+        if voice_mod and voice_mod != "none":
+            from processing.effects import VOICE_PRESETS
+            preset_filter = VOICE_PRESETS.get(voice_mod)
+            if not preset_filter:
+                raise ValueError(f"Unknown voice preset: {voice_mod}")
+            af_parts.append(preset_filter)
+
+        # 8. Audio loudness normalization (helps quiet Discord voices automatically in AI Edits)
+        if normalize_audio:
+            af_parts.append("dynaudnorm=f=150:g=15:p=0.92:m=6.0")
+
+        # 9. Multi-track audio mixing via filter_complex when track_volumes specified
+        active_tracks = [
+            t for t in (track_volumes or [])
+            if not t.get("muted", False) and float(t.get("volume", 1.0)) > 0.001
+        ]
+        avail_streams = probe_audio_streams(video_path)
+        valid_tracks = [t for t in active_tracks if 0 <= int(t.get("index", 0)) < len(avail_streams)]
+
+        use_multi_mix = len(valid_tracks) >= 1 and len(avail_streams) >= 1 and bool(track_volumes)
+
+        last_err: Optional[Exception] = None
+        for enc_args in _video_encoder_candidates(codec, high_quality=True):
+            cmd = [
+                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+                "-ss", f"{start_s:.3f}",
+                "-i", video_path,
+                "-t", f"{duration_s:.3f}",
+            ]
+
+            if use_multi_mix:
+                fc_lines: list[str] = []
+                mix_inputs: list[str] = []
+                for pos, tr in enumerate(valid_tracks):
+                    idx = int(tr["index"])
+                    vol = max(0.0, min(4.0, float(tr.get("volume", 1.0))))
+                    fc_lines.append(f"[0:a:{idx}]volume={vol:.3f}[a{pos}]")
+                    mix_inputs.append(f"[a{pos}]")
+                if len(mix_inputs) > 1:
+                    fc_lines.append(
+                        f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=longest:normalize=0[amix]"
+                    )
+                    audio_label = "[amix]"
+                else:
+                    audio_label = mix_inputs[0]
+                if af_parts:
+                    fc_lines.append(f"{audio_label}{','.join(af_parts)}[aout]")
+                    audio_label = "[aout]"
+                if vf_parts:
+                    fc_lines.append(f"[0:v:0]{','.join(vf_parts)}[vout]")
+                    video_map = "[vout]"
+                else:
+                    video_map = "0:v:0"
+
+                cmd.extend(["-filter_complex", ";".join(fc_lines), "-map", video_map, "-map", audio_label])
+            else:
+                cmd.extend(["-map", "0:v:0", "-map", "0:a:0?"])
+                if vf_parts:
+                    cmd.extend(["-vf", ",".join(vf_parts)])
+                if af_parts:
+                    cmd.extend(["-af", ",".join(af_parts)])
+
+            cmd.extend([
+                *enc_args,
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                str(dst),
+            ])
+
+            rc, stderr_out = _run_ffmpeg_drained(cmd, cancel_event=cancel_event)
+            if rc == 0 and dst.exists() and dst.stat().st_size > 1000:
+                return {
+                    "output_path": str(dst),
+                    "duration_ms": int((duration_s / spd) * 1000),
+                    "format": "mp4",
+                }
+            last_err = RuntimeError(f"ffmpeg ({enc_args[1]}) rc={rc}: {stderr_out[-350:]}")
+
+        raise RuntimeError(f"Render failed: {last_err}")
+    finally:
+        if ass_tmp is not None:
+            ass_tmp.unlink(missing_ok=True)
 
 
 async def extract_clip(
@@ -97,109 +457,40 @@ async def extract_clip(
     output_path: Optional[str] = None,
     fmt: str = "mp4",
     vertical_crop: bool = False,
+    crop_x: float = 0.5,
     burn_captions: bool = False,
+    caption_style: str = "bold",
+    caption_segments: Optional[list[dict]] = None,
     voice_mod: Optional[str] = None,
-    zoom_timestamps: Optional[list[dict]] = None,
-    speed_segments: Optional[list[dict]] = None,
+    transition: str = "cut",
+    zoom_peak_s: Optional[float] = None,
+    playback_speed: float = 1.0,
+    track_volumes: Optional[list[dict]] = None,
+    codec: str = "h264",
+    quality: str = "original",
 ) -> dict:
-    """Extract a clip from a video using FFmpeg."""
-    return await asyncio.to_thread(
-        _extract_sync, video_path, start_ms, end_ms, output_path, fmt,
-        vertical_crop, burn_captions, voice_mod, zoom_timestamps, speed_segments,
-    )
-
-
-def _extract_sync(
-    video_path: str,
-    start_ms: int,
-    end_ms: int,
-    output_path: Optional[str],
-    fmt: str,
-    vertical_crop: bool,
-    burn_captions: bool,
-    voice_mod: Optional[str] = None,
-    zoom_timestamps: Optional[list[dict]] = None,
-    speed_segments: Optional[list[dict]] = None,
-) -> dict:
+    """Extract/export a clip with optional effects, captions, and multi-track audio mix."""
     src = Path(video_path)
-    if output_path is None:
-        output_path = str(src.parent / f"{src.stem}_clip_{start_ms}_{end_ms}.{fmt}")
-
-    start_s = start_ms / 1000.0
-    duration_s = (end_ms - start_ms) / 1000.0
-
-    vf_filters: list[str] = []
-    af_filters: list[str] = []
-
-    if vertical_crop:
-        vf_filters.append("crop=ih*9/16:ih:(iw-ih*9/16)/2:0")
-
-    if zoom_timestamps:
-        z_expr = "1"
-        for zoom in reversed(zoom_timestamps):
-            ts = zoom["timestamp_s"]
-            dur = zoom.get("duration_s", 1.0)
-            scale = zoom.get("scale", 1.3)
-            z_expr = f"if(between(in_time,{ts},{ts + dur}),{scale},{z_expr})"
-        vf_filters.append(
-            f"zoompan=z='{z_expr}'"
-            f":x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'"
-            f":d=1:s=1920x1080:fps=30"
-        )
-
-    if speed_segments:
-        pts_expr = "PTS"
-        for seg in speed_segments:
-            pts_factor = 1.0 / seg["factor"]
-            pts_expr = (
-                f"if(between(T,{seg['start_s']},{seg['end_s']}),"
-                f"{pts_factor}*PTS,{pts_expr})"
-            )
-        vf_filters.append(f"setpts={pts_expr}")
-
-        stretched = sum(
-            (s["end_s"] - s["start_s"]) * (1.0 / s["factor"] - 1.0)
-            for s in speed_segments
-        )
-        new_duration = duration_s + stretched
-        if new_duration > 0:
-            effective_factor = duration_s / new_duration
-            af_filters.extend(_atempo_chain(effective_factor))
-
-    if voice_mod:
-        from processing.effects import VOICE_PRESETS
-        preset_filter = VOICE_PRESETS.get(voice_mod)
-        if not preset_filter:
-            raise ValueError(f"Unknown voice preset: {voice_mod}")
-        af_filters.append(preset_filter)
-
-    cmd = [
-        "ffmpeg",
-        "-ss", f"{start_s:.3f}",
-        "-i", video_path,
-        "-t", f"{duration_s:.3f}",
-        "-c:v", "libx264",
-        "-preset", "fast",
-        "-crf", "18",
-        "-c:a", "aac",
-        "-b:a", "192k",
-    ]
-
-    if vf_filters:
-        cmd.extend(["-vf", ",".join(vf_filters)])
-
-    if af_filters:
-        cmd.extend(["-af", ",".join(af_filters)])
-
-    cmd.extend(["-y", output_path])
-
-    subprocess.run(cmd, capture_output=True, check=True)
-
-    return {
-        "output_path": output_path,
-        "duration_ms": end_ms - start_ms,
-        "format": fmt,
-    }
+    target = output_path or str(src.parent / f"{src.stem}_clip_{start_ms}_{end_ms}.{fmt}")
+    return await asyncio.to_thread(
+        render_clip_with_edits,
+        video_path=video_path,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        output_path=target,
+        vertical_crop=vertical_crop,
+        crop_x=crop_x,
+        burn_captions=burn_captions,
+        caption_style=caption_style,
+        caption_segments=caption_segments,
+        voice_mod=voice_mod,
+        transition=transition,
+        zoom_peak_s=zoom_peak_s,
+        playback_speed=playback_speed,
+        track_volumes=track_volumes,
+        codec=codec,
+        quality=quality,
+    )
 
 
 def _atempo_chain(factor: float) -> list[str]:

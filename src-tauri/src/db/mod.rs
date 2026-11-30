@@ -48,6 +48,10 @@ impl Database {
         // Idempotent column additions for existing databases
         let _ = conn.execute("ALTER TABLE processing_jobs ADD COLUMN stage_detail TEXT", []);
         let _ = conn.execute("ALTER TABLE processing_jobs ADD COLUMN device TEXT", []);
+        let _ = conn.execute("ALTER TABLE clips ADD COLUMN edited_clip_path TEXT", []);
+        let _ = conn.execute("ALTER TABLE clips ADD COLUMN transcript_segments TEXT", []);
+        let _ = conn.execute("ALTER TABLE clips ADD COLUMN format_recommendation TEXT", []);
+        let _ = conn.execute("ALTER TABLE clips ADD COLUMN collection_theme TEXT", []);
         Ok(())
     }
 

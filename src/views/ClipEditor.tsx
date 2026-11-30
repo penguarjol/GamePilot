@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -35,11 +35,42 @@ const TRANSITIONS = [
   { id: "glitch", name: "Glitch" },
 ];
 
+const SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+
+interface AudioTrackItem {
+  index: number;
+  label: string;
+  path: string;
+  mean_db: number;
+  default_volume: number;
+  volume: number;
+  muted: boolean;
+}
+
+interface CaptionSegment {
+  start: number;
+  end: number;
+  text: string;
+}
+
 function markerColor(type: string): string {
-  if (type === "kill" || type === "multi_kill") return "bg-green-500";
-  if (type === "death") return "bg-red-500";
-  if (type === "reaction" || type === "audio_peak") return "bg-yellow-500";
+  const t = type.toLowerCase();
+  if (t === "kill" || t === "multi_kill") return "bg-green-500";
+  if (t === "death") return "bg-red-500";
+  if (t === "reaction" || t === "whisper") return "bg-yellow-400";
+  if (t === "audio_peak" || t === "audio") return "bg-orange-500";
+  if (t === "motion") return "bg-purple-500";
   return "bg-blue-500";
+}
+
+function parseTranscriptSegments(raw: string | null | undefined): CaptionSegment[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
 }
 
 function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
@@ -174,23 +205,57 @@ export function ClipEditor() {
   const [clip, setClip] = useState<Clip | null>(null);
   const [moments, setMoments] = useState<KeyMoment[]>([]);
   const [compSegments, setCompSegments] = useState<Array<{ id: string; type: string; source: SegmentSource }>>([]);
+  const [audioTracks, setAudioTracks] = useState<AudioTrackItem[]>([]);
+  const [loadingTracks, setLoadingTracks] = useState(false);
 
-  const addToComposition = (source: SegmentSource) => {
-    setCompSegments(prev => [...prev, { id: crypto.randomUUID(), type: source.type, source }]);
-  };
+  const [viewMode, setViewMode] = useState<"original" | "ai" | "custom">("original");
+  const [customPreviewPath, setCustomPreviewPath] = useState<string | null>(null);
+  const [renderingPreview, setRenderingPreview] = useState(false);
+  const [generatingAiEdit, setGeneratingAiEdit] = useState(false);
+
   const [format, setFormat] = useState<"16:9" | "9:16">("16:9");
+  const [cropX, setCropX] = useState(0.5);
   const [captionsOn, setCaptionsOn] = useState(true);
   const [trackSubject, setTrackSubject] = useState(true);
   const [voicePreset, setVoicePreset] = useState("none");
   const [captionStyle, setCaptionStyle] = useState("bold");
   const [transition, setTransition] = useState("cut");
+  const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
+  const [trimStartOffset, setTrimStartOffset] = useState(0);
+  const [trimEndOffset, setTrimEndOffset] = useState(0);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+
+  const [exportCodec, setExportCodec] = useState<"h264" | "hevc">("h264");
+  const [exportQuality, setExportQuality] = useState<"original" | "1080p" | "4k">("original");
   const [editorTab, setEditorTab] = useState("effects");
   const [exporting, setExporting] = useState(false);
+
   const videoRef = useRef<HTMLVideoElement>(null);
+  // Multi-track synced HTMLAudioElement + Web Audio GainNode refs for real-time >100% boost!
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const trackNodesRef = useRef<Map<number, { el: HTMLAudioElement; gain: GainNode }>>(new Map());
+
+  const addToComposition = (source: SegmentSource) => {
+    setCompSegments(prev => [...prev, { id: crypto.randomUUID(), type: source.type, source }]);
+  };
 
   useEffect(() => {
     if (!clipId) return;
-    invoke<Clip>("get_clip", { clipId }).then(setClip).catch(() => {});
+    setCustomPreviewPath(null);
+    setViewMode("original");
+    setTrimStartOffset(0);
+    setTrimEndOffset(0);
+
+    invoke<Clip>("get_clip", { clipId }).then((c) => {
+      setClip(c);
+      const dur = Math.max(1, ((c.duration_ms ?? (c.end_time_ms - c.start_time_ms)) / 1000));
+      setTrimEndOffset(Math.round(dur * 10) / 10);
+      if (c.edited_clip_path) {
+        setViewMode("ai");
+      }
+    }).catch(() => {});
+
     invoke<Array<Record<string, unknown>>>("get_clip_signals", { clipId }).then(signals => {
       setMoments(signals.map(s => ({
         timestamp_ms: (s.timestamp_ms as number) ?? 0,
@@ -200,25 +265,239 @@ export function ClipEditor() {
         signals: [s.signal_type as string],
       })));
     }).catch(() => {});
+
+    setLoadingTracks(true);
+    invoke<{ tracks: Array<{ index: number; label: string; path: string; mean_db: number; default_volume: number }> }>(
+      "get_clip_audio_tracks",
+      { clipId }
+    )
+      .then((res) => {
+        const list = (res?.tracks || []).map((t) => ({
+          ...t,
+          volume: t.default_volume ?? (t.index === 0 ? 1.0 : 0.0),
+          muted: t.index !== 0 && (t.default_volume ?? 0) === 0,
+        }));
+        setAudioTracks(list);
+      })
+      .catch(() => setAudioTracks([]))
+      .finally(() => setLoadingTracks(false));
   }, [clipId]);
+
+  const useLiveMultiTrackMixer = audioTracks.length > 1 && viewMode === "original";
+
+  // Build / tear down Web Audio mixer elements whenever audioTracks change
+  useEffect(() => {
+    const prevNodes = trackNodesRef.current;
+    prevNodes.forEach(({ el }) => {
+      el.pause();
+      el.src = "";
+    });
+    prevNodes.clear();
+
+    if (audioTracks.length <= 1) return;
+
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    if (!audioCtxRef.current && AudioCtx) {
+      audioCtxRef.current = new AudioCtx();
+    }
+    const ctx = audioCtxRef.current;
+    if (!ctx) return;
+
+    for (const tr of audioTracks) {
+      const el = new Audio(convertFileSrc(tr.path));
+      el.crossOrigin = "anonymous";
+      el.preload = "auto";
+      const src = ctx.createMediaElementSource(el);
+      const gain = ctx.createGain();
+      gain.gain.value = tr.muted ? 0 : tr.volume;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      prevNodes.set(tr.index, { el, gain });
+    }
+
+    return () => {
+      prevNodes.forEach(({ el }) => {
+        el.pause();
+        el.src = "";
+      });
+      prevNodes.clear();
+    };
+  }, [audioTracks.map(t => `${t.index}:${t.path}`).join("|")]);
+
+  // Update real-time GainNode values on slider/mute drag
+  useEffect(() => {
+    for (const tr of audioTracks) {
+      const node = trackNodesRef.current.get(tr.index);
+      if (node) {
+        node.gain.gain.value = tr.muted ? 0 : tr.volume;
+      }
+    }
+  }, [audioTracks]);
+
+  // Apply playbackRate to video & synced audio tracks
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackSpeed;
+    }
+    trackNodesRef.current.forEach(({ el }) => {
+      el.playbackRate = playbackSpeed;
+    });
+  }, [playbackSpeed]);
+
+  const syncTracksToVideo = useCallback((action: "play" | "pause" | "seek") => {
+    const v = videoRef.current;
+    if (!v || !useLiveMultiTrackMixer) return;
+    if (audioCtxRef.current && audioCtxRef.current.state === "suspended") {
+      audioCtxRef.current.resume().catch(() => {});
+    }
+    trackNodesRef.current.forEach(({ el }) => {
+      if (Math.abs(el.currentTime - v.currentTime) > 0.15 || action === "seek") {
+        try { el.currentTime = v.currentTime; } catch {}
+      }
+      el.playbackRate = v.playbackRate;
+      if (action === "play") {
+        el.play().catch(() => {});
+      } else if (action === "pause") {
+        el.pause();
+      }
+    });
+  }, [useLiveMultiTrackMixer]);
+
+  const clipDurationSec = useMemo(() => {
+    if (!clip) return 10;
+    return Math.max(1, ((clip.duration_ms ?? (clip.end_time_ms - clip.start_time_ms)) / 1000));
+  }, [clip]);
+
+  const captionSegments = useMemo(() => parseTranscriptSegments(clip?.transcript_segments), [clip?.transcript_segments]);
+
+  const activeCaptionText = useMemo(() => {
+    if (!captionsOn || !clip || viewMode === "ai" || viewMode === "custom") return "";
+    const absSec = (clip.start_time_ms / 1000) + currentTime;
+    const hit = captionSegments.find(s => absSec >= s.start - 0.1 && absSec <= s.end + 0.15);
+    if (!hit) return "";
+    if (captionStyle === "hormozi") {
+      const words = hit.text.trim().split(/\s+/);
+      if (words.length <= 1) return hit.text.toUpperCase();
+      const span = Math.max(0.2, hit.end - hit.start);
+      const frac = Math.min(0.999, Math.max(0, (absSec - hit.start) / span));
+      return words[Math.floor(frac * words.length)].toUpperCase();
+    }
+    return hit.text;
+  }, [captionsOn, clip, viewMode, currentTime, captionSegments, captionStyle]);
+
+  const activePath =
+    viewMode === "custom" && customPreviewPath ? customPreviewPath :
+    viewMode === "ai" && clip?.edited_clip_path ? clip.edited_clip_path :
+    clip?.clip_path ? clip.clip_path :
+    clip?.source_video;
+
+  const hasExtractedClip = Boolean(
+    (viewMode === "custom" && customPreviewPath) ||
+    (viewMode === "ai" && clip?.edited_clip_path) ||
+    clip?.clip_path
+  );
+  const videoSrc = activePath ? convertFileSrc(activePath) : undefined;
+
+  const effectiveTrimRangeMs = () => {
+    if (!clip) return { startMs: 0, endMs: 0 };
+    const startMs = clip.start_time_ms + Math.round(trimStartOffset * 1000);
+    const endMs = Math.max(
+      startMs + 1000,
+      clip.start_time_ms + Math.round((trimEndOffset > trimStartOffset ? trimEndOffset : clipDurationSec) * 1000)
+    );
+    return { startMs, endMs };
+  };
+
+  const trackVolumesPayload = () =>
+    audioTracks.length > 0
+      ? audioTracks.map(t => ({ index: t.index, volume: t.volume, muted: t.muted }))
+      : undefined;
+
+  const handleRenderPreview = async (overrideVoice?: string) => {
+    if (!clip) return;
+    setRenderingPreview(true);
+    toast.info("Rendering real-time H.264 preview with your effects...");
+    try {
+      const { startMs, endMs } = effectiveTrimRangeMs();
+      const vMod = overrideVoice ?? voicePreset;
+      const result = await invoke<{ preview_path: string }>("render_clip_preview", {
+        options: {
+          video_path: clip.source_video,
+          start_ms: startMs,
+          end_ms: endMs,
+          vertical_crop: format === "9:16",
+          crop_x: cropX,
+          burn_captions: captionsOn,
+          caption_style: captionStyle,
+          caption_segments: captionSegments,
+          voice_mod: vMod,
+          transition,
+          playback_speed: playbackSpeed,
+          track_volumes: trackVolumesPayload(),
+          codec: "h264",
+          quality: "original",
+        },
+      });
+      if (result?.preview_path) {
+        setCustomPreviewPath(result.preview_path);
+        setViewMode("custom");
+        toast.success("Effects preview ready");
+      }
+    } catch (e) {
+      toast.error(`Preview failed: ${e}`);
+    } finally {
+      setRenderingPreview(false);
+    }
+  };
+
+  const handleGenerateAiEdit = async () => {
+    if (!clip || generatingAiEdit) return;
+    setGeneratingAiEdit(true);
+    toast.info("Rendering AI-recommended edit...");
+    try {
+      const res = await invoke<{ edited_clip_path: string }>("generate_ai_edit", { clipId: clip.id });
+      if (res?.edited_clip_path) {
+        setClip(prev => prev ? { ...prev, edited_clip_path: res.edited_clip_path } : prev);
+        setViewMode("ai");
+        toast.success("AI Edit ready");
+      }
+    } catch (e) {
+      toast.error(`AI Edit failed: ${e}`);
+    } finally {
+      setGeneratingAiEdit(false);
+    }
+  };
 
   const handleExport = async () => {
     if (!clip?.source_video) return;
     try {
+      const safeTitle = (clip.title ?? "clip").replace(/[^a-zA-Z0-9_-]+/g, "_");
       const outPath = await save({
-        defaultPath: `${clip.title ?? "clip"}_export.mp4`,
+        defaultPath: `${safeTitle}_export.mp4`,
         filters: [{ name: "Video", extensions: ["mp4"] }],
       });
       if (!outPath) return;
       setExporting(true);
       toast.info("Exporting clip via FFmpeg...");
+      const { startMs, endMs } = effectiveTrimRangeMs();
       await invoke("export_clip", {
         videoPath: clip.source_video,
-        startMs: clip.start_time_ms,
-        endMs: clip.end_time_ms,
+        startMs,
+        endMs,
         outputPath: outPath,
         verticalCrop: format === "9:16",
         burnCaptions: captionsOn,
+        extraOptions: {
+          crop_x: cropX,
+          caption_style: captionStyle,
+          caption_segments: captionSegments,
+          voice_mod: voicePreset,
+          transition,
+          playback_speed: playbackSpeed,
+          track_volumes: trackVolumesPayload(),
+          codec: exportCodec,
+          quality: exportQuality,
+        },
       });
       toast.success(`Exported to ${outPath}`);
     } catch (e) {
@@ -231,7 +510,21 @@ export function ClipEditor() {
   const handleSaveDraft = async () => {
     if (!clipId) return;
     try {
-      const composition = JSON.stringify({ format, captionsOn, trackSubject, voicePreset, captionStyle, transition, moments, segments: compSegments });
+      const composition = JSON.stringify({
+        format,
+        cropX,
+        captionsOn,
+        trackSubject,
+        voicePreset,
+        captionStyle,
+        transition,
+        playbackSpeed,
+        trimStartOffset,
+        trimEndOffset,
+        audioTracks: trackVolumesPayload(),
+        moments,
+        segments: compSegments,
+      });
       await invoke("save_composition", { clipId, compositionJson: composition, recipeId: null });
       toast.success("Draft saved");
     } catch (e) {
@@ -239,55 +532,63 @@ export function ClipEditor() {
     }
   };
 
-  const handleDiscard = () => {
-    navigate(-1);
-  };
-
-  const handlePreviewVoice = async () => {
-    if (!clip?.source_video || voicePreset === "none") return;
-    try {
-      toast.info("Rendering voice preview...");
-      const result = await invoke<Record<string, string>>("preview_effect", {
-        videoPath: clip.source_video,
-        effectType: "voice_mod",
-        preset: voicePreset,
-      });
-      if (result.preview_path && videoRef.current) {
-        videoRef.current.src = convertFileSrc(result.preview_path);
-        videoRef.current.play();
-      }
-    } catch (e) {
-      toast.error(`Preview failed: ${e}`);
-    }
-  };
-
-  const hasExtractedClip = Boolean(clip?.clip_path);
-  const videoSrc = clip?.clip_path ? convertFileSrc(clip.clip_path) : clip?.source_video ? convertFileSrc(clip.source_video) : undefined;
+  const handleDiscard = () => navigate(-1);
 
   const handleVideoLoadedMetadata = () => {
-    if (!clip || hasExtractedClip || !videoRef.current) return;
-    videoRef.current.currentTime = Math.max(0, clip.start_time_ms / 1000);
+    if (!clip || !videoRef.current) return;
+    videoRef.current.playbackRate = playbackSpeed;
+    if (!hasExtractedClip) {
+      videoRef.current.currentTime = Math.max(0, clip.start_time_ms / 1000);
+    } else if (trimStartOffset > 0 && viewMode === "original") {
+      videoRef.current.currentTime = trimStartOffset;
+    }
   };
 
   const handleVideoTimeUpdate = () => {
-    if (!clip || hasExtractedClip || !videoRef.current) return;
-    const endSec = clip.end_time_ms / 1000;
-    if (endSec > 0 && videoRef.current.currentTime >= endSec) {
-      videoRef.current.pause();
-      videoRef.current.currentTime = Math.max(0, clip.start_time_ms / 1000);
+    const v = videoRef.current;
+    if (!clip || !v) return;
+    const t = hasExtractedClip ? v.currentTime : Math.max(0, v.currentTime - clip.start_time_ms / 1000);
+    setCurrentTime(t);
+    if (!hasExtractedClip) {
+      const endSec = clip.end_time_ms / 1000;
+      if (endSec > 0 && v.currentTime >= endSec) {
+        v.pause();
+        v.currentTime = Math.max(0, clip.start_time_ms / 1000);
+      }
+    } else if (viewMode === "original" && trimEndOffset > trimStartOffset && v.currentTime >= trimEndOffset) {
+      v.pause();
+      v.currentTime = trimStartOffset;
+      syncTracksToVideo("pause");
     }
+  };
+
+  const togglePlay = () => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused) {
+      if (viewMode === "original" && (v.currentTime < trimStartOffset || v.currentTime >= trimEndOffset)) {
+        v.currentTime = trimStartOffset;
+      }
+      v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  };
+
+  const updateTrack = (index: number, patch: Partial<AudioTrackItem>) => {
+    setAudioTracks(prev => prev.map(t => t.index === index ? { ...t, ...patch } : t));
   };
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           {clip?.game_id && <Badge variant="outline" className="capitalize shrink-0">{clip.game_id}</Badge>}
           <h2 className="text-2xl font-bold tracking-tight truncate">
             {clip ? `Edit: ${clip.title ?? "Untitled Clip"}` : "Editor"}
           </h2>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 shrink-0">
           <Button variant="ghost" onClick={handleDiscard}>Back</Button>
           <Button variant="outline" onClick={handleSaveDraft}>Save Draft</Button>
           <Button onClick={handleExport} disabled={exporting || !clip}>
@@ -305,63 +606,227 @@ export function ClipEditor() {
       )}
 
       {clipId && (
-        <div className="grid grid-cols-[1fr_260px] gap-4">
+        <div className="grid grid-cols-[1fr_290px] gap-4">
           <div className="space-y-3">
-            <div className="flex gap-2">
-              <Button variant={format === "16:9" ? "default" : "outline"} size="sm" onClick={() => setFormat("16:9")}>Landscape</Button>
-              <Button variant={format === "9:16" ? "default" : "outline"} size="sm" onClick={() => setFormat("9:16")}>Vertical</Button>
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex gap-1.5">
+                <Button variant={format === "16:9" ? "default" : "outline"} size="sm" onClick={() => setFormat("16:9")}>Landscape</Button>
+                <Button variant={format === "9:16" ? "default" : "outline"} size="sm" onClick={() => setFormat("9:16")}>Vertical</Button>
+              </div>
+              <div className="flex gap-1.5 items-center">
+                <Button variant={viewMode === "original" ? "default" : "outline"} size="sm" className="text-xs" onClick={() => setViewMode("original")}>Original</Button>
+                {clip?.edited_clip_path ? (
+                  <Button variant={viewMode === "ai" ? "default" : "outline"} size="sm" className="text-xs" onClick={() => setViewMode("ai")}>AI Edit</Button>
+                ) : (
+                  <Button variant="outline" size="sm" className="text-xs" disabled={generatingAiEdit} onClick={handleGenerateAiEdit}>
+                    {generatingAiEdit ? "Rendering..." : "Generate AI Edit"}
+                  </Button>
+                )}
+                {customPreviewPath && (
+                  <Button variant={viewMode === "custom" ? "default" : "outline"} size="sm" className="text-xs" onClick={() => setViewMode("custom")}>Custom Preview</Button>
+                )}
+              </div>
             </div>
 
             <Card>
-              <CardContent className="pt-4">
+              <CardContent className="pt-4 space-y-3">
                 {videoSrc ? (
-                  <video
-                    key={clip?.id ?? videoSrc}
-                    ref={videoRef}
-                    src={videoSrc}
-                    controls
-                    onLoadedMetadata={handleVideoLoadedMetadata}
-                    onTimeUpdate={handleVideoTimeUpdate}
-                    className="w-full rounded-lg"
-                    style={{
-                      maxHeight: format === "16:9" ? 300 : 400,
-                      aspectRatio: format === "16:9" ? "16/9" : "9/16",
-                      objectFit: "contain",
-                      background: "#000",
-                      margin: "0 auto",
-                      display: "block",
-                      width: format === "9:16" ? 200 : "100%",
-                    }}
-                  />
+                  <div className="relative flex justify-center bg-black rounded-lg overflow-hidden">
+                    <video
+                      key={`${clip?.id ?? "v"}-${viewMode}-${videoSrc}`}
+                      ref={videoRef}
+                      src={videoSrc}
+                      controls
+                      muted={useLiveMultiTrackMixer}
+                      onLoadedMetadata={handleVideoLoadedMetadata}
+                      onTimeUpdate={handleVideoTimeUpdate}
+                      onPlay={() => { setIsPlaying(true); syncTracksToVideo("play"); }}
+                      onPause={() => { setIsPlaying(false); syncTracksToVideo("pause"); }}
+                      onSeeked={() => syncTracksToVideo("seek")}
+                      className="rounded-lg"
+                      style={{
+                        maxHeight: format === "16:9" ? 320 : 400,
+                        aspectRatio: format === "16:9" ? "16/9" : "9/16",
+                        objectFit: format === "9:16" ? "cover" : "contain",
+                        objectPosition: `${Math.round(cropX * 100)}% 50%`,
+                        background: "#000",
+                        width: format === "9:16" ? 225 : "100%",
+                      }}
+                    />
+                    {activeCaptionText && (
+                      <div
+                        data-testid="live-caption-overlay"
+                        className="pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 px-3 py-1 text-center max-w-[90%]"
+                        style={
+                          captionStyle === "bar"
+                            ? { background: "rgba(0,0,0,0.75)", color: "#fff", fontSize: 16, fontWeight: 700, borderRadius: 4 }
+                            : captionStyle === "karaoke"
+                            ? { color: "#fde047", fontSize: 20, fontWeight: 800, textShadow: "0 2px 6px #000" }
+                            : captionStyle === "hormozi"
+                            ? { color: "#facc15", fontSize: 26, fontWeight: 900, textShadow: "0 3px 8px #000", letterSpacing: "0.04em" }
+                            : { color: "#ffffff", fontSize: 19, fontWeight: 800, textShadow: "0 2px 6px #000" }
+                        }
+                      >
+                        {activeCaptionText}
+                      </div>
+                    )}
+                  </div>
                 ) : (
                   <div className="aspect-video bg-muted rounded-lg flex items-center justify-center">
                     <span className="text-muted-foreground text-sm">No video loaded</span>
                   </div>
                 )}
+
+                {/* Real-Time Playback & Trim Controls */}
+                <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
+                  <div className="flex items-center gap-2">
+                    <Button size="sm" variant="outline" className="h-7 text-xs" onClick={togglePlay}>
+                      {isPlaying ? "Pause" : "Play"}
+                    </Button>
+                    <span className="text-muted-foreground tabular-nums">
+                      {currentTime.toFixed(1)}s / {clipDurationSec.toFixed(1)}s
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-muted-foreground">Speed:</span>
+                    {SPEEDS.map(sp => (
+                      <Button
+                        key={sp}
+                        size="sm"
+                        variant={playbackSpeed === sp ? "default" : "ghost"}
+                        className="h-6 px-1.5 text-[11px]"
+                        onClick={() => setPlaybackSpeed(sp)}
+                      >
+                        {sp}x
+                      </Button>
+                    ))}
+                  </div>
+                </div>
+
+                {format === "9:16" && (
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="text-muted-foreground w-24">Crop Pan:</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.round(cropX * 100)}
+                      onChange={e => setCropX(Number(e.target.value) / 100)}
+                      className="flex-1"
+                    />
+                    <span className="w-10 text-right tabular-nums">{Math.round(cropX * 100)}%</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 gap-3 text-xs">
+                  <label className="flex items-center gap-2">
+                    <span className="text-muted-foreground w-16">Trim In</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0.5, clipDurationSec - 1)}
+                      step={0.5}
+                      value={trimStartOffset}
+                      onChange={e => {
+                        const val = Number(e.target.value);
+                        setTrimStartOffset(Math.min(val, Math.max(0, trimEndOffset - 1)));
+                      }}
+                      className="flex-1"
+                    />
+                    <span className="w-10 text-right tabular-nums">{trimStartOffset.toFixed(1)}s</span>
+                  </label>
+                  <label className="flex items-center gap-2">
+                    <span className="text-muted-foreground w-16">Trim Out</span>
+                    <input
+                      type="range"
+                      min={1}
+                      max={clipDurationSec}
+                      step={0.5}
+                      value={trimEndOffset}
+                      onChange={e => {
+                        const val = Number(e.target.value);
+                        setTrimEndOffset(Math.max(val, trimStartOffset + 1));
+                      }}
+                      className="flex-1"
+                    />
+                    <span className="w-10 text-right tabular-nums">{trimEndOffset.toFixed(1)}s</span>
+                  </label>
+                </div>
               </CardContent>
             </Card>
 
+            {/* Real-Time Multi-Track Audio Mixer */}
+            <Card>
+              <CardHeader className="py-2 flex flex-row items-center justify-between">
+                <CardTitle className="text-sm">
+                  Audio Track Mixer {audioTracks.length > 1 ? `(${audioTracks.length} tracks detected)` : ""}
+                </CardTitle>
+                {useLiveMultiTrackMixer && (
+                  <Badge variant="outline" className="text-[11px] text-green-400 border-green-500/40">
+                    Live Multi-Track Sync
+                  </Badge>
+                )}
+              </CardHeader>
+              <CardContent className="space-y-2">
+                {loadingTracks && <p className="text-xs text-muted-foreground">Scanning audio tracks from source recording...</p>}
+                {!loadingTracks && audioTracks.length === 0 && (
+                  <p className="text-xs text-muted-foreground">Single audio stream active.</p>
+                )}
+                {audioTracks.map(tr => (
+                  <div key={tr.index} className="flex items-center gap-2 text-xs bg-muted/40 rounded px-2.5 py-1.5">
+                    <Button
+                      size="sm"
+                      variant={tr.muted ? "destructive" : "outline"}
+                      className="h-6 px-2 text-[11px] shrink-0"
+                      onClick={() => updateTrack(tr.index, { muted: !tr.muted })}
+                    >
+                      {tr.muted ? "Muted" : "On"}
+                    </Button>
+                    <div className="w-36 shrink-0 truncate" title={`${tr.label} (${tr.mean_db} dB)`}>
+                      <span className="font-medium">{tr.label}</span>
+                      <span className="text-muted-foreground ml-1">({tr.mean_db} dB)</span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label={`${tr.label} volume`}
+                      min={0}
+                      max={300}
+                      step={5}
+                      value={Math.round(tr.volume * 100)}
+                      onChange={e => {
+                        const vol = Number(e.target.value) / 100;
+                        updateTrack(tr.index, { volume: vol, muted: vol === 0 });
+                      }}
+                      className="flex-1"
+                    />
+                    <span className="w-11 text-right tabular-nums">{Math.round(tr.volume * 100)}%</span>
+                  </div>
+                ))}
+              </CardContent>
+            </Card>
+
+            {/* Timeline with Multi-Color Semantic Key Moments */}
             <Card>
               <CardHeader className="py-2"><CardTitle className="text-sm">Timeline</CardTitle></CardHeader>
               <CardContent>
-                <div className="space-y-1">
+                <div className="space-y-1.5">
                   {clip && (
                     <div className="flex justify-between text-xs text-muted-foreground">
-                      <span>{((clip.start_time_ms) / 1000).toFixed(1)}s</span>
+                      <span>{(clip.start_time_ms / 1000).toFixed(1)}s</span>
                       <span>{clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(1)}s duration` : ""}</span>
-                      <span>{((clip.end_time_ms) / 1000).toFixed(1)}s</span>
+                      <span>{(clip.end_time_ms / 1000).toFixed(1)}s</span>
                     </div>
                   )}
                   <div className="relative h-8 bg-muted rounded overflow-hidden">
                     {moments.map((m, i) => {
-                      const clipDur = clip ? clip.end_time_ms - clip.start_time_ms : 1;
+                      const clipDur = clip ? Math.max(1, clip.end_time_ms - clip.start_time_ms) : 1;
                       const pos = clip ? ((m.timestamp_ms - clip.start_time_ms) / clipDur) * 100 : 0;
                       return (
                         <div
                           key={i}
-                          className={`absolute top-1 w-2 h-2 rounded-full ${markerColor(m.type)} cursor-pointer`}
-                          style={{ left: `${Math.max(0, Math.min(98, pos))}%` }}
-                          title={`${m.label || m.type} @ ${(m.timestamp_ms / 1000).toFixed(1)}s`}
+                          className={`absolute top-2.5 w-2.5 h-2.5 rounded-full ${markerColor(m.type)} cursor-pointer ring-1 ring-black/40`}
+                          style={{ left: `${Math.max(0, Math.min(97, pos))}%` }}
+                          title={`${m.type}: ${m.label || m.type} @ ${(m.timestamp_ms / 1000).toFixed(1)}s`}
                           onClick={() => {
                             if (videoRef.current && clip) {
                               videoRef.current.currentTime = hasExtractedClip
@@ -373,17 +838,19 @@ export function ClipEditor() {
                       );
                     })}
                   </div>
-                  {moments.length === 0 && (
+                  {moments.length === 0 ? (
                     <p className="text-xs text-muted-foreground">No key moments detected for this clip.</p>
-                  )}
-                  {moments.length > 0 && (
-                    <p className="text-xs text-muted-foreground">{moments.length} key moments (green=kill, red=death, yellow=reaction, blue=scene)</p>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      {moments.length} key moments (green=play/kill, red=death/fail, yellow=reaction, orange=audio peak, purple=motion, blue=scene)
+                    </p>
                   )}
                 </div>
               </CardContent>
             </Card>
           </div>
 
+          {/* Right Sidebar: Effects, Audio, GIFs, Export */}
           <div className="space-y-3">
             <Tabs value={editorTab} onValueChange={setEditorTab}>
               <TabsList className="w-full">
@@ -396,11 +863,24 @@ export function ClipEditor() {
               <TabsContent value="effects" className="space-y-3 mt-3">
                 <div>
                   <label className="text-xs font-medium">Voice Mod</label>
-                  <select className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5" value={voicePreset} onChange={e => setVoicePreset(e.target.value)}>
+                  <select
+                    aria-label="Voice Mod"
+                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                    value={voicePreset}
+                    onChange={e => setVoicePreset(e.target.value)}
+                  >
                     {VOICE_PRESETS.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
                   </select>
                   {voicePreset !== "none" && (
-                    <Button variant="ghost" size="sm" className="text-xs mt-1" onClick={handlePreviewVoice}>Preview</Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="text-xs mt-1.5 w-full"
+                      disabled={renderingPreview}
+                      onClick={() => handleRenderPreview(voicePreset)}
+                    >
+                      {renderingPreview ? "Rendering..." : "Preview Voice Mod"}
+                    </Button>
                   )}
                 </div>
                 <div>
@@ -410,21 +890,40 @@ export function ClipEditor() {
                     <Switch checked={captionsOn} onCheckedChange={setCaptionsOn} />
                   </div>
                   {captionsOn && (
-                    <select className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5" value={captionStyle} onChange={e => setCaptionStyle(e.target.value)}>
+                    <select
+                      aria-label="Caption Style"
+                      className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                      value={captionStyle}
+                      onChange={e => setCaptionStyle(e.target.value)}
+                    >
                       {CAPTION_STYLES.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
                     </select>
                   )}
                 </div>
                 <div>
                   <label className="text-xs font-medium">Transitions</label>
-                  <select className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5" value={transition} onChange={e => setTransition(e.target.value)}>
+                  <select
+                    aria-label="Transitions"
+                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                    value={transition}
+                    onChange={e => setTransition(e.target.value)}
+                  >
                     {TRANSITIONS.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
                   </select>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-xs">Track subject (9:16)</span>
-                  <Switch checked={trackSubject} onCheckedChange={setTrackSubject} />
+                  <Switch checked={trackSubject} onCheckedChange={(v) => { setTrackSubject(v); if (v) setFormat("9:16"); }} />
                 </div>
+                <Separator />
+                <Button
+                  className="w-full text-xs"
+                  variant="secondary"
+                  disabled={renderingPreview || !clip}
+                  onClick={() => handleRenderPreview()}
+                >
+                  {renderingPreview ? "Rendering Preview..." : "Apply & Render Preview"}
+                </Button>
               </TabsContent>
 
               <TabsContent value="audio" className="space-y-3 mt-3">
@@ -438,16 +937,27 @@ export function ClipEditor() {
               <TabsContent value="export" className="space-y-3 mt-3">
                 <div>
                   <label className="text-xs font-medium">Format</label>
-                  <select className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5">
-                    <option>MP4 (H.264)</option>
-                    <option>MP4 (HEVC)</option>
+                  <select
+                    aria-label="Export Format"
+                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                    value={exportCodec}
+                    onChange={e => setExportCodec(e.target.value as "h264" | "hevc")}
+                  >
+                    <option value="h264">MP4 (H.264)</option>
+                    <option value="hevc">MP4 (HEVC)</option>
                   </select>
                 </div>
                 <div>
                   <label className="text-xs font-medium">Quality</label>
-                  <select className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5">
-                    <option>High (1080p)</option>
-                    <option>Ultra (4K)</option>
+                  <select
+                    aria-label="Export Quality"
+                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                    value={exportQuality}
+                    onChange={e => setExportQuality(e.target.value as "original" | "1080p" | "4k")}
+                  >
+                    <option value="original">Original Resolution (High)</option>
+                    <option value="1080p">High (1080p)</option>
+                    <option value="4k">Ultra (4K)</option>
                   </select>
                 </div>
                 <Separator />

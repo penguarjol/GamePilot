@@ -218,13 +218,29 @@ export function ClipsDashboard() {
         )}
         {sortedClips.map(clip => {
           const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
+          const fmt = clip.format_recommendation?.toLowerCase();
+          const fmtLabel =
+            fmt === "standalone" ? "Standalone" :
+            fmt === "montage" ? (clip.collection_theme ? `Montage · ${clip.collection_theme}` : "Montage") :
+            fmt === "compilation" ? (clip.collection_theme ? `Compilation · ${clip.collection_theme}` : "Compilation") :
+            fmt === "skip" ? "Skip" : null;
           return (
           <Card key={clip.id} className="cursor-pointer hover:bg-muted/50 transition-colors" onClick={() => navigate(`/editor?clipId=${clip.id}`)}>
             <CardContent className="py-4">
               <div className="flex items-start gap-4">
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2 mb-1">
+                  <div className="flex items-center gap-2 mb-1 flex-wrap">
                     <Badge variant="outline" className="text-xs">{formatGameLabel(clip.game_id)}</Badge>
+                    {fmtLabel && (
+                      <Badge variant={fmt === "standalone" ? "default" : "secondary"} className="text-[11px]">
+                        {fmtLabel}
+                      </Badge>
+                    )}
+                    {clip.edited_clip_path && (
+                      <Badge variant="outline" className="text-[11px] text-green-400 border-green-500/40">
+                        AI Edit
+                      </Badge>
+                    )}
                     <span className="font-medium">{clip.title ?? "Untitled Clip"}</span>
                     <span className="text-xs text-muted-foreground ml-auto">
                       {clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(0)}s` : ""}

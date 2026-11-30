@@ -8,6 +8,7 @@ pub struct Clip {
     pub game_id: Option<String>,
     pub source_video: String,
     pub clip_path: Option<String>,
+    pub edited_clip_path: Option<String>,
     pub start_time_ms: i64,
     pub end_time_ms: i64,
     pub duration_ms: Option<i64>,
@@ -17,8 +18,11 @@ pub struct Clip {
     pub thumbnail_path: Option<String>,
     pub title: Option<String>,
     pub transcript: Option<String>,
+    pub transcript_segments: Option<String>,
     pub rationale: Option<String>,
     pub mood_scores: Option<String>,
+    pub format_recommendation: Option<String>,
+    pub collection_theme: Option<String>,
     pub created_at: String,
 }
 
@@ -32,16 +36,45 @@ pub struct ClipSignal {
     pub timestamp_ms: i64,
 }
 
+const CLIP_SELECT_COLS: &str = "id, session_id, game_id, source_video, clip_path, edited_clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, transcript_segments, rationale, mood_scores, format_recommendation, collection_theme, created_at";
+
+fn row_to_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
+    Ok(Clip {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        game_id: row.get(2)?,
+        source_video: row.get(3)?,
+        clip_path: row.get(4)?,
+        edited_clip_path: row.get(5)?,
+        start_time_ms: row.get(6)?,
+        end_time_ms: row.get(7)?,
+        duration_ms: row.get(8)?,
+        status: row.get(9)?,
+        composite_score: row.get(10)?,
+        decima_confidence: row.get(11)?,
+        thumbnail_path: row.get(12)?,
+        title: row.get(13)?,
+        transcript: row.get(14)?,
+        transcript_segments: row.get(15)?,
+        rationale: row.get(16)?,
+        mood_scores: row.get(17)?,
+        format_recommendation: row.get(18)?,
+        collection_theme: row.get(19)?,
+        created_at: row.get(20)?,
+    })
+}
+
 pub fn create_clip(db: &Database, clip: &Clip) -> Result<(), String> {
     let conn = db.conn()?;
     conn.execute(
-        "INSERT INTO clips (id, session_id, game_id, source_video, clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, rationale, mood_scores)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        "INSERT INTO clips (id, session_id, game_id, source_video, clip_path, edited_clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, transcript_segments, rationale, mood_scores, format_recommendation, collection_theme)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         rusqlite::params![
             clip.id, clip.session_id, clip.game_id, clip.source_video, clip.clip_path,
-            clip.start_time_ms, clip.end_time_ms, clip.duration_ms, clip.status,
-            clip.composite_score, clip.decima_confidence, clip.thumbnail_path,
-            clip.title, clip.transcript, clip.rationale, clip.mood_scores,
+            clip.edited_clip_path, clip.start_time_ms, clip.end_time_ms, clip.duration_ms,
+            clip.status, clip.composite_score, clip.decima_confidence, clip.thumbnail_path,
+            clip.title, clip.transcript, clip.transcript_segments, clip.rationale,
+            clip.mood_scores, clip.format_recommendation, clip.collection_theme,
         ],
     ).map_err(|e| format!("Failed to create clip: {}", e))?;
     Ok(())
@@ -49,29 +82,19 @@ pub fn create_clip(db: &Database, clip: &Clip) -> Result<(), String> {
 
 pub fn get_clip(db: &Database, clip_id: &str) -> Result<Clip, String> {
     let conn = db.conn()?;
-    conn.query_row(
-        "SELECT id, session_id, game_id, source_video, clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, rationale, mood_scores, created_at FROM clips WHERE id = ?1",
-        rusqlite::params![clip_id],
-        |row| Ok(Clip {
-            id: row.get(0)?,
-            session_id: row.get(1)?,
-            game_id: row.get(2)?,
-            source_video: row.get(3)?,
-            clip_path: row.get(4)?,
-            start_time_ms: row.get(5)?,
-            end_time_ms: row.get(6)?,
-            duration_ms: row.get(7)?,
-            status: row.get(8)?,
-            composite_score: row.get(9)?,
-            decima_confidence: row.get(10)?,
-            thumbnail_path: row.get(11)?,
-            title: row.get(12)?,
-            transcript: row.get(13)?,
-            rationale: row.get(14)?,
-            mood_scores: row.get(15)?,
-            created_at: row.get(16)?,
-        }),
-    ).map_err(|e| format!("Clip not found: {}", e))
+    let sql = format!("SELECT {} FROM clips WHERE id = ?1", CLIP_SELECT_COLS);
+    conn.query_row(&sql, rusqlite::params![clip_id], row_to_clip)
+        .map_err(|e| format!("Clip not found: {}", e))
+}
+
+pub fn update_edited_clip_path(db: &Database, clip_id: &str, edited_path: &str) -> Result<(), String> {
+    let conn = db.conn()?;
+    conn.execute(
+        "UPDATE clips SET edited_clip_path = ?1 WHERE id = ?2",
+        rusqlite::params![edited_path, clip_id],
+    )
+    .map_err(|e| format!("Failed to update edited clip path: {}", e))?;
+    Ok(())
 }
 
 pub fn list_clips(db: &Database, game_id: Option<&str>, status: Option<&str>, limit: u32) -> Result<Vec<Clip>, String> {
@@ -89,7 +112,8 @@ pub fn list_clips(db: &Database, game_id: Option<&str>, status: Option<&str>, li
     }
 
     let query = format!(
-        "SELECT id, session_id, game_id, source_video, clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, rationale, mood_scores, created_at FROM clips WHERE {} ORDER BY COALESCE(composite_score, decima_confidence * 100.0, 0.0) DESC, created_at DESC LIMIT {}",
+        "SELECT {} FROM clips WHERE {} ORDER BY COALESCE(composite_score, decima_confidence * 100.0, 0.0) DESC, created_at DESC LIMIT {}",
+        CLIP_SELECT_COLS,
         conditions.join(" AND "),
         limit,
     );
@@ -97,30 +121,11 @@ pub fn list_clips(db: &Database, game_id: Option<&str>, status: Option<&str>, li
     let mut stmt = conn.prepare(&query).map_err(|e| format!("DB error: {}", e))?;
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
-    let clips = stmt.query_map(param_refs.as_slice(), |row| {
-        Ok(Clip {
-            id: row.get(0)?,
-            session_id: row.get(1)?,
-            game_id: row.get(2)?,
-            source_video: row.get(3)?,
-            clip_path: row.get(4)?,
-            start_time_ms: row.get(5)?,
-            end_time_ms: row.get(6)?,
-            duration_ms: row.get(7)?,
-            status: row.get(8)?,
-            composite_score: row.get(9)?,
-            decima_confidence: row.get(10)?,
-            thumbnail_path: row.get(11)?,
-            title: row.get(12)?,
-            transcript: row.get(13)?,
-            rationale: row.get(14)?,
-            mood_scores: row.get(15)?,
-            created_at: row.get(16)?,
-        })
-    })
-    .map_err(|e| format!("Query error: {}", e))?
-    .filter_map(|r| r.ok())
-    .collect();
+    let clips = stmt
+        .query_map(param_refs.as_slice(), row_to_clip)
+        .map_err(|e| format!("Query error: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
 
     Ok(clips)
 }
@@ -148,22 +153,25 @@ pub fn store_clip_signal(db: &Database, signal: &ClipSignal) -> Result<(), Strin
 pub fn delete_unreviewed_clips_for_source(db: &Database, source_video: &str) -> Result<usize, String> {
     let conn = db.conn()?;
     let mut stmt = conn
-        .prepare("SELECT id, clip_path FROM clips WHERE source_video = ?1 AND status IN ('detected', 'scored')")
+        .prepare("SELECT id, clip_path, edited_clip_path FROM clips WHERE source_video = ?1 AND status IN ('detected', 'scored')")
         .map_err(|e| format!("DB error: {}", e))?;
-    let stale: Vec<(String, Option<String>)> = stmt
-        .query_map(rusqlite::params![source_video], |row| Ok((row.get(0)?, row.get(1)?)))
+    let stale: Vec<(String, Option<String>, Option<String>)> = stmt
+        .query_map(rusqlite::params![source_video], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .map_err(|e| format!("Query error: {}", e))?
         .filter_map(|r| r.ok())
         .collect();
     drop(stmt);
 
-    for (cid, cpath) in &stale {
+    for (cid, cpath, epath) in &stale {
         let _ = conn.execute("DELETE FROM clip_signals WHERE clip_id = ?1", rusqlite::params![cid]);
         let _ = conn.execute("DELETE FROM clip_scores WHERE clip_id = ?1", rusqlite::params![cid]);
         let _ = conn.execute("DELETE FROM clip_feedback WHERE clip_id = ?1", rusqlite::params![cid]);
         let _ = conn.execute("DELETE FROM compositions WHERE clip_id = ?1", rusqlite::params![cid]);
         let _ = conn.execute("DELETE FROM clips WHERE id = ?1", rusqlite::params![cid]);
         if let Some(p) = cpath {
+            let _ = std::fs::remove_file(p);
+        }
+        if let Some(p) = epath {
             let _ = std::fs::remove_file(p);
         }
     }

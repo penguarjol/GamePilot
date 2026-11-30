@@ -45,13 +45,31 @@ def apply_speed_change(input_path: str, output_path: str, start_s: float, end_s:
 
 
 def apply_voice_mod(input_path: str, output_path: str, preset: str) -> str:
-    """Apply a voice modification preset."""
+    """Apply a voice modification preset, always outputting WebView2-playable H.264 video."""
+    from processing.clip import _run_ffmpeg_drained, _video_encoder_candidates
+
     af = VOICE_PRESETS.get(preset)
     if not af:
         raise ValueError(f"Unknown voice preset: {preset}")
-    cmd = ["ffmpeg", "-i", input_path, "-af", af, "-c:v", "copy", "-y", output_path]
-    subprocess.run(cmd, capture_output=True, check=True)
-    return output_path
+
+    last_err = ""
+    for enc_args in _video_encoder_candidates("h264", high_quality=True):
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+            "-i", input_path,
+            "-map", "0:v:0", "-map", "0:a:0?",
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+            "-af", af,
+            "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart",
+            output_path,
+        ]
+        rc, err = _run_ffmpeg_drained(cmd)
+        if rc == 0 and Path(output_path).exists() and Path(output_path).stat().st_size > 1000:
+            return output_path
+        last_err = err
+    raise RuntimeError(f"Voice mod failed: {last_err[-300:]}")
 
 
 def burn_captions(input_path: str, output_path: str, srt_path: str, style: str = "bold") -> str:

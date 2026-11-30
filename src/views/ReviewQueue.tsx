@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
+import { useNavigate } from "react-router-dom";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -12,9 +13,9 @@ const MOOD_KEYS = ["skill", "funny", "montage", "viral"] as const;
 type MoodKey = (typeof MOOD_KEYS)[number];
 
 function scoreTone(score: number): string {
-  if (score >= 90) return "text-green-400";
-  if (score >= 75) return "text-blue-400";
-  if (score >= 60) return "text-yellow-400";
+  if (score >= 85) return "text-green-400";
+  if (score >= 70) return "text-blue-400";
+  if (score >= 55) return "text-yellow-400";
   return "text-red-400";
 }
 
@@ -67,14 +68,24 @@ function formatGameLabel(gameId: string | null | undefined): string {
   return labels[gameId.toLowerCase()] ?? gameId;
 }
 
+function formatRecBadge(fmt?: string | null, theme?: string | null): { label: string; variant: "default" | "secondary" | "outline" | "destructive" } | null {
+  if (!fmt) return null;
+  const f = fmt.toLowerCase();
+  if (f === "standalone") return { label: "Standalone", variant: "default" };
+  if (f === "montage") return { label: theme ? `Montage · ${theme}` : "Montage", variant: "secondary" };
+  if (f === "compilation") return { label: theme ? `Compilation · ${theme}` : "Compilation", variant: "secondary" };
+  if (f === "skip") return { label: "Weak / Skip", variant: "destructive" };
+  return { label: fmt, variant: "outline" };
+}
+
 function SignalBar({ label, value }: { label: string; value: number }) {
   return (
     <div className="flex items-center gap-2">
-      <span className="text-xs text-muted-foreground w-16 text-right">{label}</span>
+      <span className="text-xs text-muted-foreground w-20 text-right truncate">{label}</span>
       <div className="flex-1 h-2 rounded-full bg-muted overflow-hidden">
-        <div className="h-full bg-primary rounded-full" style={{ width: `${value * 100}%` }} />
+        <div className="h-full bg-primary rounded-full" style={{ width: `${Math.min(100, value * 100)}%` }} />
       </div>
-      <span className="text-xs w-8 text-right">{(value * 100).toFixed(0)}%</span>
+      <span className="text-xs w-8 text-right tabular-nums">{(value * 100).toFixed(0)}%</span>
     </div>
   );
 }
@@ -85,6 +96,8 @@ interface RationaleData {
   mood_fit: Record<string, string>;
   edit_suggestion: string;
   trending_fit: string;
+  format_recommendation?: string;
+  collection_theme?: string;
 }
 
 function parseRationale(raw: string | null): RationaleData | null {
@@ -93,13 +106,18 @@ function parseRationale(raw: string | null): RationaleData | null {
 }
 
 export function ReviewQueue() {
+  const navigate = useNavigate();
   const videoRef = useRef<HTMLVideoElement>(null);
   const [clips, setClips] = useState<Clip[]>([]);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [mood, setMood] = useState<MoodKey>("viral");
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackText, setFeedbackText] = useState("");
+  const [feedbackState, setFeedbackState] = useState<Record<string, "agreed" | "disagreed">>({});
+  const [submittingFeedback, setSubmittingFeedback] = useState(false);
   const [signals, setSignals] = useState<Array<{ signal_type: string; signal_value: number }>>([]);
+  const [viewMode, setViewMode] = useState<"original" | "ai">("original");
+  const [generatingAiEdit, setGeneratingAiEdit] = useState(false);
 
   const loadPending = useCallback(async () => {
     try {
@@ -116,8 +134,15 @@ export function ReviewQueue() {
 
   useEffect(() => { loadPending(); }, [loadPending]);
 
+  const clip = clips[currentIdx];
+
+  // Default to AI Edit view when available, otherwise Original
   useEffect(() => {
-    const clip = clips[currentIdx];
+    if (!clip) return;
+    setViewMode(clip.edited_clip_path ? "ai" : "original");
+  }, [clip?.id, clip?.edited_clip_path]);
+
+  useEffect(() => {
     if (!clip) { setSignals([]); return; }
     invoke<Array<Record<string, unknown>>>("get_clip_signals", { clipId: clip.id })
       .then(s => {
@@ -129,25 +154,9 @@ export function ReviewQueue() {
         setSignals(Object.entries(grouped).map(([signal_type, signal_value]) => ({ signal_type, signal_value })));
       })
       .catch(() => setSignals([]));
-  }, [currentIdx, clips]);
+  }, [clip?.id]);
 
-  useEffect(() => {
-    const handleKey = (e: KeyboardEvent) => {
-      if (feedbackOpen) return;
-      switch (e.key.toLowerCase()) {
-        case "j": handleAction("reject"); break;
-        case "l": handleAction("approve"); break;
-        case "k": handleAction("skip"); break;
-        case "f": handleAction("favorite"); break;
-      }
-    };
-    window.addEventListener("keydown", handleKey);
-    return () => window.removeEventListener("keydown", handleKey);
-  }, [currentIdx, clips, feedbackOpen]);
-
-  const clip = clips[currentIdx];
-
-  const handleAction = async (action: "approve" | "reject" | "skip" | "favorite") => {
+  const handleAction = useCallback(async (action: "approve" | "reject" | "skip" | "favorite") => {
     if (!clip) return;
 
     if (action !== "skip") {
@@ -161,17 +170,108 @@ export function ReviewQueue() {
             action,
             rating: null,
             rationale_agreed: feedbackOpen ? false : null,
-            written_reason: feedbackText || null,
+            written_reason: feedbackText.trim() || null,
+            feedback_at: new Date().toISOString(),
           }),
         });
+        toast.success(
+          action === "reject" ? "Clip rejected — AI will learn from this" :
+          action === "favorite" ? "Clip favorited & approved" :
+          "Clip approved"
+        );
       } catch (e) {
-        console.error("Feedback failed:", e);
+        toast.error(`Feedback failed: ${e}`);
+        return;
       }
     }
 
     setFeedbackOpen(false);
     setFeedbackText("");
-    setCurrentIdx(i => Math.min(i + 1, clips.length - 1));
+    setCurrentIdx(i => Math.min(i + 1, Math.max(0, clips.length - 1)));
+  }, [clip, clips.length, feedbackOpen, feedbackText]);
+
+  useEffect(() => {
+    const handleKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      if (feedbackOpen || tag === "textarea" || tag === "input") return;
+      switch (e.key.toLowerCase()) {
+        case "j": handleAction("reject"); break;
+        case "l": handleAction("approve"); break;
+        case "k": handleAction("skip"); break;
+        case "f": handleAction("favorite"); break;
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [feedbackOpen, handleAction]);
+
+  const handleAgree = async () => {
+    if (!clip || submittingFeedback) return;
+    setSubmittingFeedback(true);
+    try {
+      await invoke("submit_clip_feedback", {
+        feedbackJson: JSON.stringify({
+          id: crypto.randomUUID(),
+          clip_id: clip.id,
+          action: "approve",
+          rating: 5,
+          rationale_agreed: true,
+          written_reason: null,
+          feedback_at: new Date().toISOString(),
+        }),
+      });
+      setFeedbackState(prev => ({ ...prev, [clip.id]: "agreed" }));
+      setFeedbackOpen(false);
+      toast.success("Agreed with AI rationale — saved to learning profile");
+    } catch (e) {
+      toast.error(`Failed to save agreement: ${e}`);
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  };
+
+  const handleDisagreeSubmit = async () => {
+    if (!clip || submittingFeedback) return;
+    setSubmittingFeedback(true);
+    try {
+      await invoke("submit_clip_feedback", {
+        feedbackJson: JSON.stringify({
+          id: crypto.randomUUID(),
+          clip_id: clip.id,
+          action: "reject",
+          rating: 1,
+          rationale_agreed: false,
+          written_reason: feedbackText.trim() || "User disagreed with AI rationale",
+          feedback_at: new Date().toISOString(),
+        }),
+      });
+      setFeedbackState(prev => ({ ...prev, [clip.id]: "disagreed" }));
+      setFeedbackOpen(false);
+      setFeedbackText("");
+      toast.success("Feedback saved — future AI scoring will calibrate from this");
+    } catch (e) {
+      toast.error(`Failed to submit feedback: ${e}`);
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  };
+
+  const handleGenerateAiEdit = async () => {
+    if (!clip || generatingAiEdit) return;
+    setGeneratingAiEdit(true);
+    toast.info("Rendering AI-recommended edit...");
+    try {
+      const res = await invoke<{ edited_clip_path: string }>("generate_ai_edit", { clipId: clip.id });
+      if (res?.edited_clip_path) {
+        setClips(prev => prev.map(c => c.id === clip.id ? { ...c, edited_clip_path: res.edited_clip_path } : c));
+        setViewMode("ai");
+        toast.success("AI Edit ready — toggle Original vs AI Edit to compare");
+      }
+    } catch (e) {
+      toast.error(`AI Edit failed: ${e}`);
+    } finally {
+      setGeneratingAiEdit(false);
+    }
   };
 
   if (clips.length === 0) {
@@ -205,7 +305,17 @@ export function ReviewQueue() {
   const rationale = parseRationale(clip.rationale);
   const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
   const moodScore = Math.round(parsedMoods?.[mood] ?? clip.composite_score ?? 0);
-  const hasExtractedClip = Boolean(clip.clip_path);
+  const activePath = viewMode === "ai" && clip.edited_clip_path
+    ? clip.edited_clip_path
+    : (clip.clip_path || clip.source_video);
+  const hasExtractedClip = Boolean(
+    (viewMode === "ai" && clip.edited_clip_path) || clip.clip_path
+  );
+  const recBadge = formatRecBadge(
+    clip.format_recommendation ?? rationale?.format_recommendation,
+    clip.collection_theme ?? rationale?.collection_theme
+  );
+  const clipFbState = feedbackState[clip.id];
 
   return (
     <div className="space-y-4">
@@ -226,15 +336,56 @@ export function ReviewQueue() {
         </div>
       </div>
 
-      <div className="grid grid-cols-[1fr_320px] gap-4">
+      <div className="grid grid-cols-[1fr_330px] gap-4">
         <div className="space-y-4">
           <Card>
-            <CardContent className="pt-4">
-              {(clip.clip_path || clip.source_video) ? (
+            <CardContent className="pt-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant={viewMode === "original" ? "default" : "outline"}
+                    className="text-xs h-7"
+                    onClick={() => setViewMode("original")}
+                  >
+                    Original
+                  </Button>
+                  {clip.edited_clip_path ? (
+                    <Button
+                      size="sm"
+                      variant={viewMode === "ai" ? "default" : "outline"}
+                      className="text-xs h-7"
+                      onClick={() => setViewMode("ai")}
+                    >
+                      AI Edit
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="text-xs h-7"
+                      disabled={generatingAiEdit}
+                      onClick={handleGenerateAiEdit}
+                    >
+                      {generatingAiEdit ? "Rendering AI Edit..." : "Generate AI Edit"}
+                    </Button>
+                  )}
+                </div>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-xs h-7"
+                  onClick={() => navigate(`/editor?clipId=${clip.id}`)}
+                >
+                  Open in Editor
+                </Button>
+              </div>
+
+              {activePath ? (
                 <video
-                  key={clip.id}
+                  key={`${clip.id}-${viewMode}-${activePath}`}
                   ref={videoRef}
-                  src={convertFileSrc(clip.clip_path || clip.source_video)}
+                  src={convertFileSrc(activePath)}
                   controls
                   onLoadedMetadata={() => {
                     if (!hasExtractedClip && videoRef.current) {
@@ -249,11 +400,11 @@ export function ReviewQueue() {
                       }
                     }
                   }}
-                  className="w-full rounded-lg mb-4"
-                  style={{ maxHeight: 300, background: "#000" }}
+                  className="w-full rounded-lg"
+                  style={{ maxHeight: 340, background: "#000" }}
                 />
               ) : (
-                <div className="aspect-video bg-muted rounded-lg flex items-center justify-center mb-4">
+                <div className="aspect-video bg-muted rounded-lg flex items-center justify-center">
                   <span className="text-muted-foreground text-sm">No video file available</span>
                 </div>
               )}
@@ -269,11 +420,12 @@ export function ReviewQueue() {
         </div>
 
         <div className="space-y-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2 flex-wrap">
               <Badge variant="outline">{formatGameLabel(clip.game_id)}</Badge>
-              <span className="font-medium text-sm">{clip.title ?? "Untitled Clip"}</span>
+              {recBadge && <Badge variant={recBadge.variant} className="text-[11px]">{recBadge.label}</Badge>}
             </div>
+            <div className="font-medium text-sm">{clip.title ?? "Untitled Clip"}</div>
             {clip.transcript && (
               <p className="text-xs text-muted-foreground line-clamp-2">{clip.transcript}</p>
             )}
@@ -327,35 +479,85 @@ export function ReviewQueue() {
                   </div>
                 )}
                 <Separator />
-                <div className="flex gap-2">
-                  <Button variant="ghost" size="sm" className="text-xs h-6" onClick={() => setFeedbackOpen(!feedbackOpen)}>
-                    I disagree
+                <div className="flex gap-2 items-center">
+                  <Button
+                    variant={clipFbState === "disagreed" ? "destructive" : "ghost"}
+                    size="sm"
+                    className="text-xs h-7"
+                    disabled={submittingFeedback}
+                    onClick={() => setFeedbackOpen(!feedbackOpen)}
+                  >
+                    {clipFbState === "disagreed" ? "Feedback saved" : "I disagree"}
                   </Button>
-                  <Button variant="ghost" size="sm" className="text-xs h-6" onClick={async () => {
-                    try {
-                      await invoke("submit_clip_feedback", { feedbackJson: JSON.stringify({ id: crypto.randomUUID(), clip_id: clip.id, action: "approve", rating: null, rationale_agreed: true, written_reason: null }) });
-                      toast.success("Feedback: agreed with rationale");
-                    } catch {}
-                  }}>Agree</Button>
+                  <Button
+                    variant={clipFbState === "agreed" ? "default" : "ghost"}
+                    size="sm"
+                    className="text-xs h-7"
+                    disabled={submittingFeedback}
+                    onClick={handleAgree}
+                  >
+                    {clipFbState === "agreed" ? "Agreed" : "Agree"}
+                  </Button>
                 </div>
                 {feedbackOpen && (
-                  <div className="space-y-2">
+                  <div className="space-y-2 pt-1">
                     <textarea
-                      className="w-full text-xs bg-muted rounded p-2 resize-none h-16"
-                      placeholder="What did the AI get wrong?"
+                      className="w-full text-xs bg-muted rounded p-2 resize-none h-20"
+                      placeholder="What did the AI get wrong? (e.g. better for a montage, weak standalone)"
                       value={feedbackText}
                       onChange={e => setFeedbackText(e.target.value)}
                     />
                     <div className="flex gap-1">
-                      <Button size="sm" className="text-xs h-6" onClick={async () => {
-                        try {
-                          await invoke("submit_clip_feedback", { feedbackJson: JSON.stringify({ id: crypto.randomUUID(), clip_id: clip.id, action: "reject", rating: null, rationale_agreed: false, written_reason: feedbackText }) });
-                          toast.success("Feedback submitted");
-                          setFeedbackOpen(false);
-                          setFeedbackText("");
-                        } catch (e) { toast.error(`Failed: ${e}`); }
-                      }}>Submit Feedback</Button>
-                      <Button variant="ghost" size="sm" className="text-xs h-6" onClick={() => setFeedbackOpen(false)}>Cancel</Button>
+                      <Button size="sm" className="text-xs h-7" disabled={submittingFeedback} onClick={handleDisagreeSubmit}>
+                        {submittingFeedback ? "Saving..." : "Submit Feedback"}
+                      </Button>
+                      <Button variant="ghost" size="sm" className="text-xs h-7" onClick={() => setFeedbackOpen(false)}>Cancel</Button>
+                    </div>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          {!rationale && (
+            <Card>
+              <CardHeader className="py-2 px-3">
+                <CardTitle className="text-xs">Clip Feedback</CardTitle>
+              </CardHeader>
+              <CardContent className="px-3 pb-3 space-y-2 text-xs">
+                <div className="flex gap-2 items-center">
+                  <Button
+                    variant={clipFbState === "disagreed" ? "destructive" : "ghost"}
+                    size="sm"
+                    className="text-xs h-7"
+                    disabled={submittingFeedback}
+                    onClick={() => setFeedbackOpen(!feedbackOpen)}
+                  >
+                    {clipFbState === "disagreed" ? "Feedback saved" : "I disagree"}
+                  </Button>
+                  <Button
+                    variant={clipFbState === "agreed" ? "default" : "ghost"}
+                    size="sm"
+                    className="text-xs h-7"
+                    disabled={submittingFeedback}
+                    onClick={handleAgree}
+                  >
+                    {clipFbState === "agreed" ? "Agreed" : "Agree"}
+                  </Button>
+                </div>
+                {feedbackOpen && (
+                  <div className="space-y-2 pt-1">
+                    <textarea
+                      className="w-full text-xs bg-muted rounded p-2 resize-none h-20"
+                      placeholder="What did the AI get wrong? (e.g. better for a montage, weak standalone)"
+                      value={feedbackText}
+                      onChange={e => setFeedbackText(e.target.value)}
+                    />
+                    <div className="flex gap-1">
+                      <Button size="sm" className="text-xs h-7" disabled={submittingFeedback} onClick={handleDisagreeSubmit}>
+                        {submittingFeedback ? "Saving..." : "Submit Feedback"}
+                      </Button>
+                      <Button variant="ghost" size="sm" className="text-xs h-7" onClick={() => setFeedbackOpen(false)}>Cancel</Button>
                     </div>
                   </div>
                 )}

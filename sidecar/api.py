@@ -53,6 +53,7 @@ class DetectRequest(BaseModel):
     ollama_url: Optional[str] = None
     ollama_model: str = "qwen3:8b"
     clip_output_dir: Optional[str] = None
+    feedback_context: Optional[dict] = None
 
 
 class DetectResponse(BaseModel):
@@ -71,8 +72,18 @@ class ProcessRequest(BaseModel):
     output_path: Optional[str] = None
     format: str = "mp4"
     vertical_crop: bool = False
+    crop_x: float = 0.5
     burn_captions: bool = False
+    caption_style: str = "bold"
+    caption_segments: Optional[list[dict]] = None
     voice_mod: Optional[str] = None
+    transition: str = "cut"
+    zoom_peak_s: Optional[float] = None
+    playback_speed: float = 1.0
+    track_volumes: Optional[list[dict]] = None
+    normalize_audio: bool = False
+    codec: str = "h264"
+    quality: str = "original"
     zoom_timestamps: Optional[list[dict]] = None
     speed_segments: Optional[list[dict]] = None
 
@@ -145,6 +156,7 @@ async def detect(req: DetectRequest):
         ollama_url=req.ollama_url,
         ollama_model=req.ollama_model,
         clip_output_dir=req.clip_output_dir,
+        feedback_context=req.feedback_context,
     )
     result["processing_time_s"] = round(time.time() - t0, 3)
     return DetectResponse(**result)
@@ -219,6 +231,7 @@ async def detect_start(req: DetectRequest):
                 ollama_url=req.ollama_url,
                 ollama_model=req.ollama_model,
                 clip_output_dir=req.clip_output_dir,
+                feedback_context=req.feedback_context,
                 progress_cb=_progress_cb,
                 cancel_event=cancel_event,
             )
@@ -300,9 +313,73 @@ async def process_clip(req: ProcessRequest):
         output_path=req.output_path,
         fmt=req.format,
         vertical_crop=req.vertical_crop,
+        crop_x=req.crop_x,
         burn_captions=req.burn_captions,
+        caption_style=req.caption_style,
+        caption_segments=req.caption_segments,
+        voice_mod=req.voice_mod,
+        transition=req.transition,
+        zoom_peak_s=req.zoom_peak_s,
+        playback_speed=req.playback_speed,
+        track_volumes=req.track_volumes,
+        codec=req.codec,
+        quality=req.quality,
     )
     return ProcessResponse(**result)
+
+
+class AudioTracksRequest(BaseModel):
+    video_path: str
+    start_ms: int
+    end_ms: int
+    output_dir: str
+    clip_id: str
+
+
+@app.post("/audio-tracks", dependencies=[Depends(verify_token)])
+async def audio_tracks_endpoint(req: AudioTracksRequest):
+    import asyncio
+    from processing.clip import extract_audio_tracks_for_clip
+
+    tracks = await asyncio.to_thread(
+        extract_audio_tracks_for_clip,
+        req.video_path,
+        req.start_ms,
+        req.end_ms,
+        req.output_dir,
+        req.clip_id,
+    )
+    return {"tracks": tracks}
+
+
+@app.post("/render-preview", dependencies=[Depends(verify_token)])
+async def render_preview_endpoint(req: ProcessRequest):
+    import asyncio
+    import tempfile
+    from processing.clip import render_clip_with_edits
+
+    out = req.output_path or str(Path(tempfile.mktemp(suffix=".mp4", prefix="gp_prev_")))
+    result = await asyncio.to_thread(
+        render_clip_with_edits,
+        video_path=req.video_path,
+        start_ms=req.start_ms,
+        end_ms=req.end_ms,
+        output_path=out,
+        vertical_crop=req.vertical_crop,
+        crop_x=req.crop_x,
+        burn_captions=req.burn_captions,
+        caption_style=req.caption_style,
+        caption_segments=req.caption_segments,
+        voice_mod=req.voice_mod,
+        transition=req.transition,
+        zoom_peak_s=req.zoom_peak_s,
+        playback_speed=req.playback_speed,
+        track_volumes=req.track_volumes,
+        normalize_audio=req.normalize_audio,
+        codec="h264",
+        quality=req.quality,
+    )
+    return {"preview_path": result["output_path"], "duration_ms": result["duration_ms"]}
 
 
 @app.post("/transcribe", response_model=TranscribeResponse, dependencies=[Depends(verify_token)])

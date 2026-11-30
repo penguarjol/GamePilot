@@ -1,4 +1,5 @@
-"""Local Ollama (Qwen3) highlight scoring, titling, and rationale generation."""
+"""Local Ollama (Qwen3) calibrated highlight scoring, standalone vs compilation classification,
+continuous user feedback injection, and structured AI edit-plan generation."""
 from __future__ import annotations
 
 import json
@@ -22,7 +23,6 @@ _GAME_DISPLAY_NAMES: dict[str, str] = {
 
 
 def _check_ollama_model(ollama_url: str, preferred_model: str) -> Optional[str]:
-    """Return an installed Ollama model name if reachable, or None."""
     base = ollama_url.rstrip("/")
     try:
         with urllib.request.urlopen(f"{base}/api/tags", timeout=2.5) as resp:
@@ -43,11 +43,34 @@ def _check_ollama_model(ollama_url: str, preferred_model: str) -> Optional[str]:
 def _clamp_score(val: object, fallback: int) -> int:
     try:
         num = float(val)  # type: ignore[arg-type]
-        if num <= 1.0 and num > 0.0:
+        if 0.0 < num <= 1.0:
             num *= 100.0
         return int(round(max(0.0, min(100.0, num))))
     except (TypeError, ValueError):
         return fallback
+
+
+def _format_feedback_block(feedback_context: Optional[dict]) -> str:
+    if not feedback_context:
+        return ""
+    lines: list[str] = []
+    rejected = feedback_context.get("rejected_examples") or []
+    approved = feedback_context.get("approved_examples") or []
+
+    if rejected:
+        lines.append("User's past critiques / rejected clips (STRICTLY calibrate against these):")
+        for item in rejected[:6]:
+            title = item.get("title") or "Clip"
+            reason = item.get("written_reason") or "User rejected or disagreed with high score"
+            lines.append(f"  - REJECTED '{title}': {reason}")
+    if approved:
+        lines.append("User's past approved clips (what this creator actually likes):")
+        for item in approved[:4]:
+            title = item.get("title") or "Clip"
+            reason = item.get("written_reason") or "Approved as worthy"
+            lines.append(f"  - APPROVED '{title}': {reason}")
+
+    return ("\n" + "\n".join(lines) + "\n") if lines else ""
 
 
 def _score_single_clip_ollama(
@@ -55,6 +78,8 @@ def _score_single_clip_ollama(
     model_name: str,
     clip: dict,
     game_label: str,
+    feedback_block: str,
+    timeout_s: int = 45,
 ) -> Optional[dict]:
     base = ollama_url.rstrip("/")
     dur_s = round(clip.get("duration_ms", 10000) / 1000.0, 1)
@@ -64,22 +89,39 @@ def _score_single_clip_ollama(
     signal_summary = clip.get("signal_summary") or clip.get("signal") or "audio/video highlight"
 
     prompt = (
-        f"You are a gaming highlight editor evaluating a candidate clip from {game_label}.\n"
-        f"Timestamp: {ts_str} ({dur_s}s duration)\n"
-        f"Detected signals: {signal_summary}\n"
+        f"You are a strict, seasoned gaming clip editor grading a candidate clip from {game_label}.\n"
+        "SCORING RUBRIC (DO NOT INFLATE SCORES):\n"
+        "- A loud audio peak or swearing alone is NOT viral (score 45-68 max unless there is real gameplay payoff, mechanics, clutch, or an unforgettable joke).\n"
+        "- 88-100: Rare extraordinary STANDALONE clip where gameplay skill/action, scene, and reaction ALL converge.\n"
+        "- 72-87: Solid clip with clear entertainment or mechanical value.\n"
+        "- 50-71: Situational moment (frustration, quick laugh, brief skirmish) that is weak alone and belongs in a themed COMPILATION or MONTAGE.\n"
+        "- 0-49: Filler / unwatchable / skip.\n"
+        f"{feedback_block}\n"
+        f"Clip timestamp: {ts_str} ({dur_s}s duration)\n"
+        f"Measured signals: {signal_summary}\n"
         f"Spoken voice transcript: {transcript if transcript else '(no clear speech detected)'}\n\n"
         "Respond ONLY with valid JSON matching this exact schema:\n"
         "{\n"
-        '  "title": "Punchy 3-7 word clip title grounded in what happened",\n'
+        '  "title": "Punchy 3-7 word clip title grounded strictly in what happened",\n'
         '  "skill": 0-100 integer,\n'
         '  "funny": 0-100 integer,\n'
         '  "montage": 0-100 integer,\n'
         '  "viral": 0-100 integer,\n'
-        '  "what_happened": "1-2 concise sentences based strictly on the transcript and signals (never invent kills not supported by evidence)",\n'
-        '  "why_scored": "1 sentence explaining why this clip scored high or low",\n'
+        '  "format_recommendation": "standalone" | "montage" | "compilation" | "skip",\n'
+        '  "collection_theme": "Short theme if montage/compilation (e.g. Frustrating Moments, Teamfight Chaos, Clutch Plays, Funny Comms)",\n'
+        '  "what_happened": "1-2 concise sentences grounded strictly in transcript and signals",\n'
+        '  "why_scored": "1 honest sentence explaining why it scored high or low and whether it stands alone or needs a compilation",\n'
         '  "mood_fit": {"skill": "short note", "funny": "short note", "montage": "short note", "viral": "short note"},\n'
-        '  "edit_suggestion": "1 concrete editing tip (captions, zoom, trim, or SFX)",\n'
-        '  "trending_fit": "Short-form platform fit (TikTok / Shorts / Reels)"\n'
+        '  "edit_suggestion": "1 concrete edit recommendation",\n'
+        '  "trending_fit": "Short-form fit (Standalone TikTok/Shorts vs Themed Compilation/Montage)",\n'
+        '  "edit_plan": {\n'
+        '    "captions_on": true,\n'
+        '    "caption_style": "bold" | "bar" | "karaoke" | "hormozi",\n'
+        '    "transition": "cut" | "fade" | "zoom" | "glitch",\n'
+        '    "zoom_peak": true | false,\n'
+        '    "vertical_crop": false,\n'
+        '    "voice_mod": "none"\n'
+        "  }\n"
         "}"
     )
 
@@ -90,8 +132,8 @@ def _score_single_clip_ollama(
         "think": False,
         "format": "json",
         "options": {
-            "temperature": 0.3,
-            "num_predict": 512,
+            "temperature": 0.25,
+            "num_predict": 600,
         },
     }).encode("utf-8")
 
@@ -101,7 +143,7 @@ def _score_single_clip_ollama(
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=45) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         raw = json.loads(resp.read().decode("utf-8"))
 
     content = raw.get("message", {}).get("content", "")
@@ -118,14 +160,11 @@ def score_clips_with_ollama(
     game_id: Optional[str] = None,
     ollama_url: str = "http://localhost:11434",
     preferred_model: str = "qwen3:8b",
+    feedback_context: Optional[dict] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> tuple[list[dict], bool]:
-    """Enrich merged highlight clips with Qwen3 titles, mood scores, and AI rationale.
-
-    Returns (clips, used_llm). Falls back gracefully to deterministic baseline scores
-    if Ollama is unavailable or times out.
-    """
+    """Enrich merged clips with calibrated Qwen3 scores, standalone/compilation tags, rationale, and edit plan."""
     if not clips:
         return clips, False
 
@@ -136,6 +175,7 @@ def score_clips_with_ollama(
         return clips, False
 
     game_label = _GAME_DISPLAY_NAMES.get((game_id or "").lower(), game_id or "Gaming")
+    feedback_block = _format_feedback_block(feedback_context)
     scored_count = 0
     total = len(clips)
 
@@ -150,16 +190,35 @@ def score_clips_with_ollama(
             )
 
         try:
-            llm = _score_single_clip_ollama(ollama_url, model_name, clip, game_label)
+            call_timeout = 95 if idx == 0 else 45
+            try:
+                llm = _score_single_clip_ollama(ollama_url, model_name, clip, game_label, feedback_block, timeout_s=call_timeout)
+            except Exception:
+                # Retry once on transient cold-load timeout or malformed JSON
+                llm = _score_single_clip_ollama(ollama_url, model_name, clip, game_label, feedback_block, timeout_s=60)
             if not llm:
                 continue
 
-            base_moods = clip.get("mood_scores") or {"skill": 50, "funny": 50, "montage": 50, "viral": 50}
+            base_moods = clip.get("mood_scores") or {"skill": 45, "funny": 45, "montage": 45, "viral": 45}
             blended_moods: dict[str, int] = {}
             for key in ("skill", "funny", "montage", "viral"):
                 llm_val = _clamp_score(llm.get(key), base_moods[key])
-                # Blend 65% LLM judgment + 35% measured audio/whisper/scene signal strength
-                blended_moods[key] = int(round(0.65 * llm_val + 0.35 * base_moods[key]))
+                blended_moods[key] = int(round(0.60 * llm_val + 0.40 * base_moods[key]))
+
+            fmt_rec = str(llm.get("format_recommendation") or clip.get("format_recommendation") or "compilation").lower().strip()
+            if fmt_rec not in ("standalone", "montage", "compilation", "skip"):
+                fmt_rec = "standalone" if max(blended_moods.values()) >= 75 else "compilation"
+
+            # Prevent montage/compilation/skip clips from being over-scored as 90+ standalone viral
+            if fmt_rec in ("compilation", "montage"):
+                blended_moods["viral"] = min(blended_moods["viral"], 74)
+            elif fmt_rec == "skip":
+                for k in blended_moods:
+                    blended_moods[k] = min(blended_moods[k], 48)
+
+            theme = str(llm.get("collection_theme") or clip.get("collection_theme") or "").strip()[:48]
+            clip["format_recommendation"] = fmt_rec
+            clip["collection_theme"] = theme or None
 
             title = str(llm.get("title") or "").strip().strip('"')
             if 2 <= len(title) <= 90:
@@ -169,6 +228,18 @@ def score_clips_with_ollama(
             clip["mood_scores"] = blended_moods
             clip["composite_score"] = float(max(blended_moods.values()))
             clip["scored_by"] = model_name
+
+            raw_plan = llm.get("edit_plan")
+            edit_plan = raw_plan if isinstance(raw_plan, dict) else {}
+            normalized_plan = {
+                "captions_on": bool(edit_plan.get("captions_on", bool(clip.get("transcript")))),
+                "caption_style": str(edit_plan.get("caption_style") or "bold") if str(edit_plan.get("caption_style") or "bold") in ("bold", "bar", "karaoke", "hormozi") else "bold",
+                "transition": str(edit_plan.get("transition") or "fade") if str(edit_plan.get("transition") or "fade") in ("cut", "fade", "zoom", "glitch", "wipe") else "fade",
+                "zoom_peak": bool(edit_plan.get("zoom_peak", True)),
+                "vertical_crop": bool(edit_plan.get("vertical_crop", False)),
+                "voice_mod": str(edit_plan.get("voice_mod") or "none") if str(edit_plan.get("voice_mod") or "none") in ("none", "deep", "chipmunk", "echo", "reverb", "slowmo") else "none",
+            }
+            clip["edit_plan"] = normalized_plan
 
             mood_fit_raw = llm.get("mood_fit")
             mood_fit = mood_fit_raw if isinstance(mood_fit_raw, dict) else {}
@@ -181,11 +252,13 @@ def score_clips_with_ollama(
                 },
                 "edit_suggestion": str(llm.get("edit_suggestion") or "").strip(),
                 "trending_fit": str(llm.get("trending_fit") or "").strip(),
+                "format_recommendation": fmt_rec,
+                "collection_theme": theme,
+                "edit_plan": normalized_plan,
             }
             clip["rationale"] = json.dumps(rationale_obj)
             scored_count += 1
         except Exception:
-            # Keep deterministic baseline scores for this clip and continue
             continue
 
     clips.sort(key=lambda c: (c.get("composite_score", 0.0), c.get("confidence", 0.0)), reverse=True)

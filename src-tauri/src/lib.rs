@@ -608,6 +608,7 @@ fn auto_detect_and_manage_session(
                                                 game_id: gid.clone(),
                                                 source_video: video_str.clone(),
                                                 clip_path: None,
+                                                edited_clip_path: None,
                                                 start_time_ms: (ts - 3000).max(0),
                                                 end_time_ms: ts + 5000,
                                                 duration_ms: Some((ts + 5000) - (ts - 3000).max(0)),
@@ -617,8 +618,11 @@ fn auto_detect_and_manage_session(
                                                 thumbnail_path: None,
                                                 title: Some(label.to_string()),
                                                 transcript: None,
+                                                transcript_segments: None,
                                                 rationale: None,
                                                 mood_scores: None,
+                                                format_recommendation: None,
+                                                collection_theme: None,
                                                 created_at: chrono::Utc::now().to_rfc3339(),
                                             };
                                             clipper::clips::create_clip(db_ref, &clip).ok();
@@ -2035,8 +2039,19 @@ fn submit_clip_feedback(
 ) -> Result<(), String> {
     let feedback: clipper::teaching::ClipFeedback =
         serde_json::from_str(&feedback_json).map_err(|e| e.to_string())?;
-    
     clipper::teaching::store_feedback(&state.db, &feedback)
+}
+
+#[tauri::command]
+fn get_feedback_summary(
+    game_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    Ok(clipper::teaching::get_feedback_summary(
+        &state.db,
+        game_id.as_deref(),
+        20,
+    ))
 }
 
 #[tauri::command]
@@ -2119,6 +2134,12 @@ async fn process_video_file(
         }),
     );
 
+    let feedback_context = clipper::teaching::get_feedback_summary(
+        &state.db,
+        resolved_game_id.as_deref(),
+        15,
+    );
+
     let body = serde_json::json!({
         "video_path": video_path,
         "game_id": resolved_game_id,
@@ -2126,6 +2147,7 @@ async fn process_video_file(
         "ollama_url": ollama_url,
         "ollama_model": "qwen3:8b",
         "clip_output_dir": clip_output_dir.to_string_lossy().to_string(),
+        "feedback_context": feedback_context,
     });
 
     let start_res = clipper::sidecar::sidecar_request(sidecar, "POST", "/detect/start", Some(body)).await;
@@ -2300,8 +2322,20 @@ async fn process_video_file(
         let confidence = c.get("confidence").and_then(|v| v.as_f64());
         let composite_score = c.get("composite_score").and_then(|v| v.as_f64());
         let clip_path = c.get("clip_path").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let edited_clip_path = c.get("edited_clip_path").and_then(|v| v.as_str()).map(|s| s.to_string());
         let transcript = c.get("transcript").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let transcript_segments = c.get("transcript_segments").and_then(|v| {
+            if v.is_string() {
+                v.as_str().map(|s| s.to_string())
+            } else if v.is_array() {
+                serde_json::to_string(v).ok()
+            } else {
+                None
+            }
+        });
         let rationale = c.get("rationale").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let format_recommendation = c.get("format_recommendation").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let collection_theme = c.get("collection_theme").and_then(|v| v.as_str()).map(|s| s.to_string());
         let mood_scores = c.get("mood_scores").and_then(|v| {
             if v.is_string() {
                 v.as_str().map(|s| s.to_string())
@@ -2319,6 +2353,7 @@ async fn process_video_file(
             game_id: resolved_game_id.clone(),
             source_video: video_path.clone(),
             clip_path,
+            edited_clip_path,
             start_time_ms,
             end_time_ms,
             duration_ms: Some(duration_ms),
@@ -2328,8 +2363,11 @@ async fn process_video_file(
             thumbnail_path: None,
             title: Some(title.to_string()),
             transcript,
+            transcript_segments,
             rationale,
             mood_scores,
+            format_recommendation,
+            collection_theme,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         if let Err(e) = clipper::clips::create_clip(&state.db, &clip) {
@@ -2645,10 +2683,11 @@ async fn export_clip(
     output_path: String,
     vertical_crop: bool,
     burn_captions: bool,
-    state: tauri::State<'_, AppState>,
+    extra_options: Option<serde_json::Value>,
+    _state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "video_path": video_path,
         "start_ms": start_ms,
         "end_ms": end_ms,
@@ -2656,10 +2695,120 @@ async fn export_clip(
         "vertical_crop": vertical_crop,
         "burn_captions": burn_captions,
     });
+    if let (Some(obj), Some(extra)) = (body.as_object_mut(), extra_options.as_ref().and_then(|v| v.as_object())) {
+        for (k, v) in extra {
+            obj.insert(k.clone(), v.clone());
+        }
+    }
     let sidecar_clone = sidecar.clone();
     tokio::task::spawn(async move {
         clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/process", Some(body)).await
     }).await.map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn get_clip_audio_tracks(
+    clip_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
+    let clip = clipper::clips::get_clip(&state.db, &clip_id)?;
+    let tracks_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("clips")
+        .join("tracks");
+    let _ = std::fs::create_dir_all(&tracks_dir);
+
+    let body = serde_json::json!({
+        "video_path": clip.source_video,
+        "start_ms": clip.start_time_ms,
+        "end_ms": clip.end_time_ms,
+        "output_dir": tracks_dir.to_string_lossy().to_string(),
+        "clip_id": clip.id,
+    });
+    let sidecar_clone = sidecar.clone();
+    tokio::task::spawn(async move {
+        clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/audio-tracks", Some(body)).await
+    }).await.map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn render_clip_preview(
+    options: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
+    let sidecar_clone = sidecar.clone();
+    tokio::task::spawn(async move {
+        clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/render-preview", Some(options)).await
+    }).await.map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn generate_ai_edit(
+    clip_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
+    let clip = clipper::clips::get_clip(&state.db, &clip_id)?;
+    let out_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("clips");
+    let _ = std::fs::create_dir_all(&out_dir);
+    let out_path = out_dir.join(format!("{}_ai_edit.mp4", clip.id));
+
+    let plan = clip
+        .rationale
+        .as_deref()
+        .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
+        .and_then(|v| v.get("edit_plan").cloned())
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    let segments = clip
+        .transcript_segments
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .unwrap_or_else(|| serde_json::json!([]));
+
+    let dur_s = ((clip.end_time_ms - clip.start_time_ms).max(1000) as f64) / 1000.0;
+    let body = serde_json::json!({
+        "video_path": clip.source_video,
+        "start_ms": clip.start_time_ms,
+        "end_ms": clip.end_time_ms,
+        "output_path": out_path.to_string_lossy().to_string(),
+        "vertical_crop": plan.get("vertical_crop").and_then(|v| v.as_bool()).unwrap_or(false),
+        "burn_captions": plan.get("captions_on").and_then(|v| v.as_bool()).unwrap_or(true),
+        "caption_style": plan.get("caption_style").and_then(|v| v.as_str()).unwrap_or("bold"),
+        "caption_segments": segments,
+        "voice_mod": plan.get("voice_mod").and_then(|v| v.as_str()).unwrap_or("none"),
+        "transition": plan.get("transition").and_then(|v| v.as_str()).unwrap_or("fade"),
+        "zoom_peak_s": if plan.get("zoom_peak").and_then(|v| v.as_bool()).unwrap_or(true) { Some(dur_s * 0.45) } else { None },
+        "normalize_audio": true,
+    });
+
+    let sidecar_clone = sidecar.clone();
+    let res = tokio::task::spawn(async move {
+        clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/render-preview", Some(body)).await
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))??;
+
+    let edited_path = res
+        .get("preview_path")
+        .and_then(|v| v.as_str())
+        .ok_or("Sidecar did not return preview_path")?
+        .to_string();
+    clipper::clips::update_edited_clip_path(&state.db, &clip.id, &edited_path)?;
+
+    Ok(serde_json::json!({
+        "clip_id": clip.id,
+        "edited_clip_path": edited_path,
+    }))
 }
 
 #[tauri::command]
@@ -2997,6 +3146,7 @@ pub fn run() {
             get_clip,
             update_clip_status,
             submit_clip_feedback,
+            get_feedback_summary,
             get_mood_profiles,
             get_sidecar_status,
             get_log_path,
@@ -3015,6 +3165,9 @@ pub fn run() {
             get_distribution_history,
             schedule_post,
             export_clip,
+            get_clip_audio_tracks,
+            render_clip_preview,
+            generate_ai_edit,
             generate_thumbnails,
             preview_effect,
             get_model_status,

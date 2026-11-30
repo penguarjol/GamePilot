@@ -80,11 +80,25 @@ impl SidecarState {
 }
 
 pub async fn spawn_sidecar_with_retry(state: &SidecarState) -> Result<(), String> {
-    // First: check if a sidecar is already running on common ports
-    for port in [8017, 8018, 8019, 8020, 49152, 49153, 49154, 49155, 49156, 49157, 49158, 49159, 49160] {
-        if let Ok(()) = try_connect_existing(state, port).await {
-            log::info!("Connected to existing sidecar on port {}", port);
-            return Ok(());
+    // First: check if a sidecar is already running on common standalone ports
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(500))
+        .build()
+    {
+        let mut probes = tokio::task::JoinSet::new();
+        for port in [8017, 8018, 8019, 8020] {
+            probes.spawn(try_connect_existing(client.clone(), port));
+        }
+
+        while let Some(result) = probes.join_next().await {
+            if let Ok(Ok(handshake)) = result {
+                let port = handshake.port;
+                *state.handshake.lock().await = Some(handshake);
+                *state.last_error.lock().await = None;
+                probes.abort_all();
+                log::info!("Connected to existing sidecar on port {}", port);
+                return Ok(());
+            }
         }
     }
 
@@ -114,26 +128,19 @@ pub async fn spawn_sidecar_with_retry(state: &SidecarState) -> Result<(), String
     Err(msg)
 }
 
-async fn try_connect_existing(state: &SidecarState, port: u16) -> Result<(), String> {
+async fn try_connect_existing(client: reqwest::Client, port: u16) -> Result<SidecarHandshake, String> {
     let url = format!("http://127.0.0.1:{}/health", port);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build().map_err(|e| e.to_string())?;
-
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err("Health check failed".to_string());
     }
 
-    let handshake = SidecarHandshake {
+    Ok(SidecarHandshake {
         port,
         token: String::new(),
         pid: 0,
         version: "external".to_string(),
-    };
-    *state.handshake.lock().await = Some(handshake);
-    *state.last_error.lock().await = None;
-    Ok(())
+    })
 }
 
 async fn spawn_sidecar(state: &SidecarState) -> Result<(), String> {
@@ -152,6 +159,8 @@ async fn spawn_sidecar(state: &SidecarState) -> Result<(), String> {
     if let Some(script) = &script_arg {
         cmd.arg(script);
     }
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
     let mut child = cmd
         .args(["--port", "0", "--token", &token, "--parent-pid", &parent_pid.to_string()])
         .stdout(Stdio::piped())
@@ -182,7 +191,7 @@ async fn spawn_sidecar(state: &SidecarState) -> Result<(), String> {
         reader.next_line(),
     )
     .await
-    .map_err(|_| "Sidecar handshake timed out after 30s".to_string())?
+    .map_err(|_| "Sidecar handshake timed out after 60s".to_string())?
     .map_err(|e| format!("Failed to read handshake: {}", e))?
     .ok_or("Sidecar closed stdout before handshake")?;
 
@@ -247,38 +256,95 @@ pub async fn restart_sidecar(state: &SidecarState) -> Result<(), String> {
     spawn_sidecar_with_retry(state).await
 }
 
+fn bundled_sidecar_names() -> [&'static str; 2] {
+    #[cfg(windows)]
+    {
+        [
+            "clipper-sidecar.exe",
+            "clipper-sidecar-x86_64-pc-windows-msvc.exe",
+        ]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        [
+            "clipper-sidecar",
+            "clipper-sidecar-aarch64-apple-darwin",
+        ]
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        [
+            "clipper-sidecar",
+            "clipper-sidecar-x86_64-apple-darwin",
+        ]
+    }
+    #[cfg(target_os = "linux")]
+    {
+        [
+            "clipper-sidecar",
+            "clipper-sidecar-x86_64-unknown-linux-gnu",
+        ]
+    }
+    #[cfg(not(any(
+        windows,
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        target_os = "linux"
+    )))]
+    {
+        ["clipper-sidecar", "clipper-sidecar"]
+    }
+}
+
 fn find_sidecar_binary() -> Result<(String, Option<String>), String> {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
 
-    if let Some(dir) = &exe_dir {
-        #[cfg(windows)]
-        let name = "clipper-sidecar-x86_64-pc-windows-msvc.exe";
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let name = "clipper-sidecar-aarch64-apple-darwin";
-        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-        let name = "clipper-sidecar-x86_64-apple-darwin";
-        #[cfg(target_os = "linux")]
-        let name = "clipper-sidecar-x86_64-unknown-linux-gnu";
+    find_sidecar_binary_in(exe_dir.as_deref(), &["sidecar/api.py", "../sidecar/api.py"])
+}
 
-        let bundled = dir.join(name);
-        log::info!("Checking for bundled sidecar at: {}", bundled.display());
-        if bundled.exists() {
-            let size = std::fs::metadata(&bundled).map(|m| m.len()).unwrap_or(0);
-            log::info!("Found bundled sidecar: {} ({} bytes)", bundled.display(), size);
-            if size < 1000 {
-                log::warn!("Sidecar binary is suspiciously small ({} bytes) — may be a placeholder", size);
+fn find_sidecar_binary_in(
+    exe_dir: Option<&std::path::Path>,
+    dev_candidates: &[&str],
+) -> Result<(String, Option<String>), String> {
+    if let Some(dir) = exe_dir {
+        for name in bundled_sidecar_names() {
+            let bundled = dir.join(name);
+            log::info!("Checking for bundled sidecar at: {}", bundled.display());
+            if bundled.exists() {
+                let size = std::fs::metadata(&bundled).map(|m| m.len()).unwrap_or(0);
+                log::info!("Found bundled sidecar: {} ({} bytes)", bundled.display(), size);
+                if size < 1000 {
+                    log::warn!("Sidecar binary is suspiciously small ({} bytes) — may be a placeholder", size);
+                }
+                return Ok((bundled.to_string_lossy().to_string(), None));
             }
-            return Ok((bundled.to_string_lossy().to_string(), None));
         }
     }
 
-    let dev_candidates = ["sidecar/api.py", "../sidecar/api.py"];
-    for candidate in &dev_candidates {
+    for candidate in dev_candidates {
         let path = std::path::Path::new(candidate);
         if path.exists() {
-            return Ok(("python3".to_string(), Some(path.to_string_lossy().to_string())));
+            let python_bin = path
+                .parent()
+                .map(|parent| {
+                    if cfg!(windows) {
+                        parent.join(".venv").join("Scripts").join("python.exe")
+                    } else {
+                        parent.join(".venv").join("bin").join("python3")
+                    }
+                })
+                .filter(|venv_py| venv_py.exists())
+                .map(|venv_py| venv_py.to_string_lossy().to_string())
+                .unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        "python".to_string()
+                    } else {
+                        "python3".to_string()
+                    }
+                });
+            return Ok((python_bin, Some(path.to_string_lossy().to_string())));
         }
     }
 
@@ -319,4 +385,101 @@ pub async fn sidecar_request(
 
     resp.json::<serde_json::Value>().await
         .map_err(|e| format!("Failed to parse sidecar response: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_sidecar_binary_in;
+
+    fn expected_stripped_name() -> &'static str {
+        if cfg!(windows) {
+            "clipper-sidecar.exe"
+        } else {
+            "clipper-sidecar"
+        }
+    }
+
+    fn expected_triple_name() -> &'static str {
+        #[cfg(windows)]
+        {
+            "clipper-sidecar-x86_64-pc-windows-msvc.exe"
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            "clipper-sidecar-aarch64-apple-darwin"
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            "clipper-sidecar-x86_64-apple-darwin"
+        }
+        #[cfg(target_os = "linux")]
+        {
+            "clipper-sidecar-x86_64-unknown-linux-gnu"
+        }
+        #[cfg(not(any(
+            windows,
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "macos", target_arch = "x86_64"),
+            target_os = "linux"
+        )))]
+        {
+            "clipper-sidecar"
+        }
+    }
+
+    #[test]
+    fn prefers_stripped_bundled_name_over_triple_suffixed_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let stripped = dir.path().join(expected_stripped_name());
+        let triple = dir.path().join(expected_triple_name());
+        std::fs::write(&stripped, b"stripped").unwrap();
+        std::fs::write(&triple, b"triple").unwrap();
+
+        let (program, script_arg) = find_sidecar_binary_in(Some(dir.path()), &[]).unwrap();
+        assert_eq!(program, stripped.to_string_lossy().as_ref());
+        assert!(script_arg.is_none());
+    }
+
+    #[test]
+    fn falls_back_to_triple_suffixed_name_when_stripped_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let triple = dir.path().join(expected_triple_name());
+        std::fs::write(&triple, b"triple").unwrap();
+
+        let (program, script_arg) = find_sidecar_binary_in(Some(dir.path()), &[]).unwrap();
+        assert_eq!(program, triple.to_string_lossy().as_ref());
+        assert!(script_arg.is_none());
+    }
+
+    #[test]
+    fn falls_back_to_dev_api_py_when_no_bundled_binary_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("bin");
+        let sidecar_dir = dir.path().join("sidecar");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(&sidecar_dir).unwrap();
+
+        let api_py = sidecar_dir.join("api.py");
+        std::fs::write(&api_py, b"# sidecar").unwrap();
+        let api_py_str = api_py.to_string_lossy().to_string();
+
+        let (program, script_arg) =
+            find_sidecar_binary_in(Some(&exe_dir), &[api_py_str.as_str()]).unwrap();
+        let expected_python = if cfg!(windows) { "python" } else { "python3" };
+        assert_eq!(program, expected_python);
+        assert_eq!(script_arg.as_deref(), Some(api_py_str.as_str()));
+
+        let venv_python = if cfg!(windows) {
+            sidecar_dir.join(".venv").join("Scripts").join("python.exe")
+        } else {
+            sidecar_dir.join(".venv").join("bin").join("python3")
+        };
+        std::fs::create_dir_all(venv_python.parent().unwrap()).unwrap();
+        std::fs::write(&venv_python, b"").unwrap();
+
+        let (program, script_arg) =
+            find_sidecar_binary_in(Some(&exe_dir), &[api_py_str.as_str()]).unwrap();
+        assert_eq!(program, venv_python.to_string_lossy().as_ref());
+        assert_eq!(script_arg.as_deref(), Some(api_py_str.as_str()));
+    }
 }

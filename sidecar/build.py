@@ -9,6 +9,7 @@ Usage:
     python3 sidecar/build.py
 """
 
+import os
 import platform
 import shutil
 import subprocess
@@ -60,6 +61,7 @@ def build():
         "uvicorn.lifespan.on",
         "fastapi",
         "pydantic",
+        "runtime",
         "detection",
         "detection.audio",
         "detection.scene",
@@ -87,6 +89,10 @@ def build():
 
     for hi in hidden_imports:
         cmd.extend(["--hidden-import", hi])
+
+    sfx_dir = SIDECAR_DIR / "sfx"
+    if sfx_dir.exists():
+        cmd.extend(["--add-data", f"{sfx_dir}{os.pathsep}sfx"])
 
     cmd.append(str(SIDECAR_DIR / "api.py"))
 

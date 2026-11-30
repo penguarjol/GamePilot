@@ -20,6 +20,13 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from runtime import (
+    DEFAULT_STANDALONE_PORT,
+    is_pid_alive,
+    prepend_bundled_bin_to_path,
+    resource_dir,
+)
+
 
 LAUNCH_TOKEN: Optional[str] = None
 PARENT_PID: Optional[int] = None
@@ -104,9 +111,7 @@ def _check_parent_alive():
     """Exit if the Tauri parent process is gone."""
     if PARENT_PID is None:
         return
-    try:
-        os.kill(PARENT_PID, 0)
-    except OSError:
+    if not is_pid_alive(PARENT_PID):
         print(f"[sidecar] Parent PID {PARENT_PID} is gone, shutting down.", file=sys.stderr)
         os._exit(0)
 
@@ -422,8 +427,7 @@ async def dead_air_detect(req: DeadAirRequest):
 
 @app.get("/sfx", dependencies=[Depends(verify_token)])
 async def list_sfx():
-    from pathlib import Path
-    sfx_dir = Path(__file__).parent / "sfx"
+    sfx_dir = resource_dir(__file__) / "sfx"
     if not sfx_dir.exists():
         return {"sounds": []}
     sounds = []
@@ -443,8 +447,15 @@ async def list_sfx():
 def main():
     global LAUNCH_TOKEN, PARENT_PID
 
+    prepend_bundled_bin_to_path()
+
     parser = argparse.ArgumentParser(description="GamePilot Clipper Sidecar")
-    parser.add_argument("--port", type=int, default=0, help="Port to bind (0 = ephemeral)")
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=DEFAULT_STANDALONE_PORT,
+        help="Port to bind (default: 8017, 0 = ephemeral)",
+    )
     parser.add_argument("--token", type=str, default=None, help="Per-launch auth token")
     parser.add_argument("--parent-pid", type=int, default=None, help="Tauri parent PID for watchdog")
     args = parser.parse_args()

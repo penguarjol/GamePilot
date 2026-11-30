@@ -3,16 +3,116 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    outputs:
+      should_release: ${{ steps.resolve.outputs.should_release }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      sha: ${{ steps.resolve.outputs.sha }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve release version
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${{ github.ref_name }}"
+            VERSION="${TAG#v}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+            echo "Manual tag release: ${TAG} at ${SHA}"
+            exit 0
+          fi
+
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            EXISTING=$(git tag --points-at HEAD "v*")
+            if [ -n "$EXISTING" ]; then
+              echo "Commit ${SHA} is already tagged (${EXISTING}); skipping auto-release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            MSG=$(git log -1 --pretty=%B)
+            if echo "$MSG" | grep -qF "[skip release]"; then
+              echo "Commit message includes [skip release]; skipping auto-release."
+              echo "should_release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          LATEST_TAG=$(git tag --list "v[0-9]*.[0-9]*.[0-9]*" --sort=-v:refname | head -n 1)
+          if [ -z "$LATEST_TAG" ]; then
+            NEXT_VERSION="1.0.0"
+          else
+            BASE="${LATEST_TAG#v}"
+            IFS='.' read -r MAJOR MINOR PATCH <<< "$BASE"
+            NEXT_VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+          fi
+
+          NEXT_TAG="v${NEXT_VERSION}"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "tag=${NEXT_TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Auto-release resolved: ${NEXT_TAG} (previous: ${LATEST_TAG:-none}) at ${SHA}"
+
   build:
+    needs: prepare
+    if: needs.prepare.outputs.should_release == 'true'
     runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+
+      - name: Stamp release version
+        if: github.event_name != 'push'
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.prepare.outputs.version }}"
+          Write-Host "Stamping version $ver into build manifests"
+
+          $pkg = Get-Content package.json -Raw
+          $pkg = $pkg -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`""
+          Set-Content package.json $pkg -NoNewline
+
+          $conf = Get-Content src-tauri/tauri.conf.json -Raw
+          $conf = $conf -replace '"version":\s*"[^"]+"', "`"version`": `"$ver`""
+          Set-Content src-tauri/tauri.conf.json $conf -NoNewline
+
+          $cargo = Get-Content src-tauri/Cargo.toml -Raw
+          $cargo = [regex]::Replace($cargo, '(?m)^version = "[^"]+"', "version = `"$ver`"", 1)
+          Set-Content src-tauri/Cargo.toml $cargo -NoNewline
+
+          $sidebar = Get-Content src/components/Sidebar.tsx -Raw
+          $sidebar = $sidebar -replace '>v[0-9]+\.[0-9]+\.[0-9]+<', ">v$ver<"
+          Set-Content src/components/Sidebar.tsx $sidebar -NoNewline
 
       - uses: pnpm/action-setup@v4
         with:
@@ -69,10 +169,11 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
         with:
-          tagName: ${{ github.ref_name }}
-          releaseName: "GamePilot ${{ github.ref_name }}"
+          tagName: ${{ needs.prepare.outputs.tag }}
+          releaseName: "GamePilot ${{ needs.prepare.outputs.tag }}"
+          releaseCommitish: ${{ needs.prepare.outputs.sha }}
           releaseBody: |
-            ## GamePilot ${{ github.ref_name }}
+            ## GamePilot ${{ needs.prepare.outputs.tag }}
 
             Download the installer below. Everything is bundled — no additional setup required.
 

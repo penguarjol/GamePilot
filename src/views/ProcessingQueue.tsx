@@ -88,6 +88,29 @@ export function ProcessingQueue() {
   const [selectedSkill, setSelectedSkill] = useState<string>("default-gaming");
   const [skills, setSkills] = useState<Array<{ id: string; name: string }>>([]);
   const [parallelWorkers, setParallelWorkers] = useState<number>(2);
+  const [queuePaused, setQueuePaused] = useState<boolean>(false);
+  const [autoPausedByGame, setAutoPausedByGame] = useState<boolean>(false);
+
+  const loadQueueControl = useCallback(async () => {
+    try {
+      const st = await invoke<{ paused: boolean; auto_pause_while_gaming: boolean; game_running: boolean; effectively_paused: boolean }>("get_queue_control_status");
+      if (st) {
+        setQueuePaused(Boolean(st.paused));
+        setAutoPausedByGame(Boolean(!st.paused && st.auto_pause_while_gaming && st.game_running));
+      }
+    } catch { /* ignore */ }
+  }, []);
+
+  const toggleQueuePause = async () => {
+    try {
+      const cmd = queuePaused ? "resume_processing_queue" : "pause_processing_queue";
+      const st = await invoke<{ paused: boolean }>(cmd);
+      setQueuePaused(Boolean(st?.paused));
+      toast.info(st?.paused ? "Processing queue paused (new queued items will wait)" : "Processing queue resumed");
+    } catch (e) {
+      toast.error(`Queue control failed: ${e}`);
+    }
+  };
 
   const loadJobs = useCallback(async () => {
     try {
@@ -101,8 +124,16 @@ export function ProcessingQueue() {
     invoke<Record<string, unknown>>("get_clipper_config").then(cfg => {
       if (typeof cfg?.active_skill === "string" && cfg.active_skill) setSelectedSkill(cfg.active_skill);
       if (typeof cfg?.parallel_workers === "number") setParallelWorkers(cfg.parallel_workers);
+      if (typeof cfg?.queue_paused === "boolean") setQueuePaused(cfg.queue_paused);
     }).catch(() => {});
-  }, []);
+    loadQueueControl();
+    let unlistenQueue: (() => void) | undefined;
+    listen<{ paused?: boolean; auto_pause_while_gaming?: boolean; game_running?: boolean }>("queue-control-changed", (ev) => {
+      if (typeof ev.payload?.paused === "boolean") setQueuePaused(ev.payload.paused);
+      setAutoPausedByGame(Boolean(!ev.payload?.paused && ev.payload?.auto_pause_while_gaming && ev.payload?.game_running));
+    }).then((fn) => { unlistenQueue = fn; });
+    return () => { if (unlistenQueue) unlistenQueue(); };
+  }, [loadQueueControl]);
 
   const scanWatchFolders = async () => {
     setScanningWatch(true);
@@ -302,9 +333,27 @@ export function ProcessingQueue() {
           <Button variant="secondary" disabled={scanningWatch} onClick={scanWatchFolders}>
             {scanningWatch ? "Scanning..." : "Scan Watch Folders"}
           </Button>
+          <Button variant={queuePaused ? "default" : "outline"} onClick={toggleQueuePause}>
+            {queuePaused ? "Resume Queue" : "Pause Queue"}
+          </Button>
           <Button variant="outline" onClick={() => navigate("/settings")}>Watch Folders</Button>
         </div>
       </div>
+
+      {(queuePaused || autoPausedByGame) && (
+        <Card className="border-amber-500/40 bg-amber-500/10">
+          <CardContent className="py-3 flex items-center justify-between gap-2 text-xs">
+            <span className="text-amber-300 font-medium">
+              {queuePaused
+                ? "Processing queue is paused. Queued recordings will start once resumed; completed stages remain checkpointed."
+                : "Queue auto-paused while a game is running to keep GPU/CPU free for FPS."}
+            </span>
+            {queuePaused && (
+              <Button size="sm" variant="outline" onClick={toggleQueuePause}>Resume</Button>
+            )}
+          </CardContent>
+        </Card>
+      )}
 
       {discovered.length > 0 && (
         <Card>

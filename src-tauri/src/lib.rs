@@ -45,6 +45,30 @@ fn cancelled_detect_jobs() -> &'static std::sync::Mutex<HashMap<String, std::tim
     CANCELLED_DETECT_JOBS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
+static QUEUE_PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn sort_video_paths_shortest_first(paths: &mut [String]) {
+    paths.sort_by_key(|p| std::fs::metadata(p).map(|m| m.len()).unwrap_or(u64::MAX));
+}
+
+fn read_bool_pref(db: &Database, key: &str, default_val: bool) -> bool {
+    db.conn()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT value FROM user_preferences WHERE key = ?1",
+                rusqlite::params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .map(|v| {
+            let low = v.trim().to_lowercase();
+            matches!(low.as_str(), "1" | "true" | "yes" | "on")
+        })
+        .unwrap_or(default_val)
+}
+
 fn cleanup_stale_processing_jobs(db: &Database) -> usize {
     if let Ok(conn) = db.conn() {
         return conn
@@ -2294,6 +2318,9 @@ async fn execute_video_processing(
         .unwrap_or_else(|_| PathBuf::from("."));
     let clip_output_dir = app_data_dir.join("clips");
     let _ = std::fs::create_dir_all(&clip_output_dir);
+    let checkpoint_dir = app_data_dir.join("checkpoints");
+    let _ = std::fs::create_dir_all(&checkpoint_dir);
+    let smart_whisper = read_bool_pref(&state.db, "smart_whisper", true);
 
     let chosen_skill_id = skill_id
         .filter(|s| !s.trim().is_empty())
@@ -2341,6 +2368,8 @@ async fn execute_video_processing(
         "ollama_url": ollama_url,
         "ollama_model": "qwen3:8b",
         "clip_output_dir": clip_output_dir.to_string_lossy().to_string(),
+        "checkpoint_dir": checkpoint_dir.to_string_lossy().to_string(),
+        "smart_whisper": smart_whisper,
         "feedback_context": feedback_context,
         "skill_name": loaded_skill.as_ref().map(|s| s.name.clone()),
         "skill_prompt": loaded_skill.as_ref().map(|s| s.content.clone()),
@@ -2776,6 +2805,9 @@ fn get_clipper_config(
         )
     };
     let watch_folders = load_watch_folders(&state.db);
+    let smart_whisper = read_bool_pref(&state.db, "smart_whisper", true);
+    let auto_pause_while_gaming = read_bool_pref(&state.db, "auto_pause_while_gaming", false);
+    let queue_paused = QUEUE_PAUSED.load(std::sync::atomic::Ordering::SeqCst);
 
     Ok(serde_json::json!({
         "ollama_url": ollama_url,
@@ -2786,6 +2818,9 @@ fn get_clipper_config(
         "freesound_api_key": freesound_api_key,
         "active_skill": active_skill,
         "parallel_workers": parallel_workers,
+        "smart_whisper": smart_whisper,
+        "auto_pause_while_gaming": auto_pause_while_gaming,
+        "queue_paused": queue_paused,
         "watch_folders": watch_folders,
     }))
 }
@@ -2879,6 +2914,8 @@ async fn process_batch_videos(
         }
     }
 
+    sort_video_paths_shortest_first(&mut unique_paths);
+
     let queued = unique_paths.len();
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
     let app_handle = state.app_handle.clone();
@@ -2891,6 +2928,25 @@ async fn process_batch_videos(
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
+            // Respect manual Queue Pause and optional Auto-Pause While Gaming before starting each video
+            loop {
+                let manual_paused = QUEUE_PAUSED.load(std::sync::atomic::Ordering::SeqCst);
+                let auto_pause_enabled = {
+                    let st = h.state::<AppState>();
+                    read_bool_pref(&st.db, "auto_pause_while_gaming", false)
+                };
+                let game_active = if !manual_paused && auto_pause_enabled {
+                    tokio::task::spawn_blocking(|| vision::game_detect::detect_running_game().is_some())
+                        .await
+                        .unwrap_or(false)
+                } else {
+                    false
+                };
+                if !manual_paused && !game_active {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
             if let Err(e) = execute_video_processing(h, vp.clone(), None, sk).await {
                 log::warn!("Batch processing skipped/failed for {}: {}", vp, e);
             }
@@ -2900,6 +2956,42 @@ async fn process_batch_videos(
     Ok(serde_json::json!({
         "queued": queued,
         "concurrency": concurrency,
+        "ordered": "shortest_first",
+    }))
+}
+
+#[tauri::command]
+async fn pause_processing_queue(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    QUEUE_PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let status = get_queue_control_status(state.clone()).await?;
+    let _ = state.app_handle.emit("queue-control-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn resume_processing_queue(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    QUEUE_PAUSED.store(false, std::sync::atomic::Ordering::SeqCst);
+    let status = get_queue_control_status(state.clone()).await?;
+    let _ = state.app_handle.emit("queue-control-changed", &status);
+    Ok(status)
+}
+
+#[tauri::command]
+async fn get_queue_control_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let paused = QUEUE_PAUSED.load(std::sync::atomic::Ordering::SeqCst);
+    let auto_pause_while_gaming = read_bool_pref(&state.db, "auto_pause_while_gaming", false);
+    let game_running = if auto_pause_while_gaming {
+        tokio::task::spawn_blocking(|| vision::game_detect::detect_running_game().is_some())
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    Ok(serde_json::json!({
+        "paused": paused,
+        "auto_pause_while_gaming": auto_pause_while_gaming,
+        "game_running": game_running,
+        "effectively_paused": paused || (auto_pause_while_gaming && game_running),
     }))
 }
 
@@ -3932,6 +4024,9 @@ pub fn run() {
             get_log_path,
             process_video_file,
             process_batch_videos,
+            pause_processing_queue,
+            resume_processing_queue,
+            get_queue_control_status,
             scan_watch_folders,
             scan_and_process_watch_folders,
             list_processing_skills,
@@ -3997,6 +4092,30 @@ pub fn run() {
 #[cfg(test)]
 mod job_lifecycle_tests {
     use super::*;
+
+    #[test]
+    fn sort_video_paths_shortest_first_orders_by_file_size() {
+        let dir = std::env::temp_dir().join(format!("gp_sjf_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = dir.join("long_vod.mp4");
+        let small = dir.join("short_clip.mp4");
+        let mid = dir.join("medium.mp4");
+        std::fs::write(&big, vec![0u8; 4096]).unwrap();
+        std::fs::write(&small, vec![0u8; 64]).unwrap();
+        std::fs::write(&mid, vec![0u8; 512]).unwrap();
+
+        let mut list = vec![
+            big.to_string_lossy().to_string(),
+            mid.to_string_lossy().to_string(),
+            small.to_string_lossy().to_string(),
+        ];
+        sort_video_paths_shortest_first(&mut list);
+        assert_eq!(list[0], small.to_string_lossy().to_string());
+        assert_eq!(list[1], mid.to_string_lossy().to_string());
+        assert_eq!(list[2], big.to_string_lossy().to_string());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn cleanup_stale_jobs_marks_non_terminal_jobs_failed_and_preserves_done() {

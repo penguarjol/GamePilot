@@ -14,7 +14,7 @@ SIDECAR_DIR = Path(__file__).resolve().parents[1]
 if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
 
-from detection import audio, clustering, cuda_runtime, gpu_gate, llm_scorer, scene, whisper_detect
+from detection import audio, checkpoints, clustering, composite, cuda_runtime, gpu_gate, llm_scorer, scene, whisper_detect
 from processing import clip as clip_proc
 
 
@@ -346,6 +346,207 @@ class DetectionPipelineTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 llm_scorer._urlopen_cancellable(req, timeout_s=30, cancel_event=cancel_ev)
             self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_checkpoints_atomic_roundtrip_and_invalidation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = Path(tmp) / "vod.mp4"
+            ckpt_dir = Path(tmp) / "ckpts"
+            vid.write_bytes(b"original-video-bytes")
+
+            self.assertIsNone(checkpoints.load_checkpoint(str(ckpt_dir), str(vid)))
+            saved = checkpoints.save_checkpoint(
+                str(ckpt_dir),
+                str(vid),
+                {"completed_stages": ["audio", "scene"], "audio_peaks": [{"timestamp_ms": 5000}]},
+            )
+            self.assertIsNotNone(saved)
+            loaded = checkpoints.load_checkpoint(str(ckpt_dir), str(vid))
+            self.assertIsNotNone(loaded)
+            assert loaded is not None
+            self.assertEqual(loaded["completed_stages"], ["audio", "scene"])
+
+            # Modifying the video file changes its fingerprint and invalidates stale checkpoint
+            vid.write_bytes(b"modified-video-bytes-longer")
+            self.assertIsNone(checkpoints.load_checkpoint(str(ckpt_dir), str(vid)))
+
+            checkpoints.save_checkpoint(str(ckpt_dir), str(vid), {"completed_stages": ["audio"]})
+            self.assertTrue(checkpoints.clear_checkpoint(str(ckpt_dir), str(vid)))
+            self.assertIsNone(checkpoints.load_checkpoint(str(ckpt_dir), str(vid)))
+
+    def test_smart_whisper_windows_and_sliced_transcription(self):
+        from types import SimpleNamespace
+
+        # Short video (<10 min) -> returns None (transcribe in full)
+        self.assertIsNone(whisper_detect.compute_smart_whisper_windows([{"timestamp_ms": 10000}], 300.0))
+
+        # 1-hour VOD with 2 sparse fight bursts -> merges into 2 small windows
+        cands = [
+            {"timestamp_ms": 600_000},   # 10:00
+            {"timestamp_ms": 612_000},   # 10:12 (merges with 10:00)
+            {"timestamp_ms": 2_400_000}, # 40:00
+        ]
+        wins = whisper_detect.compute_smart_whisper_windows(cands, 3600.0)
+        self.assertIsNotNone(wins)
+        assert wins is not None
+        self.assertEqual(len(wins), 2)
+        self.assertAlmostEqual(wins[0][0], 575.0)
+        self.assertAlmostEqual(wins[0][1], 637.0)
+        self.assertAlmostEqual(wins[1][0], 2375.0)
+        self.assertAlmostEqual(wins[1][1], 2425.0)
+
+        # Verify _run_segments only transcribes those active windows and offsets timestamps accurately
+        sr = 16000
+        audio_arr = np.zeros(1200 * sr, dtype=np.float32)  # 20 min
+        active = [(100.0, 120.0), (900.0, 915.0)]
+        transcribed_secs: list[float] = []
+
+        class _FakeModel:
+            def transcribe(self, chunk, **kwargs):
+                transcribed_secs.append(len(chunk) / float(sr))
+                seg = SimpleNamespace(start=3.0, end=5.0, text="nice clutch", words=[])
+                return iter([seg]), SimpleNamespace(language="en")
+
+        _, segs, _, _ = whisper_detect._run_segments(
+            _FakeModel(), "GPU CUDA", audio_arr, 1200.0, None, True, None, None, active_windows_s=active
+        )
+        self.assertEqual(len(transcribed_secs), 2)
+        self.assertAlmostEqual(sum(transcribed_secs), 35.0)  # 35s instead of 1200s!
+        self.assertAlmostEqual(segs[0]["start"], 103.0)
+        self.assertAlmostEqual(segs[1]["start"], 903.0)
+
+    def test_scene_ffmpeg_cmd_uses_nokey_and_scale_cuda_on_long_vods(self):
+        short_cmd = scene._build_scene_ffmpeg_cmd("clip.mp4", 0.28, "cuda", True, duration_s=120.0)
+        self.assertNotIn("-skip_frame", short_cmd)
+        self.assertIn("scale_cuda=320:-1", " ".join(short_cmd))
+        self.assertIn("fps=2,", " ".join(short_cmd))
+
+        long_cmd = scene._build_scene_ffmpeg_cmd("vod.mp4", 0.28, "cuda", True, duration_s=3600.0)
+        self.assertIn("-skip_frame", long_cmd)
+        self.assertIn("nokey", long_cmd)
+        self.assertIn("scale_cuda=320:-1", " ".join(long_cmd))
+
+    def test_gpu_gate_sticky_wave_drains_same_owner_before_handoff(self):
+        import threading
+        import time
+
+        gpu_gate._ACTIVE_JOBS = 0
+        gpu_gate._GPU_BUSY = False
+        gpu_gate._LAST_GPU_OWNER = None
+        gpu_gate._CONSECUTIVE_GRANTS = 0
+        gpu_gate._WAITERS = {"whisper": 0, "ollama": 0}
+
+        order: list[str] = []
+        w1_entered = threading.Event()
+        w1_release = threading.Event()
+
+        def _w1():
+            with gpu_gate.acquire_gpu_stage("whisper"):
+                order.append("w1")
+                w1_entered.set()
+                w1_release.wait(timeout=3.0)
+
+        def _ollama_waiter():
+            with gpu_gate.acquire_gpu_stage("ollama"):
+                order.append("ollama")
+
+        def _w2():
+            with gpu_gate.acquire_gpu_stage("whisper"):
+                order.append("w2")
+
+        with (
+            patch.object(whisper_detect, "unload_whisper_model", return_value=True),
+            patch.object(llm_scorer, "unload_ollama_model", return_value=[]),
+        ):
+            t_w1 = threading.Thread(target=_w1, daemon=True)
+            t_w1.start()
+            self.assertTrue(w1_entered.wait(timeout=2.0))
+
+            # Queue ollama FIRST, then whisper-2 SECOND while whisper-1 still holds GPU.
+            t_ol = threading.Thread(target=_ollama_waiter, daemon=True)
+            t_ol.start()
+            time.sleep(0.08)
+            t_w2 = threading.Thread(target=_w2, daemon=True)
+            t_w2.start()
+            time.sleep(0.08)
+
+            w1_release.set()
+            t_w1.join(timeout=2.0)
+            t_w2.join(timeout=2.0)
+            t_ol.join(timeout=2.0)
+
+        # Sticky wave: w2 runs BEFORE ollama so Whisper stays hot and only evicts once!
+        self.assertEqual(order, ["w1", "w2", "ollama"])
+
+    def test_llm_scorer_batches_multiple_clips_and_falls_back_for_missing(self):
+        import json
+
+        clips = [
+            {"start_time_ms": 1000, "end_time_ms": 12000, "duration_ms": 11000, "mood_scores": {"skill": 60, "funny": 60, "montage": 60, "viral": 60}, "transcript": "Clip zero"},
+            {"start_time_ms": 20000, "end_time_ms": 32000, "duration_ms": 12000, "mood_scores": {"skill": 60, "funny": 60, "montage": 60, "viral": 60}, "transcript": "Clip one"},
+            {"start_time_ms": 40000, "end_time_ms": 52000, "duration_ms": 12000, "mood_scores": {"skill": 60, "funny": 60, "montage": 60, "viral": 60}, "transcript": "Clip two"},
+        ]
+        # Batch returns index 0 and 1, deliberately omitting index 2 to verify fallback!
+        batch_map = {
+            0: {"title": "Batch Clip Zero", "skill": 80, "funny": 70, "montage": 75, "viral": 85, "format_recommendation": "standalone"},
+            1: {"title": "Batch Clip One", "skill": 70, "funny": 75, "montage": 70, "viral": 72, "format_recommendation": "compilation"},
+        }
+        fallback_two = {"title": "Fallback Clip Two", "skill": 90, "funny": 85, "montage": 88, "viral": 95, "format_recommendation": "standalone"}
+
+        with (
+            patch.object(llm_scorer, "_check_ollama_model", return_value="qwen3:8b"),
+            patch.object(llm_scorer, "_score_batch_clips_ollama", return_value=(batch_map, "BATCH_PROMPT", json.dumps(batch_map))) as mock_batch,
+            patch.object(llm_scorer, "_score_single_clip_ollama", return_value=(fallback_two, "SINGLE_PROMPT", json.dumps(fallback_two))) as mock_single,
+            patch.object(llm_scorer, "unload_ollama_model", return_value=["qwen3:8b"]),
+        ):
+            scored, used = llm_scorer.score_clips_with_ollama(clips, game_id="pubg", batch_size=4)
+
+        self.assertTrue(used)
+        mock_batch.assert_called_once()
+        mock_single.assert_called_once()  # Only clip index 2 fell back!
+        titles = {c["title"] for c in scored}
+        self.assertEqual(titles, {"Batch Clip Zero", "Batch Clip One", "Fallback Clip Two"})
+
+    def test_composite_resumes_from_scored_checkpoint_without_rerunning_stages(self):
+        import asyncio
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vid = Path(tmp) / "resume_test.mp4"
+            ckpt_dir = Path(tmp) / "ckpts"
+            vid.write_bytes(b"stub-video")
+            checkpoints.save_checkpoint(str(ckpt_dir), str(vid), {
+                "duration_ms": 60000,
+                "completed_stages": ["audio", "scene", "whisper", "scored"],
+                "has_audio": True,
+                "device": "GPU CUDA",
+                "skill_name": "Default Gaming",
+                "ollama_model": "qwen3:8b",
+                "used_llm": True,
+                "scored_clips": [{
+                    "start_time_ms": 1000,
+                    "end_time_ms": 11000,
+                    "timestamp_ms": 5000,
+                    "duration_ms": 10000,
+                    "title": "Checkpointed Clutch",
+                    "composite_score": 88.0,
+                    "confidence": 0.9,
+                }],
+            })
+
+            with (
+                patch.object(whisper_detect, "transcribe_video", side_effect=AssertionError("Should not re-run Whisper")),
+                patch.object(llm_scorer, "score_clips_with_ollama", side_effect=AssertionError("Should not re-run Ollama")),
+                patch.object(gpu_gate, "exit_detection_job", return_value=0),
+            ):
+                res = asyncio.run(composite.run_detection(
+                    video_path=str(vid),
+                    ollama_url="http://localhost:11434",
+                    checkpoint_dir=str(ckpt_dir),
+                ))
+
+            self.assertTrue(res["resumed_from_checkpoint"])
+            self.assertEqual(res["candidates"][0]["title"], "Checkpointed Clutch")
+            # Checkpoint is cleaned up after successful completion
+            self.assertIsNone(checkpoints.load_checkpoint(str(ckpt_dir), str(vid)))
 
 
 if __name__ == "__main__":

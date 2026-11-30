@@ -393,6 +393,26 @@ def main() -> None:
             time.sleep(1.0)
             record("Settings / Unload AI Models button works", True, "Clicked without error")
 
+            # Test Smart Whisper & Auto-Pause While Gaming switches persist across route navigation
+            sw_switch = page.locator("[aria-label='Smart Whisper for Long VODs']").first
+            ap_switch = page.locator("[aria-label='Auto-Pause Queue While Gaming']").first
+            sw_before = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_clipper_config').then(c => c.smart_whisper)")
+            ap_before = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_clipper_config').then(c => c.auto_pause_while_gaming)")
+            sw_switch.click()
+            time.sleep(0.25)
+            ap_switch.click()
+            time.sleep(0.25)
+            page.locator("nav a", has_text="Dashboard").first.click()
+            time.sleep(0.25)
+            page.locator("nav a", has_text="Settings").first.click()
+            time.sleep(0.4)
+            cfg_toggled = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_clipper_config')") or {}
+            toggles_ok = (cfg_toggled.get("smart_whisper") != sw_before) and (cfg_toggled.get("auto_pause_while_gaming") != ap_before)
+            record("Settings / Smart Whisper & Auto-Pause toggles persist", toggles_ok, f"smart_whisper={cfg_toggled.get('smart_whisper')}, auto_pause={cfg_toggled.get('auto_pause_while_gaming')}")
+            # Restore defaults (smart_whisper=true, auto_pause_while_gaming=false)
+            page.evaluate("() => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'smart_whisper', value: 'true' })")
+            page.evaluate("() => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'auto_pause_while_gaming', value: 'false' })")
+
             # 5. Recursive Multi-Game Watch Folder Scan + Parallel Processing + Clip Pipeline!
             with tempfile.TemporaryDirectory(prefix="gp_full_e2e_") as tmp:
                 ffmpeg_exe = app_dir / "ffmpeg.exe"
@@ -413,6 +433,72 @@ def main() -> None:
                 proc_txt = page.locator("main").inner_text()
                 watch_found_ok = ("arc-raiders" in proc_txt and "league" in proc_txt and "2 found" in proc_txt)
                 record("Processing / Recursive multi-game Watch Folder scan", watch_found_ok, f"found_arc={'arc-raiders' in proc_txt}, found_league={'league' in proc_txt}")
+
+                # Test Processing Queue Pause / Resume toggle & banner
+                page.get_by_role("button", name="Pause Queue", exact=True).click()
+                time.sleep(0.4)
+                paused_st = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_queue_control_status')") or {}
+                paused_banner = "Processing queue is paused" in page.locator("main").inner_text()
+                page.get_by_role("button", name="Resume Queue", exact=True).click()
+                time.sleep(0.4)
+                resumed_st = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_queue_control_status')") or {}
+                record("Processing / Pause & Resume Queue control", bool(paused_st.get("paused") and paused_banner and not resumed_st.get("paused")), f"paused={paused_st.get('paused')}, banner={paused_banner}, resumed={not resumed_st.get('paused')}")
+
+                # Verify batch queue reports shortest-first ordering
+                sjf_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('process_batch_videos', { videoPaths: [], maxConcurrency: 2, skillId: 'default-gaming' })") or {}
+                record("Processing / Batch queue uses Shortest-Job-First ordering", sjf_res.get("ordered") == "shortest_first", f"res={sjf_res}")
+
+                # Test Durable Stage Checkpoint Resumability (skips audio/scene/whisper/ollama on retry!)
+                import hashlib
+                ckpt_vid = Path(tmp) / "ckpt_resume_clip.mp4"
+                make_synthetic_dual_track_video(ffmpeg_exe, ckpt_vid, duration_each=3)
+                st_info = ckpt_vid.resolve().stat()
+                fp = hashlib.sha256(f"{str(ckpt_vid.resolve()).lower()}|{st_info.st_size}|{st_info.st_mtime_ns}".encode("utf-8")).hexdigest()[:24]
+                ckpt_dir = Path(os.environ.get("APPDATA", "")) / "com.gamepilot.app" / "checkpoints"
+                ckpt_dir.mkdir(parents=True, exist_ok=True)
+                ckpt_file = ckpt_dir / f"{fp}.json"
+                ckpt_file.write_text(json.dumps({
+                    "version": 1,
+                    "fingerprint": fp,
+                    "video_path": str(ckpt_vid),
+                    "duration_ms": 6000,
+                    "completed_stages": ["audio", "scene", "whisper", "scored"],
+                    "has_audio": True,
+                    "device": "GPU CUDA",
+                    "skill_name": "Default Gaming",
+                    "ollama_model": "qwen3:8b",
+                    "used_llm": True,
+                    "scored_clips": [{
+                        "start_time_ms": 500,
+                        "end_time_ms": 5500,
+                        "timestamp_ms": 2500,
+                        "duration_ms": 5000,
+                        "title": "Checkpointed E2E Highlight",
+                        "label": "Checkpointed E2E Highlight",
+                        "composite_score": 85.0,
+                        "confidence": 0.9,
+                        "mood_scores": {"skill": 85, "funny": 70, "montage": 80, "viral": 82},
+                        "format_recommendation": "standalone",
+                        "signals": [{"timestamp_ms": 2500, "signal_type": "audio_peak", "confidence": 0.9, "label": "Audio peak"}],
+                        "transcript": "Checkpointed play",
+                        "transcript_segments": [{"start": 1.0, "end": 4.0, "text": "Checkpointed play"}],
+                    }],
+                }), encoding="utf-8")
+                ckpt_t0 = time.time()
+                ckpt_res = page.evaluate(
+                    "(vp) => window.__TAURI_INTERNALS__.invoke('process_video_file', { videoPath: vp, gameId: null, skillId: 'default-gaming' })",
+                    str(ckpt_vid),
+                )
+                ckpt_elapsed = time.time() - ckpt_t0
+                resumed_flag = bool(((ckpt_res or {}).get("result") or {}).get("resumed_from_checkpoint"))
+                ckpt_cleaned = not ckpt_file.exists()
+                record(
+                    "Processing / Durable Checkpoint resumes & skips completed stages",
+                    resumed_flag and ckpt_cleaned and ckpt_elapsed < 20.0,
+                    f"resumed={resumed_flag}, cleaned={ckpt_cleaned}, elapsed={ckpt_elapsed:.1f}s",
+                )
+                if ckpt_res and ckpt_res.get("job_id"):
+                    page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('delete_processing_job', { jobId: jid })", ckpt_res.get("job_id"))
 
                 # Process either real video OR the synthetic multi-game watch folder video
                 if real_video and real_video.exists():

@@ -22,36 +22,69 @@ def _fmt_time(seconds: float) -> str:
     return f"{mins:02d}:{rem:02d}"
 
 
-def _candidate_hwaccels() -> list[tuple[Optional[str], str]]:
-    backends: list[tuple[Optional[str], str]] = []
+def _candidate_hwaccels() -> list[tuple[Optional[str], bool, str]]:
+    backends: list[tuple[Optional[str], bool, str]] = []
     if has_nvidia_gpu():
-        backends.append(("cuda", "GPU NVDEC"))
+        backends.append(("cuda", True, "GPU NVDEC"))
+        backends.append(("cuda", False, "GPU NVDEC"))
     if sys.platform == "win32":
-        backends.append(("d3d11va", "GPU D3D11VA"))
-    backends.append((None, "CPU"))
+        backends.append(("d3d11va", False, "GPU D3D11VA"))
+    backends.append((None, False, "CPU"))
     return backends
+
+
+def _build_scene_ffmpeg_cmd(
+    video_path: str,
+    scene_thresh: float,
+    hwaccel: Optional[str],
+    use_scale_cuda: bool,
+    duration_s: float,
+) -> list[str]:
+    """Build FFmpeg command with keyframe-skipping on long VODs (>=10m) and optional GPU scale_cuda."""
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner"]
+    is_long_vod = duration_s >= 600.0
+    if hwaccel:
+        cmd.extend(["-hwaccel", hwaccel])
+        if hwaccel == "cuda" and use_scale_cuda:
+            cmd.extend(["-hwaccel_output_format", "cuda"])
+    if is_long_vod:
+        cmd.extend(["-skip_frame", "nokey"])
+
+    if hwaccel == "cuda" and use_scale_cuda:
+        vf = (
+            f"scale_cuda=320:-1,hwdownload,format=nv12,select='gt(scene,{scene_thresh:.3f})',showinfo"
+            if is_long_vod
+            else f"fps=2,scale_cuda=320:-1,hwdownload,format=nv12,select='gt(scene,{scene_thresh:.3f})',showinfo"
+        )
+    else:
+        vf = (
+            f"scale=320:-1,select='gt(scene,{scene_thresh:.3f})',showinfo"
+            if is_long_vod
+            else f"fps=2,scale=320:-1,select='gt(scene,{scene_thresh:.3f})',showinfo"
+        )
+
+    cmd.extend([
+        "-i", video_path,
+        "-an",
+        "-vf", vf,
+        "-f", "null", "-",
+        "-progress", "pipe:1",
+        "-nostats",
+    ])
+    return cmd
 
 
 def _run_ffmpeg_scene_scan(
     video_path: str,
     scene_thresh: float,
     hwaccel: Optional[str],
+    use_scale_cuda: bool,
     backend_label: str,
     duration_s: float,
     progress_cb: Optional[Callable[[float, str, int, str], None]],
     cancel_event: Optional[threading.Event],
 ) -> list[dict]:
-    cmd = ["ffmpeg", "-nostdin", "-hide_banner"]
-    if hwaccel:
-        cmd.extend(["-hwaccel", hwaccel])
-    cmd.extend([
-        "-i", video_path,
-        "-an",
-        "-vf", f"fps=2,scale=320:-1,select='gt(scene,{scene_thresh:.3f})',showinfo",
-        "-f", "null", "-",
-        "-progress", "pipe:1",
-        "-nostats",
-    ])
+    cmd = _build_scene_ffmpeg_cmd(video_path, scene_thresh, hwaccel, use_scale_cuda, duration_s)
 
     proc = subprocess.Popen(
         cmd,
@@ -143,7 +176,7 @@ def detect_scene_changes(
     scene_thresh = max(0.05, min(0.95, threshold / 100.0 if threshold > 1.0 else threshold))
 
     last_err: Optional[Exception] = None
-    for hwaccel, backend_label in _candidate_hwaccels():
+    for hwaccel, use_scale_cuda, backend_label in _candidate_hwaccels():
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Cancelled by user")
         try:
@@ -153,6 +186,7 @@ def detect_scene_changes(
                 video_path=video_path,
                 scene_thresh=scene_thresh,
                 hwaccel=hwaccel,
+                use_scale_cuda=use_scale_cuda,
                 backend_label=backend_label,
                 duration_s=duration_s,
                 progress_cb=progress_cb,

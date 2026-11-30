@@ -136,6 +136,48 @@ def _load_pcm16_wav_mono(wav_path: Path) -> np.ndarray:
     return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
 
 
+def compute_smart_whisper_windows(
+    raw_candidates: list[dict],
+    duration_s: float,
+    min_vod_duration_s: float = 600.0,
+    pad_s: float = 25.0,
+    merge_gap_s: float = 15.0,
+    max_coverage_ratio: float = 0.75,
+) -> Optional[list[tuple[float, float]]]:
+    """Compute merged active (start_s, end_s) windows around audio/scene activity on long VODs.
+
+    Returns None when full transcription should run instead (short videos <10m, no candidates,
+    or when active windows already cover >=75% of the recording).
+    """
+    if duration_s < min_vod_duration_s or not raw_candidates:
+        return None
+
+    intervals: list[tuple[float, float]] = []
+    for c in raw_candidates:
+        ts_ms = c.get("timestamp_ms")
+        if ts_ms is None:
+            continue
+        t = float(ts_ms) / 1000.0
+        intervals.append((max(0.0, t - pad_s), min(duration_s, t + pad_s)))
+
+    if not intervals:
+        return None
+
+    intervals.sort(key=lambda pair: pair[0])
+    merged: list[tuple[float, float]] = [intervals[0]]
+    for s, e in intervals[1:]:
+        prev_s, prev_e = merged[-1]
+        if s <= prev_e + merge_gap_s:
+            merged[-1] = (prev_s, max(prev_e, e))
+        else:
+            merged.append((s, e))
+
+    covered_s = sum(e - s for s, e in merged)
+    if covered_s <= 0.0 or (covered_s / duration_s) >= max_coverage_ratio:
+        return None
+    return merged
+
+
 async def transcribe_video(
     video_path: str,
     language: Optional[str] = None,
@@ -145,6 +187,7 @@ async def transcribe_video(
     progress_cb: Optional[Callable[[float, str, int, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     ollama_url: Optional[str] = None,
+    active_windows_s: Optional[list[tuple[float, float]]] = None,
 ) -> dict:
     """Transcribe video audio using faster-whisper, returning word-level timestamps."""
     return await asyncio.to_thread(
@@ -157,6 +200,7 @@ async def transcribe_video(
         progress_cb,
         cancel_event,
         ollama_url,
+        active_windows_s,
     )
 
 
@@ -169,13 +213,37 @@ def _run_segments(
     word_timestamps: bool,
     progress_cb: Optional[Callable[[float, str, int, str], None]],
     cancel_event: Optional[threading.Event],
+    active_windows_s: Optional[list[tuple[float, float]]] = None,
 ) -> tuple[list[str], list[dict], list[dict], str]:
-    """Transcribe audio in 3-minute chunks for low peak RAM, smooth progress, and <2s cancel."""
+    """Transcribe audio in <=3-minute chunks (or active smart-whisper windows) with <2s cancel."""
     sample_rate = 16000
     chunk_secs = 180
     chunk_samples = chunk_secs * sample_rate
     total_samples = len(audio)
     effective_total_s = total_duration_s if total_duration_s > 0 else (total_samples / float(sample_rate))
+
+    # Build slice plan: either candidate-guided Smart Whisper windows or full-file 180s chunks
+    slices: list[tuple[int, int]] = []
+    smart_mode = bool(active_windows_s)
+    if active_windows_s:
+        for win_s, win_e in active_windows_s:
+            s_idx = max(0, min(total_samples, int(round(win_s * sample_rate))))
+            e_idx = max(s_idx, min(total_samples, int(round(win_e * sample_rate))))
+            cur = s_idx
+            while cur < e_idx:
+                nxt = min(e_idx, cur + chunk_samples)
+                if nxt > cur:
+                    slices.append((cur, nxt))
+                cur = nxt
+    else:
+        cur = 0
+        while cur < total_samples:
+            nxt = min(total_samples, cur + chunk_samples)
+            slices.append((cur, nxt))
+            cur = nxt
+
+    total_work_samples = max(1, sum(e - s for s, e in slices))
+    done_work_samples = 0
 
     full_text_parts: list[str] = []
     segments_out: list[dict] = []
@@ -183,20 +251,28 @@ def _run_segments(
     reaction_count = 0
     detected_lang = language or "en"
 
+    mode_prefix = "Smart Whisper" if smart_mode else "Transcribing speech"
     if progress_cb:
-        progress_cb(
-            0.20,
-            f"Transcribing speech ({device_label}): 00:00 / {_fmt_time(effective_total_s)}",
-            0,
-            device_label,
-        )
+        if smart_mode:
+            covered_s = total_work_samples / float(sample_rate)
+            progress_cb(
+                0.20,
+                f"{mode_prefix} ({device_label}): {len(slices)} active windows ({_fmt_time(covered_s)} of {_fmt_time(effective_total_s)})",
+                0,
+                device_label,
+            )
+        else:
+            progress_cb(
+                0.20,
+                f"{mode_prefix} ({device_label}): 00:00 / {_fmt_time(effective_total_s)}",
+                0,
+                device_label,
+            )
 
-    offset_sample = 0
-    while offset_sample < total_samples:
+    for slice_idx, (offset_sample, end_sample) in enumerate(slices):
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("Cancelled by user")
 
-        end_sample = min(total_samples, offset_sample + chunk_samples)
         chunk_audio = audio[offset_sample:end_sample]
         offset_s = offset_sample / float(sample_rate)
 
@@ -208,7 +284,7 @@ def _run_segments(
             word_timestamps=word_timestamps,
             vad_filter=True,
         )
-        if offset_sample == 0 and getattr(info, "language", None):
+        if slice_idx == 0 and getattr(info, "language", None):
             detected_lang = info.language
 
         for segment in segments_iter:
@@ -261,25 +337,25 @@ def _run_segments(
                     })
 
             if progress_cb and effective_total_s > 0:
-                seg_frac = min(0.99, seg_end / effective_total_s)
-                progress_cb(
-                    0.20 + seg_frac * 0.80,
-                    f"Transcribing speech ({device_label}): {_fmt_time(seg_end)} / {_fmt_time(effective_total_s)}",
-                    reaction_count,
-                    device_label,
+                seg_samples_in_chunk = max(0.0, float(segment.end) * sample_rate)
+                seg_frac = min(0.99, (done_work_samples + seg_samples_in_chunk) / float(total_work_samples))
+                detail = (
+                    f"{mode_prefix} ({device_label}): window {slice_idx + 1}/{len(slices)} ({_fmt_time(seg_end)} / {_fmt_time(effective_total_s)})"
+                    if smart_mode
+                    else f"{mode_prefix} ({device_label}): {_fmt_time(seg_end)} / {_fmt_time(effective_total_s)}"
                 )
+                progress_cb(0.20 + seg_frac * 0.80, detail, reaction_count, device_label)
 
-        # Update progress even on silent chunks where VAD filtered everything
+        done_work_samples += (end_sample - offset_sample)
         chunk_end_s = end_sample / float(sample_rate)
         if progress_cb and effective_total_s > 0:
-            chunk_frac = min(0.99, chunk_end_s / effective_total_s)
-            progress_cb(
-                0.20 + chunk_frac * 0.80,
-                f"Transcribing speech ({device_label}): {_fmt_time(chunk_end_s)} / {_fmt_time(effective_total_s)}",
-                reaction_count,
-                device_label,
+            chunk_frac = min(0.99, done_work_samples / float(total_work_samples))
+            detail = (
+                f"{mode_prefix} ({device_label}): window {slice_idx + 1}/{len(slices)} ({_fmt_time(chunk_end_s)} / {_fmt_time(effective_total_s)})"
+                if smart_mode
+                else f"{mode_prefix} ({device_label}): {_fmt_time(chunk_end_s)} / {_fmt_time(effective_total_s)}"
             )
-        offset_sample = end_sample
+            progress_cb(0.20 + chunk_frac * 0.80, detail, reaction_count, device_label)
 
     if progress_cb:
         progress_cb(1.0, f"Transcription complete ({device_label})", reaction_count, device_label)
@@ -296,6 +372,7 @@ def _transcribe_sync(
     progress_cb: Optional[Callable[[float, str, int, str], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     ollama_url: Optional[str] = None,
+    active_windows_s: Optional[list[tuple[float, float]]] = None,
 ) -> dict:
     from .gpu_gate import acquire_gpu_stage
 
@@ -324,14 +401,14 @@ def _transcribe_sync(
 
             try:
                 full_text_parts, segments_out, words_out, lang = _run_segments(
-                    model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event
+                    model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event, active_windows_s
                 )
             except RuntimeError as exc:
                 err_lower = str(exc).lower()
                 if any(tok in err_lower for tok in ("cublas", "cudnn", "cuda", "out of memory")):
                     model, device_label = _get_model(force_cpu=True, progress_cb=progress_cb, cancel_event=cancel_event)
                     full_text_parts, segments_out, words_out, lang = _run_segments(
-                        model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event
+                        model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event, active_windows_s
                     )
                 else:
                     raise
@@ -342,6 +419,7 @@ def _transcribe_sync(
             "words": words_out,
             "language": lang,
             "device": device_label,
+            "smart_whisper_used": bool(active_windows_s),
         }
     finally:
         if owned_wav:

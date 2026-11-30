@@ -56,6 +56,8 @@ class DetectRequest(BaseModel):
     feedback_context: Optional[dict] = None
     skill_name: Optional[str] = None
     skill_prompt: Optional[str] = None
+    checkpoint_dir: Optional[str] = None
+    smart_whisper: bool = True
 
 
 class DetectResponse(BaseModel):
@@ -162,6 +164,8 @@ async def detect(req: DetectRequest):
         feedback_context=req.feedback_context,
         skill_name=req.skill_name,
         skill_prompt=req.skill_prompt,
+        checkpoint_dir=req.checkpoint_dir,
+        smart_whisper=req.smart_whisper,
     )
     result["processing_time_s"] = round(time.time() - t0, 3)
     return DetectResponse(**result)
@@ -243,6 +247,8 @@ async def detect_start(req: DetectRequest):
                 skill_prompt=req.skill_prompt,
                 progress_cb=_progress_cb,
                 cancel_event=cancel_event,
+                checkpoint_dir=req.checkpoint_dir,
+                smart_whisper=req.smart_whisper,
             )
             result["processing_time_s"] = round(time.time() - started_at, 3)
             with _DETECT_TASKS_LOCK:

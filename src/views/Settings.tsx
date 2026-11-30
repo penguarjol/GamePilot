@@ -83,6 +83,8 @@ export function Settings() {
   const [ollamaUrl, setOllamaUrl] = useState("http://localhost:11434");
   const [watchFolders, setWatchFolders] = useState<string[]>([]);
   const [parallelWorkers, setParallelWorkers] = useState<number>(2);
+  const [smartWhisper, setSmartWhisper] = useState<boolean>(true);
+  const [autoPauseWhileGaming, setAutoPauseWhileGaming] = useState<boolean>(false);
   const [postizUrl, setPostizUrl] = useState("https://api.postiz.com");
   const [postizApiKey, setPostizApiKey] = useState("");
   const [giphyApiKey, setGiphyApiKey] = useState("");
@@ -126,6 +128,8 @@ export function Settings() {
         loadSkills();
       }
       if (typeof cfg.parallel_workers === "number") setParallelWorkers(cfg.parallel_workers);
+      if (typeof cfg.smart_whisper === "boolean") setSmartWhisper(cfg.smart_whisper);
+      if (typeof cfg.auto_pause_while_gaming === "boolean") setAutoPauseWhileGaming(cfg.auto_pause_while_gaming);
       if (Array.isArray(cfg.watch_folders)) {
         const normalized = (cfg.watch_folders as unknown[])
           .map(f => typeof f === "string" ? f : (typeof f === "object" && f !== null && "path" in f ? String((f as { path: unknown }).path) : ""))
@@ -414,6 +418,50 @@ export function Settings() {
             ) : (
               <p className="text-xs text-muted-foreground italic">No watch folders configured yet.</p>
             )}
+          </div>
+
+          <Separator />
+
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-medium">Smart Whisper for Long VODs (&gt;10 min)</p>
+                <p className="text-xs text-muted-foreground">
+                  Transcribe ±25s windows around audio/scene activity on long recordings instead of silent stretches (5x–8x faster on 1–2h VODs). Short clips always transcribe in full.
+                </p>
+              </div>
+              <Switch
+                aria-label="Smart Whisper for Long VODs"
+                checked={smartWhisper}
+                onCheckedChange={async (checked) => {
+                  setSmartWhisper(checked);
+                  try {
+                    await invoke("set_clipper_config", { key: "smart_whisper", value: String(checked) });
+                    toast.success(`Smart Whisper ${checked ? "enabled" : "disabled"}`);
+                  } catch {}
+                }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-medium">Auto-Pause Queue While Gaming</p>
+                <p className="text-xs text-muted-foreground">
+                  Automatically hold queued batch recordings while a game is running so GPU/CPU stays free for FPS. Resumes automatically when your match ends.
+                </p>
+              </div>
+              <Switch
+                aria-label="Auto-Pause Queue While Gaming"
+                checked={autoPauseWhileGaming}
+                onCheckedChange={async (checked) => {
+                  setAutoPauseWhileGaming(checked);
+                  try {
+                    await invoke("set_clipper_config", { key: "auto_pause_while_gaming", value: String(checked) });
+                    toast.success(`Auto-pause while gaming ${checked ? "enabled" : "disabled"}`);
+                  } catch {}
+                }}
+              />
+            </div>
           </div>
 
           <Separator />

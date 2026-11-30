@@ -64,6 +64,7 @@ def build():
         "runtime",
         "detection",
         "detection.audio",
+        "detection.checkpoints",
         "detection.clustering",
         "detection.cuda_runtime",
         "detection.gpu_gate",

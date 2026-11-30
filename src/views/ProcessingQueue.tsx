@@ -82,6 +82,7 @@ export function ProcessingQueue() {
   const navigate = useNavigate();
   const [jobs, setJobs] = useState<Job[]>([]);
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [pickingFile, setPickingFile] = useState(false);
 
   const loadJobs = useCallback(async () => {
     try {
@@ -162,17 +163,21 @@ export function ProcessingQueue() {
   }, [activeJobs.length]);
 
   const processFile = async () => {
+    if (pickingFile) return;
+    setPickingFile(true);
     try {
       const file = await open({ multiple: false, filters: [{ name: "Video", extensions: ["mp4", "mkv", "mov", "avi", "webm"] }] });
+      setPickingFile(false);
       if (!file) return;
       const name = typeof file === "string" ? file.split(/[/\\]/).pop() : String(file);
       toast.info(`Processing: ${name}`);
       const promise = invoke<Record<string, unknown>>("process_video_file", { videoPath: file, gameId: null });
       setTimeout(() => { loadJobs(); }, 250);
       const result = await promise;
-      toast.success(`Done. Found ${result.candidates ?? 0} clip candidates.`);
+      toast.success(`Done. Found ${result.candidates ?? 0} highlight clips.`);
       loadJobs();
     } catch (e) {
+      setPickingFile(false);
       toast.error(`Failed: ${e}`);
       loadJobs();
     }

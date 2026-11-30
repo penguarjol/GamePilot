@@ -2,8 +2,92 @@
 
 import asyncio
 import subprocess
+import sys
+import threading
 from pathlib import Path
 from typing import Optional
+
+_WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def extract_preview_clip_h264(
+    video_path: str,
+    start_ms: int,
+    end_ms: int,
+    output_path: str,
+    cancel_event: Optional[threading.Event] = None,
+) -> dict:
+    """Fast-extract a browser-playable H.264 MP4 clip (GPU NVENC with libx264 fallback)."""
+    from detection.cuda_runtime import has_nvidia_gpu
+
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    start_s = max(0.0, start_ms / 1000.0)
+    duration_s = max(1.0, (end_ms - start_ms) / 1000.0)
+
+    encoders: list[list[str]] = []
+    if has_nvidia_gpu():
+        encoders.append(["-c:v", "h264_nvenc", "-preset", "p1", "-cq", "24"])
+    encoders.append(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "24"])
+
+    last_err: Optional[Exception] = None
+    for enc_args in encoders:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled by user")
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+            "-ss", f"{start_s:.3f}",
+            "-i", video_path,
+            "-t", f"{duration_s:.3f}",
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "160k",
+            "-movflags", "+faststart",
+            str(dst),
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=_WIN_NO_WINDOW,
+        )
+        stderr_chunks: list[str] = []
+
+        def _drain_stderr():
+            if proc.stderr is not None:
+                stderr_chunks.append(proc.stderr.read())
+
+        err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+        err_thread.start()
+        try:
+            while proc.poll() is None:
+                if cancel_event and cancel_event.is_set():
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    dst.unlink(missing_ok=True)
+                    raise InterruptedError("Cancelled by user")
+                try:
+                    proc.wait(timeout=0.25)
+                except subprocess.TimeoutExpired:
+                    pass
+            err_thread.join(timeout=2)
+            stderr_out = "".join(stderr_chunks)
+            if proc.returncode == 0 and dst.exists() and dst.stat().st_size > 1000:
+                return {
+                    "output_path": str(dst),
+                    "duration_ms": int(duration_s * 1000),
+                    "format": "mp4",
+                }
+            last_err = RuntimeError(f"ffmpeg ({enc_args[1]}) rc={proc.returncode}: {stderr_out[-300:]}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    raise RuntimeError(f"Failed to extract H.264 preview clip: {last_err}")
 
 
 async def extract_clip(

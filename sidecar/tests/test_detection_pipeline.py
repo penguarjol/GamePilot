@@ -14,7 +14,7 @@ SIDECAR_DIR = Path(__file__).resolve().parents[1]
 if str(SIDECAR_DIR) not in sys.path:
     sys.path.insert(0, str(SIDECAR_DIR))
 
-from detection import audio, cuda_runtime, scene
+from detection import audio, clustering, cuda_runtime, llm_scorer, scene
 
 
 class DetectionPipelineTests(unittest.TestCase):
@@ -72,6 +72,65 @@ class DetectionPipelineTests(unittest.TestCase):
                     self.assertEqual(cuda_runtime.register_cuda_runtime_dir(tmp_dir), tmp_dir)
             else:
                 self.assertEqual(cuda_runtime.register_cuda_runtime_dir(tmp_dir), tmp_dir)
+
+    def test_cluster_candidates_merges_overlapping_burst_and_drops_lone_scene_noise(self):
+        raw = [
+            # Lone loading-screen scene cut on a 30-min video -> should be dropped
+            {"timestamp_ms": 15000, "signal": "scene", "type": "scene_change", "label": "Scene change at 00:15", "confidence": 0.55},
+            # Real teamfight burst at 25:18 - 25:26 -> should merge into 1 clip
+            {"timestamp_ms": 1518000, "signal": "audio", "type": "audio_peak", "label": "Audio peak (-14.8 dB)", "confidence": 0.85},
+            {"timestamp_ms": 1520200, "signal": "audio", "type": "audio_peak", "label": "Audio peak (-2.1 dB)", "confidence": 1.0},
+            {"timestamp_ms": 1521000, "signal": "whisper", "type": "reaction", "label": "oh my god", "confidence": 0.9, "strong_reaction": True},
+            {"timestamp_ms": 1524300, "signal": "audio", "type": "audio_peak", "label": "Audio peak (-16.2 dB)", "confidence": 0.78},
+        ]
+        segments = [
+            {"start": 1517.0, "end": 1523.0, "text": "Oh my god! She's going in!"},
+            {"start": 1524.0, "end": 1528.0, "text": "We got the Shaco clone!"},
+        ]
+        clips = clustering.cluster_candidates(raw, transcript_segments=segments, duration_ms=1945000)
+        self.assertEqual(len(clips), 1)
+        c = clips[0]
+        self.assertIn("Oh my god!", c["transcript"])
+        self.assertEqual(len(c["signals"]), 4)
+        self.assertGreaterEqual(c["composite_score"], 60)
+        self.assertGreaterEqual(c["duration_ms"], 8000)
+        self.assertLessEqual(c["duration_ms"], 35000)
+
+    def test_llm_scorer_blends_ollama_scores_and_attaches_rationale(self):
+        clips = [{
+            "start_time_ms": 1512000,
+            "end_time_ms": 1530000,
+            "duration_ms": 18000,
+            "title": "Hype reaction at 25:20",
+            "label": "Hype reaction at 25:20",
+            "confidence": 0.88,
+            "composite_score": 78.0,
+            "mood_scores": {"skill": 70, "funny": 72, "montage": 68, "viral": 78},
+            "transcript": "Oh my god! We got the Shaco clone!",
+            "signal_summary": "3 audio peaks, loudest -2.1 dB",
+        }]
+        fake_llm = {
+            "title": "Jinx Teamfight & Shaco Clone Outplay",
+            "skill": 86,
+            "funny": 82,
+            "montage": 80,
+            "viral": 92,
+            "what_happened": "Player reacts loudly to a chaotic fight involving a Shaco clone.",
+            "why_scored": "Strong vocal energy and clear reaction.",
+            "mood_fit": {"skill": "Good fight", "funny": "Funny reaction", "montage": "High energy", "viral": "Great hook"},
+            "edit_suggestion": "Add bold captions and zoom on the reaction.",
+            "trending_fit": "TikTok / Shorts",
+        }
+        with (
+            patch.object(llm_scorer, "_check_ollama_model", return_value="qwen3:8b"),
+            patch.object(llm_scorer, "_score_single_clip_ollama", return_value=fake_llm),
+        ):
+            scored, used = llm_scorer.score_clips_with_ollama(clips, game_id="league")
+        self.assertTrue(used)
+        self.assertEqual(scored[0]["title"], "Jinx Teamfight & Shaco Clone Outplay")
+        self.assertGreaterEqual(scored[0]["composite_score"], 85)
+        self.assertIsNotNone(scored[0]["rationale"])
+        self.assertIn("Shaco clone", scored[0]["rationale"])
 
 
 if __name__ == "__main__":

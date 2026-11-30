@@ -31,10 +31,10 @@ struct AppState {
 static SIDECAR_STATE: std::sync::OnceLock<std::sync::Arc<clipper::sidecar::SidecarState>> =
     std::sync::OnceLock::new();
 
-static ACTIVE_DETECT_TASKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+static ACTIVE_DETECT_TASKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (String, String)>>> =
     std::sync::OnceLock::new();
 
-fn active_detect_tasks() -> &'static std::sync::Mutex<HashMap<String, String>> {
+fn active_detect_tasks() -> &'static std::sync::Mutex<HashMap<String, (String, String)>> {
     ACTIVE_DETECT_TASKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
 }
 
@@ -2058,6 +2058,39 @@ async fn process_video_file(
 ) -> Result<serde_json::Value, String> {
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing is starting up. Try again in a moment, or check Settings if the issue persists.")?;
 
+    // Prevent duplicate concurrent jobs for the exact same video file
+    {
+        if let Ok(map) = active_detect_tasks().lock() {
+            if map.values().any(|(_, vp)| vp.eq_ignore_ascii_case(&video_path)) {
+                return Err("This video is already being processed.".to_string());
+            }
+        }
+    }
+
+    let resolved_game_id = game_id
+        .filter(|g| !g.trim().is_empty())
+        .or_else(|| clipper::clips::infer_game_from_path(&video_path));
+
+    let ollama_url = {
+        let conn = state.db.conn()?;
+        conn.query_row(
+            "SELECT value FROM user_preferences WHERE key = 'ollama_url'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "http://localhost:11434".to_string())
+    };
+
+    let clip_output_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("clips");
+    let _ = std::fs::create_dir_all(&clip_output_dir);
+
     let job_id = uuid::Uuid::new_v4().to_string();
 
     {
@@ -2065,7 +2098,7 @@ async fn process_video_file(
         conn.execute(
             "INSERT INTO processing_jobs (id, source_video, game_id, status, progress, stage_detail, started_at) \
              VALUES (?1, ?2, ?3, 'detecting', 0.0, 'Starting highlight detection...', datetime('now'))",
-            rusqlite::params![job_id, video_path, game_id],
+            rusqlite::params![job_id, video_path, resolved_game_id],
         ).map_err(|e| format!("DB error: {}", e))?;
     }
 
@@ -2074,7 +2107,7 @@ async fn process_video_file(
         serde_json::json!({
             "id": &job_id,
             "source_video": &video_path,
-            "game_id": &game_id,
+            "game_id": &resolved_game_id,
             "status": "detecting",
             "stage": "starting",
             "progress": 0.0,
@@ -2088,8 +2121,11 @@ async fn process_video_file(
 
     let body = serde_json::json!({
         "video_path": video_path,
-        "game_id": game_id,
+        "game_id": resolved_game_id,
         "signals": ["audio", "scene", "whisper"],
+        "ollama_url": ollama_url,
+        "ollama_model": "qwen3:8b",
+        "clip_output_dir": clip_output_dir.to_string_lossy().to_string(),
     });
 
     let start_res = clipper::sidecar::sidecar_request(sidecar, "POST", "/detect/start", Some(body)).await;
@@ -2122,7 +2158,7 @@ async fn process_video_file(
     };
 
     if let Ok(mut map) = active_detect_tasks().lock() {
-        map.insert(job_id.clone(), task_id.clone());
+        map.insert(job_id.clone(), (task_id.clone(), video_path.clone()));
     }
 
     let status_path = format!("/detect/status/{}", task_id);
@@ -2148,6 +2184,12 @@ async fn process_video_file(
                     final_device = device.clone();
                 }
 
+                let db_status = match stage {
+                    "scoring" => "scoring",
+                    "processing" => "processing",
+                    _ => "detecting",
+                };
+
                 if task_status == "done" {
                     final_result = poll.get("result").cloned();
                     break;
@@ -2162,8 +2204,8 @@ async fn process_video_file(
                 } else {
                     if let Ok(conn) = state.db.conn() {
                         let _ = conn.execute(
-                            "UPDATE processing_jobs SET progress = ?1, clips_found = ?2, stage_detail = ?3, device = COALESCE(?4, device) WHERE id = ?5",
-                            rusqlite::params![progress, cands_so_far, detail, device.as_deref(), &job_id],
+                            "UPDATE processing_jobs SET status = ?1, progress = ?2, clips_found = ?3, stage_detail = ?4, device = COALESCE(?5, device) WHERE id = ?6",
+                            rusqlite::params![db_status, progress, cands_so_far, detail, device.as_deref(), &job_id],
                         );
                     }
                     let _ = state.app_handle.emit(
@@ -2171,8 +2213,8 @@ async fn process_video_file(
                         serde_json::json!({
                             "id": &job_id,
                             "source_video": &video_path,
-                            "game_id": &game_id,
-                            "status": "detecting",
+                            "game_id": &resolved_game_id,
+                            "status": db_status,
                             "stage": stage,
                             "progress": progress,
                             "clips_found": cands_so_far,
@@ -2228,31 +2270,85 @@ async fn process_video_file(
         .map(|s| s.to_string())
         .or(final_device);
 
+    // Replace stale unreviewed clips from an earlier run on the same recording
+    let _ = clipper::clips::delete_unreviewed_clips_for_source(&state.db, &video_path);
+
     for c in &candidate_array {
+        let clip_id = c
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let timestamp_ms = c.get("timestamp_ms").and_then(|v| v.as_i64()).unwrap_or(0);
-        let label = c.get("label").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let start_time_ms = c
+            .get("start_time_ms")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| (timestamp_ms - 5000).max(0));
+        let end_time_ms = c
+            .get("end_time_ms")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(timestamp_ms + 5000);
+        let duration_ms = c
+            .get("duration_ms")
+            .and_then(|v| v.as_i64())
+            .unwrap_or_else(|| (end_time_ms - start_time_ms).max(1000));
+        let title = c
+            .get("title")
+            .or_else(|| c.get("label"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("Highlight");
         let confidence = c.get("confidence").and_then(|v| v.as_f64());
+        let composite_score = c.get("composite_score").and_then(|v| v.as_f64());
+        let clip_path = c.get("clip_path").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let transcript = c.get("transcript").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let rationale = c.get("rationale").and_then(|v| v.as_str()).map(|s| s.to_string());
+        let mood_scores = c.get("mood_scores").and_then(|v| {
+            if v.is_string() {
+                v.as_str().map(|s| s.to_string())
+            } else if v.is_object() {
+                serde_json::to_string(v).ok()
+            } else {
+                None
+            }
+        });
+        let clip_status = if composite_score.is_some() { "scored" } else { "detected" };
+
         let clip = clipper::clips::Clip {
-            id: uuid::Uuid::new_v4().to_string(),
+            id: clip_id.clone(),
             session_id: None,
-            game_id: game_id.clone(),
+            game_id: resolved_game_id.clone(),
             source_video: video_path.clone(),
-            clip_path: None,
-            start_time_ms: (timestamp_ms - 3000).max(0),
-            end_time_ms: timestamp_ms + 5000,
-            duration_ms: Some((timestamp_ms + 5000) - (timestamp_ms - 3000).max(0)),
-            status: "detected".to_string(),
-            composite_score: None,
+            clip_path,
+            start_time_ms,
+            end_time_ms,
+            duration_ms: Some(duration_ms),
+            status: clip_status.to_string(),
+            composite_score,
             decima_confidence: confidence,
             thumbnail_path: None,
-            title: Some(label.to_string()),
-            transcript: None,
-            rationale: None,
-            mood_scores: None,
+            title: Some(title.to_string()),
+            transcript,
+            rationale,
+            mood_scores,
             created_at: chrono::Utc::now().to_rfc3339(),
         };
         if let Err(e) = clipper::clips::create_clip(&state.db, &clip) {
             log::warn!("Failed to create clip for candidate at {}ms: {}", timestamp_ms, e);
+            continue;
+        }
+
+        if let Some(sigs) = c.get("signals").and_then(|v| v.as_array()) {
+            for sig in sigs {
+                let cs = clipper::clips::ClipSignal {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    clip_id: clip_id.clone(),
+                    signal_type: sig.get("signal_type").and_then(|v| v.as_str()).unwrap_or("event").to_string(),
+                    signal_value: sig.get("signal_value").and_then(|v| v.as_f64()).unwrap_or(0.5),
+                    signal_data: sig.get("signal_data").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                    timestamp_ms: sig.get("timestamp_ms").and_then(|v| v.as_i64()).unwrap_or(timestamp_ms),
+                };
+                let _ = clipper::clips::store_clip_signal(&state.db, &cs);
+            }
         }
     }
 
@@ -2269,7 +2365,7 @@ async fn process_video_file(
         serde_json::json!({
             "id": &job_id,
             "source_video": &video_path,
-            "game_id": &game_id,
+            "game_id": &resolved_game_id,
             "status": "done",
             "stage": "done",
             "progress": 1.0,
@@ -2282,6 +2378,7 @@ async fn process_video_file(
 
     Ok(serde_json::json!({
         "job_id": job_id,
+        "game_id": resolved_game_id,
         "candidates": candidates,
         "device": device_str,
         "result": result,
@@ -2296,7 +2393,7 @@ async fn cancel_processing_job(
     let task_id = active_detect_tasks()
         .lock()
         .ok()
-        .and_then(|map| map.get(&job_id).cloned());
+        .and_then(|map| map.get(&job_id).map(|(tid, _)| tid.clone()));
 
     if let (Some(tid), Some(sidecar)) = (task_id, SIDECAR_STATE.get()) {
         let cancel_path = format!("/detect/cancel/{}", tid);

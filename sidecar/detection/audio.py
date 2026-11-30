@@ -97,7 +97,7 @@ def _load_mono_pcm16(wav_path: Path) -> tuple[np.ndarray, int]:
 
 def detect_audio_peaks(
     video_path: str,
-    threshold_db: float = -20.0,
+    threshold_db: float = -17.0,
     wav_path: Optional[Path] = None,
     duration_s: float = 0.0,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -150,19 +150,22 @@ def detect_audio_peaks(
         times = np.arange(len(rms_db), dtype=np.float64) * (hop_length / float(sr))
 
         median_db = float(np.median(rms_db))
-        peak_threshold = max(threshold_db, median_db + 10.0)
+        peak_threshold = max(threshold_db, median_db + 12.0)
 
         peaks = []
-        min_gap_s = 2.0
+        min_gap_s = 3.0
         last_peak_time = -min_gap_s
+        db_span = max(4.0, abs(peak_threshold))
 
         for t, db_val in zip(times, rms_db):
             if db_val > peak_threshold and (t - last_peak_time) >= min_gap_s:
+                rel_strength = (float(db_val) - peak_threshold) / db_span
+                conf = float(min(1.0, max(0.55, 0.55 + rel_strength * 0.45)))
                 peaks.append({
                     "timestamp_ms": int(t * 1000),
                     "type": "audio_peak",
                     "label": f"Audio peak ({db_val:.1f} dB)",
-                    "confidence": float(min(1.0, (db_val - median_db) / 20.0)),
+                    "confidence": round(conf, 3),
                     "signal": "audio",
                 })
                 last_peak_time = float(t)

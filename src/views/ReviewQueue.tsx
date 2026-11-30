@@ -18,7 +18,7 @@ function scoreTone(score: number): string {
   return "text-red-400";
 }
 
-function ConfidenceBar({ value, threshold = 0.8 }: { value: number; threshold?: number }) {
+function ConfidenceBar({ value, threshold = 0.8, hasRationale = false }: { value: number; threshold?: number; hasRationale?: boolean }) {
   const pct = value * 100;
   const threshPct = threshold * 100;
   return (
@@ -35,10 +35,36 @@ function ConfidenceBar({ value, threshold = 0.8 }: { value: number; threshold?: 
       </div>
       <div className="flex justify-between text-xs text-muted-foreground">
         <span>{pct.toFixed(0)}% confidence</span>
-        <span>{pct >= threshPct ? "Auto-accepted by Decima" : "Escalated to Qwen3"}</span>
+        <span>{hasRationale ? "Scored by Qwen3" : pct >= threshPct ? "High-signal highlight" : "Needs review"}</span>
       </div>
     </div>
   );
+}
+
+function parseMoodScores(raw: Record<string, number> | string | null | undefined): Record<string, number> | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  return raw;
+}
+
+function formatGameLabel(gameId: string | null | undefined): string {
+  if (!gameId) return "Unknown";
+  const labels: Record<string, string> = {
+    league: "League",
+    valorant: "Valorant",
+    cs2: "CS2",
+    fortnite: "Fortnite",
+    apex: "Apex",
+    overwatch: "Overwatch",
+    minecraft: "Minecraft",
+    tarkov: "Tarkov",
+    poe: "Path of Exile",
+    runescape: "RuneScape",
+    cod: "Call of Duty",
+  };
+  return labels[gameId.toLowerCase()] ?? gameId;
 }
 
 function SignalBar({ label, value }: { label: string; value: number }) {
@@ -177,7 +203,9 @@ export function ReviewQueue() {
   }
 
   const rationale = parseRationale(clip.rationale);
-  const moodScore = clip.mood_scores?.[mood] ?? clip.composite_score ?? 0;
+  const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
+  const moodScore = Math.round(parsedMoods?.[mood] ?? clip.composite_score ?? 0);
+  const hasExtractedClip = Boolean(clip.clip_path);
 
   return (
     <div className="space-y-4">
@@ -204,9 +232,23 @@ export function ReviewQueue() {
             <CardContent className="pt-4">
               {(clip.clip_path || clip.source_video) ? (
                 <video
+                  key={clip.id}
                   ref={videoRef}
                   src={convertFileSrc(clip.clip_path || clip.source_video)}
                   controls
+                  onLoadedMetadata={() => {
+                    if (!hasExtractedClip && videoRef.current) {
+                      videoRef.current.currentTime = Math.max(0, clip.start_time_ms / 1000);
+                    }
+                  }}
+                  onTimeUpdate={() => {
+                    if (!hasExtractedClip && videoRef.current && clip.end_time_ms > 0) {
+                      if (videoRef.current.currentTime >= clip.end_time_ms / 1000) {
+                        videoRef.current.pause();
+                        videoRef.current.currentTime = Math.max(0, clip.start_time_ms / 1000);
+                      }
+                    }
+                  }}
                   className="w-full rounded-lg mb-4"
                   style={{ maxHeight: 300, background: "#000" }}
                 />
@@ -229,7 +271,7 @@ export function ReviewQueue() {
         <div className="space-y-3">
           <div className="space-y-1">
             <div className="flex items-center gap-2">
-              <Badge variant="outline">{clip.game_id ?? "Unknown"}</Badge>
+              <Badge variant="outline">{formatGameLabel(clip.game_id)}</Badge>
               <span className="font-medium text-sm">{clip.title ?? "Untitled Clip"}</span>
             </div>
             {clip.transcript && (
@@ -250,7 +292,7 @@ export function ReviewQueue() {
             </div>
           </div>
 
-          <ConfidenceBar value={clip.decima_confidence ?? 0} />
+          <ConfidenceBar value={clip.decima_confidence ?? 0} hasRationale={Boolean(rationale)} />
 
           {rationale && (
             <Card>

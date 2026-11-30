@@ -261,14 +261,32 @@ export function ClipEditor() {
     }
   };
 
+  const hasExtractedClip = Boolean(clip?.clip_path);
   const videoSrc = clip?.clip_path ? convertFileSrc(clip.clip_path) : clip?.source_video ? convertFileSrc(clip.source_video) : undefined;
+
+  const handleVideoLoadedMetadata = () => {
+    if (!clip || hasExtractedClip || !videoRef.current) return;
+    videoRef.current.currentTime = Math.max(0, clip.start_time_ms / 1000);
+  };
+
+  const handleVideoTimeUpdate = () => {
+    if (!clip || hasExtractedClip || !videoRef.current) return;
+    const endSec = clip.end_time_ms / 1000;
+    if (endSec > 0 && videoRef.current.currentTime >= endSec) {
+      videoRef.current.pause();
+      videoRef.current.currentTime = Math.max(0, clip.start_time_ms / 1000);
+    }
+  };
 
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between">
-        <h2 className="text-2xl font-bold tracking-tight">
-          {clip ? `Edit: ${clip.title ?? "Untitled Clip"}` : "Editor"}
-        </h2>
+        <div className="flex items-center gap-2 min-w-0">
+          {clip?.game_id && <Badge variant="outline" className="capitalize shrink-0">{clip.game_id}</Badge>}
+          <h2 className="text-2xl font-bold tracking-tight truncate">
+            {clip ? `Edit: ${clip.title ?? "Untitled Clip"}` : "Editor"}
+          </h2>
+        </div>
         <div className="flex gap-2">
           <Button variant="ghost" onClick={handleDiscard}>Back</Button>
           <Button variant="outline" onClick={handleSaveDraft}>Save Draft</Button>
@@ -298,9 +316,12 @@ export function ClipEditor() {
               <CardContent className="pt-4">
                 {videoSrc ? (
                   <video
+                    key={clip?.id ?? videoSrc}
                     ref={videoRef}
                     src={videoSrc}
                     controls
+                    onLoadedMetadata={handleVideoLoadedMetadata}
+                    onTimeUpdate={handleVideoTimeUpdate}
                     className="w-full rounded-lg"
                     style={{
                       maxHeight: format === "16:9" ? 300 : 400,
@@ -342,7 +363,11 @@ export function ClipEditor() {
                           style={{ left: `${Math.max(0, Math.min(98, pos))}%` }}
                           title={`${m.label || m.type} @ ${(m.timestamp_ms / 1000).toFixed(1)}s`}
                           onClick={() => {
-                            if (videoRef.current) videoRef.current.currentTime = m.timestamp_ms / 1000;
+                            if (videoRef.current && clip) {
+                              videoRef.current.currentTime = hasExtractedClip
+                                ? Math.max(0, (m.timestamp_ms - clip.start_time_ms) / 1000)
+                                : m.timestamp_ms / 1000;
+                            }
                           }}
                         />
                       );

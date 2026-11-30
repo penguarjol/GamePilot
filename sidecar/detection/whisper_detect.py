@@ -13,10 +13,17 @@ import numpy as np
 from .audio import extract_audio_wav
 from .cuda_runtime import ensure_cuda_runtime, is_cuda_ready
 
-REACTION_WORDS = {
-    "clip", "oh my god", "insane", "no way", "what", "holy", "lets go",
-    "let's go", "dude", "bro", "nice", "clutch", "ace", "kill", "snipe",
+STRONG_REACTION_PHRASES = {
+    "oh my god", "holy shit", "holy", "insane", "no way", "lets go", "let's go",
+    "clutch", "ace", "penta", "pentakill", "quadra", "triple", "outplayed",
+    "sheesh", "clip that", "clip it", "huge", "massive", "win",
 }
+
+SUPPORT_REACTION_WORDS = {
+    "clip", "what", "dude", "bro", "nice", "kill", "snipe", "god", "fuck",
+}
+
+REACTION_WORDS = STRONG_REACTION_PHRASES | SUPPORT_REACTION_WORDS
 
 _WHISPER_MODEL = None
 _WHISPER_DEVICE = "cpu"
@@ -154,18 +161,37 @@ def _run_segments(
             "text": text,
         })
 
+        text_lower = text.lower()
+        seg_has_strong_phrase = any(p in text_lower for p in STRONG_REACTION_PHRASES if " " in p)
+        if seg_has_strong_phrase:
+            matched_phrase = next(p for p in STRONG_REACTION_PHRASES if " " in p and p in text_lower)
+            reaction_count += 1
+            words_out.append({
+                "word": matched_phrase,
+                "start": segment.start,
+                "end": segment.end,
+                "probability": 0.88,
+                "is_reaction": True,
+                "strong_reaction": True,
+            })
+
         if segment.words:
             for w in segment.words:
-                word_lower = w.word.strip().lower()
-                is_reaction = any(r in word_lower for r in REACTION_WORDS)
+                raw_word = w.word.strip()
+                clean_word = raw_word.strip(".,!?;:\"'()[]").lower()
+                prob = round(float(w.probability), 3)
+                is_strong = prob >= 0.50 and clean_word in STRONG_REACTION_PHRASES
+                is_support = prob >= 0.60 and clean_word in SUPPORT_REACTION_WORDS
+                is_reaction = is_strong or is_support
                 if is_reaction:
                     reaction_count += 1
                 words_out.append({
-                    "word": w.word.strip(),
+                    "word": raw_word,
                     "start": w.start,
                     "end": w.end,
-                    "probability": round(w.probability, 3),
+                    "probability": prob if is_strong else round(min(prob, 0.55), 3),
                     "is_reaction": is_reaction,
+                    "strong_reaction": is_strong,
                 })
 
         if progress_cb and total_duration_s > 0:

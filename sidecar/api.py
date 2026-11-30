@@ -50,6 +50,9 @@ class DetectRequest(BaseModel):
         description="Which detection signals to run: audio, scene, whisper, yolo, ocr, vlm",
     )
     frame_skip: int = Field(default=10, ge=1, le=100)
+    ollama_url: Optional[str] = None
+    ollama_model: str = "qwen3:8b"
+    clip_output_dir: Optional[str] = None
 
 
 class DetectResponse(BaseModel):
@@ -139,6 +142,9 @@ async def detect(req: DetectRequest):
         game_id=req.game_id,
         signals=req.signals,
         frame_skip=req.frame_skip,
+        ollama_url=req.ollama_url,
+        ollama_model=req.ollama_model,
+        clip_output_dir=req.clip_output_dir,
     )
     result["processing_time_s"] = round(time.time() - t0, 3)
     return DetectResponse(**result)
@@ -210,6 +216,9 @@ async def detect_start(req: DetectRequest):
                 game_id=req.game_id,
                 signals=req.signals,
                 frame_skip=req.frame_skip,
+                ollama_url=req.ollama_url,
+                ollama_model=req.ollama_model,
+                clip_output_dir=req.clip_output_dir,
                 progress_cb=_progress_cb,
                 cancel_event=cancel_event,
             )

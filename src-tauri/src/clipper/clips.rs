@@ -89,7 +89,7 @@ pub fn list_clips(db: &Database, game_id: Option<&str>, status: Option<&str>, li
     }
 
     let query = format!(
-        "SELECT id, session_id, game_id, source_video, clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, rationale, mood_scores, created_at FROM clips WHERE {} ORDER BY created_at DESC LIMIT {}",
+        "SELECT id, session_id, game_id, source_video, clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, rationale, mood_scores, created_at FROM clips WHERE {} ORDER BY COALESCE(composite_score, decima_confidence * 100.0, 0.0) DESC, created_at DESC LIMIT {}",
         conditions.join(" AND "),
         limit,
     );
@@ -141,4 +141,85 @@ pub fn store_clip_signal(db: &Database, signal: &ClipSignal) -> Result<(), Strin
         rusqlite::params![signal.id, signal.clip_id, signal.signal_type, signal.signal_value, signal.signal_data, signal.timestamp_ms],
     ).map_err(|e| format!("Failed to store signal: {}", e))?;
     Ok(())
+}
+
+/// Remove prior unreviewed (`detected` / `scored`) clips for the same source video so
+/// re-processing replaces stale drafts without touching approved or posted clips.
+pub fn delete_unreviewed_clips_for_source(db: &Database, source_video: &str) -> Result<usize, String> {
+    let conn = db.conn()?;
+    let mut stmt = conn
+        .prepare("SELECT id, clip_path FROM clips WHERE source_video = ?1 AND status IN ('detected', 'scored')")
+        .map_err(|e| format!("DB error: {}", e))?;
+    let stale: Vec<(String, Option<String>)> = stmt
+        .query_map(rusqlite::params![source_video], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| format!("Query error: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    for (cid, cpath) in &stale {
+        let _ = conn.execute("DELETE FROM clip_signals WHERE clip_id = ?1", rusqlite::params![cid]);
+        let _ = conn.execute("DELETE FROM clip_scores WHERE clip_id = ?1", rusqlite::params![cid]);
+        let _ = conn.execute("DELETE FROM clip_feedback WHERE clip_id = ?1", rusqlite::params![cid]);
+        let _ = conn.execute("DELETE FROM compositions WHERE clip_id = ?1", rusqlite::params![cid]);
+        let _ = conn.execute("DELETE FROM clips WHERE id = ?1", rusqlite::params![cid]);
+        if let Some(p) = cpath {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    Ok(stale.len())
+}
+
+/// Infer canonical GamePilot game_id from a recording's folder path or filename.
+pub fn infer_game_from_path(video_path: &str) -> Option<String> {
+    let lower = video_path.to_lowercase();
+    let compact: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+
+    let patterns: &[(&str, &[&str])] = &[
+        ("league", &["leagueoflegends", "league of legends"]),
+        ("valorant", &["valorant"]),
+        ("cs2", &["counterstrike2", "counter-strike 2", "counterstrike", "csgo", "cs2"]),
+        ("fortnite", &["fortnite"]),
+        ("apex", &["apexlegends", "apex legends"]),
+        ("overwatch", &["overwatch"]),
+        ("minecraft", &["minecraft"]),
+        ("tarkov", &["escapefromtarkov", "escape from tarkov", "tarkov"]),
+        ("poe", &["pathofexile", "path of exile"]),
+        ("runescape", &["runescape", "oldschoolrunescape", "osrs", "runelite"]),
+        ("cod", &["callofduty", "call of duty", "warzone", "blackops"]),
+    ];
+
+    for (game_id, needles) in patterns {
+        for needle in *needles {
+            if lower.contains(needle) || compact.contains(needle) {
+                return Some((*game_id).to_string());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::infer_game_from_path;
+
+    #[test]
+    fn infers_game_from_medal_and_folder_paths() {
+        assert_eq!(
+            infer_game_from_path(r"E:\Game Utilities\Medal\Clips\League of Legends\MedalTVLeagueofLegends20261109.mp4"),
+            Some("league".to_string())
+        );
+        assert_eq!(
+            infer_game_from_path(r"C:\Videos\Valorant\ace_clutch.mp4"),
+            Some("valorant".to_string())
+        );
+        assert_eq!(
+            infer_game_from_path(r"D:\Captures\Counter-Strike 2\clip.mp4"),
+            Some("cs2".to_string())
+        );
+        assert_eq!(
+            infer_game_from_path(r"C:\Temp\random_recording.mp4"),
+            None
+        );
+    }
 }

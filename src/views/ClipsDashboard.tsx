@@ -54,12 +54,39 @@ function ConfidenceBar({ value, threshold = 0.8 }: { value: number; threshold?: 
   );
 }
 
+function parseMoodScores(raw: Record<string, number> | string | null | undefined): Record<string, number> | null {
+  if (!raw) return null;
+  if (typeof raw === "string") {
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  return raw;
+}
+
+function formatGameLabel(gameId: string | null | undefined): string {
+  if (!gameId) return "Unknown";
+  const labels: Record<string, string> = {
+    league: "League",
+    valorant: "Valorant",
+    cs2: "CS2",
+    fortnite: "Fortnite",
+    apex: "Apex",
+    overwatch: "Overwatch",
+    minecraft: "Minecraft",
+    tarkov: "Tarkov",
+    poe: "Path of Exile",
+    runescape: "RuneScape",
+    cod: "Call of Duty",
+  };
+  return labels[gameId.toLowerCase()] ?? gameId;
+}
+
 export function ClipsDashboard() {
   const navigate = useNavigate();
   const [clips, setClips] = useState<Clip[]>([]);
   const [gameFilter, setGameFilter] = useState("All");
   const [statusFilter, setStatusFilter] = useState("all");
   const [moodSort, setMoodSort] = useState<MoodKey>("viral");
+  const [submitting, setSubmitting] = useState(false);
 
   const loadClips = useCallback(async () => {
     try {
@@ -77,8 +104,10 @@ export function ClipsDashboard() {
   useEffect(() => { loadClips(); }, [loadClips]);
 
   const sortedClips = [...clips].sort((a, b) => {
-    const aScore = a.mood_scores?.[moodSort] ?? a.composite_score ?? 0;
-    const bScore = b.mood_scores?.[moodSort] ?? b.composite_score ?? 0;
+    const aMoods = parseMoodScores(a.mood_scores as unknown as Record<string, number> | string | null);
+    const bMoods = parseMoodScores(b.mood_scores as unknown as Record<string, number> | string | null);
+    const aScore = aMoods?.[moodSort] ?? a.composite_score ?? 0;
+    const bScore = bMoods?.[moodSort] ?? b.composite_score ?? 0;
     return bScore - aScore;
   });
 
@@ -94,7 +123,9 @@ export function ClipsDashboard() {
             {clips.length} clips found. {pending} waiting for review.
           </p>
         </div>
-        <Button onClick={async () => {
+        <Button disabled={submitting} onClick={async () => {
+          if (submitting) return;
+          setSubmitting(true);
           try {
             const file = await open({
               multiple: false,
@@ -103,12 +134,14 @@ export function ClipsDashboard() {
             if (!file) return;
             toast.info(`Processing: ${typeof file === "string" ? file.split(/[/\\]/).pop() : file}`);
             const result = await invoke("process_video_file", { videoPath: file, gameId: null });
-            toast.success(`Done! Found ${(result as Record<string, unknown>).candidates ?? 0} clip candidates.`);
+            toast.success(`Done! Found ${(result as Record<string, unknown>).candidates ?? 0} highlight clips.`);
             loadClips();
           } catch (e) {
             toast.error(`Processing failed: ${e}`);
+          } finally {
+            setSubmitting(false);
           }
-        }}>Process New Video</Button>
+        }}>{submitting ? "Processing..." : "Process New Video"}</Button>
       </div>
 
       <div className="grid grid-cols-4 gap-4">
@@ -183,13 +216,15 @@ export function ClipsDashboard() {
             </CardContent>
           </Card>
         )}
-        {sortedClips.map(clip => (
+        {sortedClips.map(clip => {
+          const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
+          return (
           <Card key={clip.id} className="cursor-pointer hover:bg-muted/50 transition-colors" onClick={() => navigate(`/editor?clipId=${clip.id}`)}>
             <CardContent className="py-4">
               <div className="flex items-start gap-4">
                 <div className="flex-1 min-w-0">
                   <div className="flex items-center gap-2 mb-1">
-                    <Badge variant="outline" className="text-xs">{clip.game_id ?? "Unknown"}</Badge>
+                    <Badge variant="outline" className="text-xs">{formatGameLabel(clip.game_id)}</Badge>
                     <span className="font-medium">{clip.title ?? "Untitled Clip"}</span>
                     <span className="text-xs text-muted-foreground ml-auto">
                       {clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(0)}s` : ""}
@@ -204,18 +239,18 @@ export function ClipsDashboard() {
                   </div>
                 </div>
                 <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-right shrink-0">
-                  {clip.mood_scores && MOOD_KEYS.map(m => (
+                  {parsedMoods && MOOD_KEYS.map(m => (
                     <div key={m} className="text-xs">
                       <span className="text-muted-foreground capitalize">{m}</span>{" "}
-                      <span className={`font-semibold ${scoreTone(clip.mood_scores![m])}`}>
-                        {clip.mood_scores![m]}
+                      <span className={`font-semibold ${scoreTone(parsedMoods[m] ?? 0)}`}>
+                        {Math.round(parsedMoods[m] ?? 0)}
                       </span>
                     </div>
                   ))}
-                  {!clip.mood_scores && clip.composite_score != null && (
+                  {!parsedMoods && clip.composite_score != null && (
                     <div>
                       <span className={`text-lg font-bold ${scoreTone(clip.composite_score)}`}>
-                        {clip.composite_score}
+                        {Math.round(clip.composite_score)}
                       </span>
                       <div className="text-xs text-muted-foreground">
                         {scoreLabel(clip.composite_score)}
@@ -226,7 +261,8 @@ export function ClipsDashboard() {
               </div>
             </CardContent>
           </Card>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

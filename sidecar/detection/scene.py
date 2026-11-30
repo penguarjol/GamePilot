@@ -67,16 +67,19 @@ def _run_ffmpeg_scene_scan(
 
     def _read_stderr():
         assert proc.stderr is not None
+        skip_intro_s = 12.0 if duration_s > 60.0 else 0.0
         for line in proc.stderr:
             m = _PTS_RE.search(line)
             if m:
                 pts_s = float(m.group(1))
+                if pts_s < skip_intro_s:
+                    continue
                 with scenes_lock:
                     scenes.append({
                         "timestamp_ms": int(pts_s * 1000),
                         "type": "scene_change",
                         "label": f"Scene change at {_fmt_time(pts_s)}",
-                        "confidence": 0.8,
+                        "confidence": 0.55,
                         "signal": "scene",
                     })
             else:

@@ -225,11 +225,17 @@ pub fn infer_game_from_path(video_path: &str) -> Option<String> {
         "downloads", "desktop", "documents", "users", "media", "output", "exports",
         "gamepilot", "nvidia", "shadowplay", "geforce", "outplayed",
     ];
-    let p = std::path::Path::new(video_path);
-    if let Some(parent_name) = p.parent().and_then(|d| d.file_name()).and_then(|n| n.to_str()) {
+    // Split on both `/` and `\` so Windows paths parse identically on Linux/macOS CI
+    let segments: Vec<&str> = video_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.len() >= 2 {
+        let parent_name = segments[segments.len() - 2];
         let trimmed = parent_name.trim();
         let parent_lower = trimmed.to_lowercase();
         if trimmed.len() >= 2
+            && !trimmed.ends_with(':')
             && !generic_folders.contains(&parent_lower.as_str())
             && !parent_lower.starts_with("gp_")
             && !parent_lower.starts_with("tmp")

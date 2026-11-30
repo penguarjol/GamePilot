@@ -16,6 +16,7 @@ Optional env vars (never hardcoded in repo):
 """
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import re
@@ -23,12 +24,82 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 CDP_PORT = 9222
+
+
+def start_mock_postiz_server() -> tuple[http.server.ThreadingHTTPServer, int, dict]:
+    """Spin up a real local HTTP server implementing Postiz's Public API v1 (/integrations, /upload, /posts)."""
+    state: dict = {
+        "integrations_called": 0,
+        "uploads": [],
+        "posts": [],
+    }
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_json(self, code: int, obj: object) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            auth = self.headers.get("Authorization", "")
+            if self.path.endswith("/public/v1/integrations"):
+                if not auth:
+                    self._send_json(401, {"error": "Unauthorized"})
+                    return
+                state["integrations_called"] += 1
+                self._send_json(200, [
+                    {"id": "int_tiktok_1", "name": "@gamepilot_tt", "identifier": "tiktok", "disabled": False},
+                    {"id": "int_yt_2", "name": "GamePilot Shorts", "identifier": "youtube", "disabled": False},
+                    {"id": "int_ig_3", "name": "@gamepilot_reels", "identifier": "instagram", "disabled": False},
+                ])
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length > 0 else b""
+            if self.path.endswith("/public/v1/upload"):
+                state["uploads"].append({
+                    "size": len(body),
+                    "has_mp4_ftyp": b"ftyp" in body[:4096],
+                    "content_type": self.headers.get("Content-Type", ""),
+                })
+                port = self.server.server_address[1]
+                self._send_json(200, {
+                    "id": "media_e2e_001",
+                    "path": f"http://127.0.0.1:{port}/uploads/clip.mp4",
+                    "status": "ready",
+                })
+                return
+            if self.path.endswith("/public/v1/posts"):
+                parsed = json.loads(body.decode("utf-8"))
+                state["posts"].append(parsed)
+                resp = [
+                    {"postId": f"post_e2e_{idx}", "integration": p.get("integration", {}).get("id", "")}
+                    for idx, p in enumerate(parsed.get("posts", []))
+                ]
+                self._send_json(200, resp)
+                return
+            self._send_json(404, {"error": "Not found"})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    return srv, port, state
 
 
 def wait_for_cdp(port: int, timeout_s: float = 25.0) -> list[dict]:
@@ -273,6 +344,8 @@ def main() -> None:
             saved_orig_keys["giphy_api_key"] = str(orig_cfg.get("giphy_api_key") or "")
             saved_orig_keys["scrapebadger_api_key"] = str(orig_cfg.get("scrapebadger_api_key") or "")
             saved_orig_keys["watch_folders"] = json.dumps(orig_cfg.get("watch_folders") or [])
+            saved_orig_keys["postiz_url"] = str(orig_cfg.get("postiz_url") or "http://localhost:4007")
+            saved_orig_keys["postiz_api_key"] = str(orig_cfg.get("postiz_api_key") or "")
 
             # Test Theme CSS overrides default .dark (--background changes to Phantom Dark #09090b / hsl)
             default_bg = page.evaluate("() => getComputedStyle(document.documentElement).getPropertyValue('--background').trim()")
@@ -569,8 +642,80 @@ def main() -> None:
                     waiting_after = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 50 }).then(cs => cs.filter(c => c.status === 'detected' || c.status === 'scored').length)")
                     record("Review / Last clip accept/reject updates queue cleanly", waiting_after == waiting_before - 1, f"before={waiting_before}, after={waiting_after}")
 
-                # Restore original watch_folders & API keys so user DB isn't polluted by synthetic temp paths
+                # 10. Posting / Postiz Self-Hosted Compose + Live Channels + Real MP4 Upload & Multi-Platform Schedule!
+                postiz_srv, postiz_port, postiz_state = start_mock_postiz_server()
+                try:
+                    page.locator("nav a", has_text="Posting").first.click()
+                    time.sleep(0.8)
+
+                    # Generate self-hosted docker-compose.yml and verify file on disk
+                    gen_btn = page.get_by_role("button", name="Generate Self-Hosted Config", exact=True)
+                    regen_btn = page.get_by_role("button", name="Regenerate Compose", exact=True)
+                    if gen_btn.count() > 0:
+                        gen_btn.click()
+                    elif regen_btn.count() > 0:
+                        regen_btn.click()
+                    time.sleep(0.6)
+                    compose_file = Path(os.path.expandvars(r"%APPDATA%\com.gamepilot.app\postiz\docker-compose.yml"))
+                    compose_ok = compose_file.exists() and "ghcr.io/gitroomhq/postiz-app:latest" in compose_file.read_text(encoding="utf-8")
+                    record("Posting / Self-hosted Postiz docker-compose.yml generated", compose_ok, f"exists={compose_file.exists()}")
+
+                    # Connect Posting Hub to local HTTP Postiz server & fetch channels
+                    if page.locator("input[aria-label='Posting Postiz URL']").count() == 0:
+                        page.get_by_role("button", name="Self-Host & Connection", exact=True).click()
+                        time.sleep(0.3)
+                    page.locator("input[aria-label='Posting Postiz URL']").fill(f"http://127.0.0.1:{postiz_port}")
+                    page.locator("input[aria-label='Posting Postiz API Key']").fill("e2e_postiz_key_123")
+                    page.get_by_role("button", name="Test & Load Channels", exact=True).click()
+
+                    ch_loaded = False
+                    for _ in range(16):
+                        if "Connected (3 channels)" in page.locator("main").inner_text():
+                            ch_loaded = True
+                            break
+                        time.sleep(0.4)
+                    record("Posting / Postiz Test & Load Channels fetches real integrations", ch_loaded and postiz_state["integrations_called"] >= 1, f"connected_3={ch_loaded}, calls={postiz_state['integrations_called']}")
+
+                    # Switch to Schedule mode, edit caption, and Upload & Schedule MP4 to all 3 channels!
+                    page.get_by_role("button", name="Schedule", exact=True).click()
+                    time.sleep(0.2)
+                    page.locator("textarea[aria-label='Post Caption']").fill("E2E Postiz Scheduled Clip #gaming")
+                    page.get_by_role("button", name="Upload & Schedule (3)", exact=True).click()
+
+                    pub_ok = False
+                    for _ in range(30):
+                        if len(postiz_state["posts"]) >= 1:
+                            pub_ok = True
+                            break
+                        time.sleep(0.5)
+                    time.sleep(0.6)
+                    page.screenshot(path=str(screenshot_dir / "04_posting_postiz.png"))
+
+                    up0 = postiz_state["uploads"][0] if postiz_state["uploads"] else {}
+                    post0 = postiz_state["posts"][0] if postiz_state["posts"] else {}
+                    posts_arr = post0.get("posts") or []
+                    mp4_uploaded = bool(up0.get("size", 0) > 20_000 and up0.get("has_mp4_ftyp"))
+                    schema_ok = (
+                        post0.get("type") == "schedule"
+                        and len(posts_arr) == 3
+                        and all(
+                            p.get("integration", {}).get("id")
+                            and (p.get("value") or [{}])[0].get("image")
+                            for p in posts_arr
+                        )
+                    )
+                    record(
+                        "Posting / Postiz uploads real MP4 bytes & schedules 3 channels",
+                        pub_ok and mp4_uploaded and schema_ok,
+                        f"mp4_bytes={up0.get('size', 0)}, ftyp={up0.get('has_mp4_ftyp')}, channels={len(posts_arr)}",
+                    )
+                finally:
+                    postiz_srv.shutdown()
+
+                # Restore original watch_folders, Postiz & API keys so user DB isn't polluted by synthetic temp paths
                 page.evaluate("(wf) => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'watch_folders', value: wf })", saved_orig_keys["watch_folders"])
+                page.evaluate("(u) => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'postiz_url', value: u })", saved_orig_keys["postiz_url"])
+                page.evaluate("(k) => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'postiz_api_key', value: k })", saved_orig_keys["postiz_api_key"])
                 if not giphy_key:
                     page.evaluate("(k) => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'giphy_api_key', value: k })", saved_orig_keys["giphy_api_key"])
                 if not sb_key:

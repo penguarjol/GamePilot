@@ -3077,7 +3077,8 @@ fn get_distribution_history(state: tauri::State<'_, AppState>) -> Result<Vec<ser
     let conn = state.db.conn()?;
     let mut stmt = conn.prepare(
         "SELECT dl.id, dl.clip_id, dl.platform, dl.status, dl.scheduled_at, dl.posted_at, dl.engagement_data, c.title \
-         FROM distribution_log dl LEFT JOIN clips c ON c.id = dl.clip_id ORDER BY dl.posted_at DESC LIMIT 100"
+         FROM distribution_log dl LEFT JOIN clips c ON c.id = dl.clip_id \
+         ORDER BY COALESCE(dl.posted_at, dl.scheduled_at) DESC LIMIT 100"
     ).map_err(|e| format!("DB error: {}", e))?;
     let entries = stmt.query_map([], |row| {
         Ok(serde_json::json!({
@@ -3326,6 +3327,240 @@ async fn proxy_trending_sounds(api_key: String) -> Result<serde_json::Value, Str
     }
     resp.json::<serde_json::Value>().await
         .map_err(|e| format!("Parse error: {}", e))
+}
+
+#[tauri::command]
+async fn check_postiz_status(
+    postiz_url: String,
+    api_key: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::distribution::PostizSystemStatus, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let compose_dir = clipper::distribution::default_postiz_dir(&app_data_dir);
+    let compose_exists = compose_dir.join("docker-compose.yml").exists();
+    let api_base = clipper::distribution::normalize_postiz_api_base(&postiz_url);
+
+    let (docker_installed, docker_running, local_container_running) =
+        tokio::task::spawn_blocking(clipper::distribution::probe_docker_postiz)
+            .await
+            .unwrap_or((false, false, false));
+
+    let (api_reachable, integrations, error) = if !api_key.trim().is_empty() {
+        match clipper::distribution::fetch_integrations(&postiz_url, &api_key).await {
+            Ok(list) => (true, list, None),
+            Err(e) => (false, Vec::new(), Some(e)),
+        }
+    } else {
+        (false, Vec::new(), None)
+    };
+
+    Ok(clipper::distribution::PostizSystemStatus {
+        docker_installed,
+        docker_running,
+        local_container_running,
+        compose_dir: compose_dir.to_string_lossy().to_string(),
+        compose_exists,
+        api_reachable,
+        api_base,
+        integrations,
+        error,
+    })
+}
+
+#[tauri::command]
+fn generate_postiz_compose(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let dir = clipper::distribution::default_postiz_dir(&app_data_dir);
+    let compose_path = clipper::distribution::generate_self_hosted_compose(&dir)?;
+    Ok(serde_json::json!({
+        "dir": dir.to_string_lossy().to_string(),
+        "compose_path": compose_path.to_string_lossy().to_string(),
+        "url": "http://localhost:4007",
+    }))
+}
+
+#[tauri::command]
+async fn start_local_postiz(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let out = tokio::task::spawn_blocking(move || {
+        clipper::distribution::start_local_postiz_stack(&app_data_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({
+        "status": "started",
+        "url": "http://localhost:4007",
+        "output": out,
+    }))
+}
+
+#[tauri::command]
+async fn stop_local_postiz(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let out = tokio::task::spawn_blocking(move || {
+        clipper::distribution::stop_local_postiz_stack(&app_data_dir)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(serde_json::json!({
+        "status": "stopped",
+        "output": out,
+    }))
+}
+
+#[tauri::command]
+async fn fetch_postiz_integrations(
+    postiz_url: String,
+    api_key: String,
+) -> Result<Vec<clipper::distribution::PostizIntegration>, String> {
+    clipper::distribution::fetch_integrations(&postiz_url, &api_key).await
+}
+
+#[tauri::command]
+async fn publish_clip_to_postiz(
+    clip_id: String,
+    use_ai_edit: bool,
+    postiz_url: String,
+    api_key: String,
+    targets: Vec<clipper::distribution::PostizTarget>,
+    title: String,
+    content: String,
+    post_type: String,
+    schedule_date: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let clip = clipper::clips::get_clip(&state.db, &clip_id)?;
+    let chosen_path = if use_ai_edit {
+        clip.edited_clip_path
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| clip.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+    } else {
+        clip.clip_path
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| clip.edited_clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+    };
+
+    let uploaded = match chosen_path {
+        Some(p) => Some(
+            clipper::distribution::upload_media_file(
+                &postiz_url,
+                &api_key,
+                std::path::Path::new(p),
+            )
+            .await?,
+        ),
+        None => return Err("No rendered MP4 clip file found for this clip. Export or re-process it first.".to_string()),
+    };
+
+    let post_result = clipper::distribution::create_multi_platform_post(
+        &postiz_url,
+        &api_key,
+        &targets,
+        &title,
+        &content,
+        uploaded.as_ref(),
+        &post_type,
+        schedule_date.as_deref(),
+    )
+    .await?;
+
+    let status_str = match post_type.as_str() {
+        "now" => "posted",
+        "draft" => "draft",
+        _ => "scheduled",
+    };
+    let posted_at = if status_str == "posted" {
+        Some(chrono::Utc::now().to_rfc3339())
+    } else {
+        None
+    };
+
+    if let Ok(conn) = state.db.conn() {
+        for target in &targets {
+            let entry_id = uuid::Uuid::new_v4().to_string();
+            let _ = conn.execute(
+                "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, posted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    entry_id,
+                    &clip.id,
+                    &target.identifier,
+                    status_str,
+                    schedule_date,
+                    posted_at,
+                ],
+            );
+        }
+        if status_str == "posted" {
+            let _ = conn.execute(
+                "UPDATE clips SET status = 'posted' WHERE id = ?1",
+                rusqlite::params![&clip.id],
+            );
+        }
+    }
+
+    Ok(serde_json::json!({
+        "uploaded": uploaded,
+        "post_result": post_result,
+        "channels_count": targets.len(),
+        "status": status_str,
+    }))
+}
+
+#[tauri::command]
+async fn share_clip_to_discord(
+    clip_id: String,
+    use_ai_edit: bool,
+    webhook_url: String,
+    caption: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let clip = clipper::clips::get_clip(&state.db, &clip_id)?;
+    let chosen_path = if use_ai_edit {
+        clip.edited_clip_path
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| clip.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+    } else {
+        clip.clip_path
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| clip.edited_clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+    };
+    let title = clip.title.clone().unwrap_or_else(|| "Gaming Highlight".to_string());
+    let res = clipper::distribution::share_clip_via_discord_webhook(
+        &webhook_url,
+        chosen_path.map(std::path::Path::new),
+        &title,
+        &caption,
+    )
+    .await?;
+
+    if let Ok(conn) = state.db.conn() {
+        let entry_id = uuid::Uuid::new_v4().to_string();
+        let _ = conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status, posted_at) VALUES (?1, ?2, 'discord', 'posted', ?3)",
+            rusqlite::params![entry_id, &clip.id, chrono::Utc::now().to_rfc3339()],
+        );
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -3637,6 +3872,13 @@ pub fn run() {
             proxy_freesound,
             get_sfx_list,
             proxy_trending_sounds,
+            check_postiz_status,
+            generate_postiz_compose,
+            start_local_postiz,
+            stop_local_postiz,
+            fetch_postiz_integrations,
+            publish_clip_to_postiz,
+            share_clip_to_discord,
             post_to_postiz,
         ])
         .on_window_event(|window, event| {

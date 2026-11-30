@@ -48,6 +48,10 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
@@ -60,6 +64,31 @@ jobs:
 
       - name: Frontend build
         run: pnpm build
+
+      - name: Sidecar unit tests (Linux)
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s sidecar/tests -v
+
+      - name: Sidecar unit tests (Windows)
+        if: runner.os == 'Windows'
+        run: python -m unittest discover -s sidecar/tests -v
+
+      - name: Create placeholder externalBin stubs (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          mkdir -p src-tauri/binaries
+          for bin in clipper-sidecar ffmpeg ffprobe; do
+            touch "src-tauri/binaries/${bin}-x86_64-unknown-linux-gnu"
+            chmod +x "src-tauri/binaries/${bin}-x86_64-unknown-linux-gnu"
+          done
+
+      - name: Create placeholder externalBin stubs (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
+          foreach ($bin in @("clipper-sidecar", "ffmpeg", "ffprobe")) {
+            New-Item -ItemType File -Force -Path "src-tauri/binaries/${bin}-x86_64-pc-windows-msvc.exe" | Out-Null
+          }
 
       - name: Rust check
         run: cargo check --manifest-path src-tauri/Cargo.toml

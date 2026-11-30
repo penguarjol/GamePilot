@@ -58,6 +58,7 @@ class DetectResponse(BaseModel):
     candidates: list[dict] = []
     signals_used: list[str] = []
     processing_time_s: float = 0.0
+    device: str = "CPU"
 
 
 class ProcessRequest(BaseModel):
@@ -141,6 +142,142 @@ async def detect(req: DetectRequest):
     )
     result["processing_time_s"] = round(time.time() - t0, 3)
     return DetectResponse(**result)
+
+
+# ── Async Detection Tasks (Real-Time Progress + Cancellation) ────────────────
+
+import threading
+import uuid
+
+_DETECT_TASKS: dict[str, dict] = {}
+_DETECT_TASKS_LOCK = threading.Lock()
+
+
+def _prune_old_tasks() -> None:
+    """Keep memory bounded by pruning finished tasks older than 1 hour."""
+    now = time.time()
+    with _DETECT_TASKS_LOCK:
+        stale = [
+            tid for tid, t in _DETECT_TASKS.items()
+            if t.get("status") != "running" and (now - t.get("updated_at", now)) > 3600
+        ]
+        for tid in stale:
+            _DETECT_TASKS.pop(tid, None)
+
+
+@app.post("/detect/start", dependencies=[Depends(verify_token)])
+async def detect_start(req: DetectRequest):
+    import asyncio
+    from detection.composite import run_detection
+
+    _prune_old_tasks()
+    task_id = str(uuid.uuid4())
+    cancel_event = threading.Event()
+    started_at = time.time()
+
+    with _DETECT_TASKS_LOCK:
+        _DETECT_TASKS[task_id] = {
+            "task_id": task_id,
+            "status": "running",
+            "stage": "starting",
+            "progress": 0.0,
+            "detail": "Starting highlight detection...",
+            "device": None,
+            "candidates_found": 0,
+            "started_at": started_at,
+            "updated_at": started_at,
+            "result": None,
+            "error": None,
+            "_cancel_event": cancel_event,
+        }
+
+    def _progress_cb(stage: str, progress: float, detail: str, device: Optional[str], cands: int) -> None:
+        with _DETECT_TASKS_LOCK:
+            task = _DETECT_TASKS.get(task_id)
+            if task and task["status"] == "running":
+                task["stage"] = stage
+                task["progress"] = round(progress, 4)
+                task["detail"] = detail
+                if device:
+                    task["device"] = device
+                task["candidates_found"] = cands
+                task["updated_at"] = time.time()
+
+    async def _runner() -> None:
+        try:
+            result = await run_detection(
+                video_path=req.video_path,
+                game_id=req.game_id,
+                signals=req.signals,
+                frame_skip=req.frame_skip,
+                progress_cb=_progress_cb,
+                cancel_event=cancel_event,
+            )
+            result["processing_time_s"] = round(time.time() - started_at, 3)
+            with _DETECT_TASKS_LOCK:
+                task = _DETECT_TASKS.get(task_id)
+                if task:
+                    task["status"] = "done"
+                    task["stage"] = "done"
+                    task["progress"] = 1.0
+                    task["detail"] = f"Complete ({len(result.get('candidates', []))} candidates)"
+                    task["device"] = result.get("device") or task.get("device")
+                    task["candidates_found"] = len(result.get("candidates", []))
+                    task["result"] = result
+                    task["updated_at"] = time.time()
+        except InterruptedError:
+            with _DETECT_TASKS_LOCK:
+                task = _DETECT_TASKS.get(task_id)
+                if task:
+                    task["status"] = "cancelled"
+                    task["stage"] = "cancelled"
+                    task["detail"] = "Cancelled by user"
+                    task["error"] = "Cancelled by user"
+                    task["updated_at"] = time.time()
+        except Exception as exc:
+            with _DETECT_TASKS_LOCK:
+                task = _DETECT_TASKS.get(task_id)
+                if task:
+                    task["status"] = "failed"
+                    task["stage"] = "failed"
+                    task["detail"] = str(exc)
+                    task["error"] = str(exc)
+                    task["updated_at"] = time.time()
+
+    asyncio.create_task(_runner())
+    return {"task_id": task_id}
+
+
+@app.get("/detect/status/{task_id}", dependencies=[Depends(verify_token)])
+async def detect_status(task_id: str):
+    with _DETECT_TASKS_LOCK:
+        task = _DETECT_TASKS.get(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Detection task not found")
+        return {
+            "task_id": task["task_id"],
+            "status": task["status"],
+            "stage": task["stage"],
+            "progress": task["progress"],
+            "detail": task["detail"],
+            "device": task["device"],
+            "candidates_found": task["candidates_found"],
+            "elapsed_s": round(time.time() - task["started_at"], 1),
+            "result": task["result"],
+            "error": task["error"],
+        }
+
+
+@app.post("/detect/cancel/{task_id}", dependencies=[Depends(verify_token)])
+async def detect_cancel(task_id: str):
+    with _DETECT_TASKS_LOCK:
+        task = _DETECT_TASKS.get(task_id)
+        if not task:
+            raise HTTPException(status_code=404, detail="Detection task not found")
+        task["_cancel_event"].set()
+        if task["status"] == "running":
+            task["detail"] = "Cancelling..."
+    return {"status": "cancelling", "task_id": task_id}
 
 
 @app.post("/process", response_model=ProcessResponse, dependencies=[Depends(verify_token)])

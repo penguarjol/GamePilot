@@ -19,8 +19,9 @@ pub mod telemetry;
 pub mod vision;
 
 use db::Database;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 struct AppState {
     db: Database,
@@ -29,6 +30,13 @@ struct AppState {
 
 static SIDECAR_STATE: std::sync::OnceLock<std::sync::Arc<clipper::sidecar::SidecarState>> =
     std::sync::OnceLock::new();
+
+static ACTIVE_DETECT_TASKS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, String>>> =
+    std::sync::OnceLock::new();
+
+fn active_detect_tasks() -> &'static std::sync::Mutex<HashMap<String, String>> {
+    ACTIVE_DETECT_TASKS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
 
 // --- Hardware & Process ---
 
@@ -2055,10 +2063,28 @@ async fn process_video_file(
     {
         let conn = state.db.conn()?;
         conn.execute(
-            "INSERT INTO processing_jobs (id, source_video, game_id, status) VALUES (?1, ?2, ?3, 'detecting')",
+            "INSERT INTO processing_jobs (id, source_video, game_id, status, progress, stage_detail, started_at) \
+             VALUES (?1, ?2, ?3, 'detecting', 0.0, 'Starting highlight detection...', datetime('now'))",
             rusqlite::params![job_id, video_path, game_id],
         ).map_err(|e| format!("DB error: {}", e))?;
     }
+
+    let _ = state.app_handle.emit(
+        "processing-progress",
+        serde_json::json!({
+            "id": &job_id,
+            "source_video": &video_path,
+            "game_id": &game_id,
+            "status": "detecting",
+            "stage": "starting",
+            "progress": 0.0,
+            "clips_found": 0,
+            "stage_detail": "Starting highlight detection...",
+            "device": serde_json::Value::Null,
+            "elapsed_s": 0.0,
+            "error": serde_json::Value::Null,
+        }),
+    );
 
     let body = serde_json::json!({
         "video_path": video_path,
@@ -2066,32 +2092,141 @@ async fn process_video_file(
         "signals": ["audio", "scene", "whisper"],
     });
 
-    let job_id_clone = job_id.clone();
-    let sidecar_clone = sidecar.clone();
-    let detect_res = tokio::task::spawn(async move {
-        clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/detect", Some(body)).await
-    })
-    .await
-    .map_err(|e| format!("Task error: {}", e))
-    .and_then(|r| r);
-
-    let result = match detect_res {
-        Ok(val) => val,
+    let start_res = clipper::sidecar::sidecar_request(sidecar, "POST", "/detect/start", Some(body)).await;
+    let task_id = match start_res.and_then(|v| {
+        v.get("task_id")
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string())
+            .ok_or_else(|| "Sidecar did not return a task_id".to_string())
+    }) {
+        Ok(tid) => tid,
         Err(e) => {
             if let Ok(conn) = state.db.conn() {
-                if let Err(db_err) = conn.execute(
-                    "UPDATE processing_jobs SET status = 'failed', error = ?1, completed_at = datetime('now') WHERE id = ?2",
-                    rusqlite::params![&e, &job_id_clone],
-                ) {
-                    log::warn!("Failed to mark processing job {} as failed: {}", job_id_clone, db_err);
-                }
+                let _ = conn.execute(
+                    "UPDATE processing_jobs SET status = 'failed', error = ?1, stage_detail = ?1, completed_at = datetime('now') WHERE id = ?2",
+                    rusqlite::params![&e, &job_id],
+                );
             }
+            let _ = state.app_handle.emit(
+                "processing-progress",
+                serde_json::json!({
+                    "id": &job_id,
+                    "status": "failed",
+                    "progress": 0.0,
+                    "stage_detail": &e,
+                    "error": &e,
+                }),
+            );
             return Err(e);
         }
     };
 
+    if let Ok(mut map) = active_detect_tasks().lock() {
+        map.insert(job_id.clone(), task_id.clone());
+    }
+
+    let status_path = format!("/detect/status/{}", task_id);
+    let mut final_result: Option<serde_json::Value> = None;
+    let mut final_device: Option<String> = None;
+    let mut final_err: Option<String> = None;
+    let mut consecutive_poll_errors: u32 = 0;
+
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        match clipper::sidecar::sidecar_request(sidecar, "GET", &status_path, None).await {
+            Ok(poll) => {
+                consecutive_poll_errors = 0;
+                let task_status = poll.get("status").and_then(|v| v.as_str()).unwrap_or("running");
+                let stage = poll.get("stage").and_then(|v| v.as_str()).unwrap_or("detecting");
+                let progress = poll.get("progress").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                let detail = poll.get("detail").and_then(|v| v.as_str()).unwrap_or("");
+                let device = poll.get("device").and_then(|v| v.as_str()).map(|s| s.to_string());
+                let cands_so_far = poll.get("candidates_found").and_then(|v| v.as_i64()).unwrap_or(0);
+                let elapsed_s = poll.get("elapsed_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+
+                if device.is_some() {
+                    final_device = device.clone();
+                }
+
+                if task_status == "done" {
+                    final_result = poll.get("result").cloned();
+                    break;
+                } else if task_status == "cancelled" || task_status == "failed" {
+                    let msg = poll
+                        .get("error")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if task_status == "cancelled" { "Cancelled by user" } else { "Detection failed" })
+                        .to_string();
+                    final_err = Some(msg);
+                    break;
+                } else {
+                    if let Ok(conn) = state.db.conn() {
+                        let _ = conn.execute(
+                            "UPDATE processing_jobs SET progress = ?1, clips_found = ?2, stage_detail = ?3, device = COALESCE(?4, device) WHERE id = ?5",
+                            rusqlite::params![progress, cands_so_far, detail, device.as_deref(), &job_id],
+                        );
+                    }
+                    let _ = state.app_handle.emit(
+                        "processing-progress",
+                        serde_json::json!({
+                            "id": &job_id,
+                            "source_video": &video_path,
+                            "game_id": &game_id,
+                            "status": "detecting",
+                            "stage": stage,
+                            "progress": progress,
+                            "clips_found": cands_so_far,
+                            "stage_detail": detail,
+                            "device": final_device,
+                            "elapsed_s": elapsed_s,
+                            "error": serde_json::Value::Null,
+                        }),
+                    );
+                }
+            }
+            Err(e) => {
+                consecutive_poll_errors += 1;
+                if consecutive_poll_errors >= 6 {
+                    final_err = Some(format!("Lost connection to clip processing engine: {}", e));
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Ok(mut map) = active_detect_tasks().lock() {
+        map.remove(&job_id);
+    }
+
+    if let Some(err_msg) = final_err {
+        if let Ok(conn) = state.db.conn() {
+            let _ = conn.execute(
+                "UPDATE processing_jobs SET status = 'failed', error = ?1, stage_detail = ?1, completed_at = datetime('now') WHERE id = ?2",
+                rusqlite::params![&err_msg, &job_id],
+            );
+        }
+        let _ = state.app_handle.emit(
+            "processing-progress",
+            serde_json::json!({
+                "id": &job_id,
+                "status": "failed",
+                "stage": "failed",
+                "stage_detail": &err_msg,
+                "device": final_device,
+                "error": &err_msg,
+            }),
+        );
+        return Err(err_msg);
+    }
+
+    let result = final_result.ok_or_else(|| "Sidecar completed without a detection result".to_string())?;
     let candidate_array = result.get("candidates").and_then(|c| c.as_array()).cloned().unwrap_or_default();
     let candidates = candidate_array.len();
+    let device_str = result
+        .get("device")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or(final_device);
 
     for c in &candidate_array {
         let timestamp_ms = c.get("timestamp_ms").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -2124,16 +2259,66 @@ async fn process_video_file(
     {
         let conn = state.db.conn()?;
         conn.execute(
-            "UPDATE processing_jobs SET status = 'done', progress = 1.0, clips_found = ?1, completed_at = datetime('now') WHERE id = ?2",
-            rusqlite::params![candidates as i64, job_id_clone],
+            "UPDATE processing_jobs SET status = 'done', progress = 1.0, clips_found = ?1, stage_detail = 'Complete', device = COALESCE(?2, device), completed_at = datetime('now') WHERE id = ?3",
+            rusqlite::params![candidates as i64, device_str.as_deref(), &job_id],
         ).map_err(|e| format!("DB error: {}", e))?;
     }
+
+    let _ = state.app_handle.emit(
+        "processing-progress",
+        serde_json::json!({
+            "id": &job_id,
+            "source_video": &video_path,
+            "game_id": &game_id,
+            "status": "done",
+            "stage": "done",
+            "progress": 1.0,
+            "clips_found": candidates,
+            "stage_detail": "Complete",
+            "device": device_str,
+            "error": serde_json::Value::Null,
+        }),
+    );
 
     Ok(serde_json::json!({
         "job_id": job_id,
         "candidates": candidates,
+        "device": device_str,
         "result": result,
     }))
+}
+
+#[tauri::command]
+async fn cancel_processing_job(
+    job_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let task_id = active_detect_tasks()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&job_id).cloned());
+
+    if let (Some(tid), Some(sidecar)) = (task_id, SIDECAR_STATE.get()) {
+        let cancel_path = format!("/detect/cancel/{}", tid);
+        let _ = clipper::sidecar::sidecar_request(sidecar, "POST", &cancel_path, None).await;
+    }
+
+    if let Ok(conn) = state.db.conn() {
+        let _ = conn.execute(
+            "UPDATE processing_jobs SET stage_detail = 'Cancelling...' WHERE id = ?1 AND status NOT IN ('done', 'failed')",
+            rusqlite::params![&job_id],
+        );
+    }
+
+    let _ = state.app_handle.emit(
+        "processing-progress",
+        serde_json::json!({
+            "id": &job_id,
+            "status": "detecting",
+            "stage_detail": "Cancelling...",
+        }),
+    );
+    Ok(())
 }
 
 #[tauri::command]
@@ -2142,7 +2327,7 @@ async fn get_processing_jobs(
 ) -> Result<Vec<serde_json::Value>, String> {
     let conn = state.db.conn()?;
     let mut stmt = conn.prepare(
-        "SELECT id, source_video, game_id, status, progress, clips_found, clips_approved, error, started_at, completed_at, created_at \
+        "SELECT id, source_video, game_id, status, progress, clips_found, clips_approved, error, stage_detail, device, started_at, completed_at, created_at \
          FROM processing_jobs ORDER BY created_at DESC LIMIT 50"
     ).map_err(|e| format!("DB error: {}", e))?;
 
@@ -2156,9 +2341,11 @@ async fn get_processing_jobs(
             "clips_found": row.get::<_, i64>(5)?,
             "clips_approved": row.get::<_, i64>(6)?,
             "error": row.get::<_, Option<String>>(7)?,
-            "started_at": row.get::<_, Option<String>>(8)?,
-            "completed_at": row.get::<_, Option<String>>(9)?,
-            "created_at": row.get::<_, String>(10)?,
+            "stage_detail": row.get::<_, Option<String>>(8)?,
+            "device": row.get::<_, Option<String>>(9)?,
+            "started_at": row.get::<_, Option<String>>(10)?,
+            "completed_at": row.get::<_, Option<String>>(11)?,
+            "created_at": row.get::<_, String>(12)?,
         }))
     }).map_err(|e| format!("Query error: {}", e))?
     .filter_map(|r| r.ok())
@@ -2717,6 +2904,7 @@ pub fn run() {
             get_sidecar_status,
             get_log_path,
             process_video_file,
+            cancel_processing_job,
             get_processing_jobs,
             get_clipper_config,
             set_clipper_config,

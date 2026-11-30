@@ -45,6 +45,9 @@ impl Database {
             )
         })?;
         conn.execute_batch(schema::MIGRATIONS)?;
+        // Idempotent column additions for existing databases
+        let _ = conn.execute("ALTER TABLE processing_jobs ADD COLUMN stage_detail TEXT", []);
+        let _ = conn.execute("ALTER TABLE processing_jobs ADD COLUMN device TEXT", []);
         Ok(())
     }
 

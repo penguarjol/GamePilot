@@ -64,6 +64,7 @@ def build():
         "runtime",
         "detection",
         "detection.audio",
+        "detection.cuda_runtime",
         "detection.scene",
         "detection.whisper_detect",
         "detection.yolo_detect",

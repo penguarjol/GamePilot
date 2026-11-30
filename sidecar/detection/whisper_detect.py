@@ -1,11 +1,17 @@
-"""Speech transcription via faster-whisper with word-level timestamps."""
+"""Speech transcription via faster-whisper with GPU CUDA auto-setup and live progress."""
+from __future__ import annotations
 
-import sys
+import asyncio
+import tempfile
+import threading
 import wave
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
+
+from .audio import extract_audio_wav
+from .cuda_runtime import ensure_cuda_runtime, is_cuda_ready
 
 REACTION_WORDS = {
     "clip", "oh my god", "insane", "no way", "what", "holy", "lets go",
@@ -13,37 +19,64 @@ REACTION_WORDS = {
 }
 
 _WHISPER_MODEL = None
+_WHISPER_DEVICE = "cpu"
+
+
+def _fmt_time(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    mins, rem = divmod(secs, 60)
+    hrs, mins = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs:d}:{mins:02d}:{rem:02d}"
+    return f"{mins:02d}:{rem:02d}"
 
 
 def _cuda_runtime_available() -> bool:
     """Return True if CUDA device and required cuBLAS runtime DLL are loadable."""
-    try:
-        import ctranslate2
-        if ctranslate2.get_cuda_device_count() <= 0:
-            return False
-    except Exception:
-        return False
-
-    if sys.platform == "win32":
-        import ctypes
-        for dll in ("cublas64_12.dll", "cublasLt64_12.dll"):
-            try:
-                ctypes.WinDLL(dll)
-            except OSError:
-                return False
-    return True
+    return is_cuda_ready()
 
 
-def _get_model(force_cpu: bool = False):
+def _get_model(
+    force_cpu: bool = False,
+    progress_cb: Optional[Callable[[float, str, int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+):
     """Lazily initialize and cache the WhisperModel instance."""
-    global _WHISPER_MODEL
-    if _WHISPER_MODEL is None or force_cpu:
-        from faster_whisper import WhisperModel
-        if not force_cpu and _cuda_runtime_available():
-            _WHISPER_MODEL = WhisperModel("large-v3", device="auto", compute_type="auto")
-        else:
-            _WHISPER_MODEL = WhisperModel("large-v3", device="cpu", compute_type="int8")
-    return _WHISPER_MODEL
+    global _WHISPER_MODEL, _WHISPER_DEVICE
+    if _WHISPER_MODEL is not None and not force_cpu:
+        return _WHISPER_MODEL, _WHISPER_DEVICE
+
+    from faster_whisper import WhisperModel
+
+    cuda_ok = False
+    if not force_cpu:
+        cuda_ok = ensure_cuda_runtime(
+            progress_cb=(
+                (lambda f, d: progress_cb(f * 0.15, d, 0, "GPU CUDA"))
+                if progress_cb
+                else None
+            ),
+            cancel_event=cancel_event,
+        )
+
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Cancelled by user")
+
+    if cuda_ok:
+        if progress_cb:
+            progress_cb(0.16, "Loading Whisper large-v3 on NVIDIA GPU (CUDA float16)...", 0, "GPU CUDA")
+        try:
+            _WHISPER_MODEL = WhisperModel("large-v3", device="cuda", compute_type="float16")
+            _WHISPER_DEVICE = "GPU CUDA"
+            return _WHISPER_MODEL, _WHISPER_DEVICE
+        except Exception:
+            pass
+
+    if progress_cb:
+        progress_cb(0.16, "Loading Whisper large-v3 on CPU (int8)...", 0, "CPU")
+    _WHISPER_MODEL = WhisperModel("large-v3", device="cpu", compute_type="int8")
+    _WHISPER_DEVICE = "CPU"
+    return _WHISPER_MODEL, _WHISPER_DEVICE
 
 
 def _load_pcm16_wav_mono(wav_path: Path) -> np.ndarray:
@@ -61,89 +94,145 @@ async def transcribe_video(
     video_path: str,
     language: Optional[str] = None,
     word_timestamps: bool = True,
+    wav_path: Optional[Path] = None,
+    duration_s: float = 0.0,
+    progress_cb: Optional[Callable[[float, str, int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict:
     """Transcribe video audio using faster-whisper, returning word-level timestamps."""
-    import asyncio
     return await asyncio.to_thread(
-        _transcribe_sync, video_path, language, word_timestamps
+        _transcribe_sync,
+        video_path,
+        language,
+        word_timestamps,
+        wav_path,
+        duration_s,
+        progress_cb,
+        cancel_event,
     )
+
+
+def _run_segments(
+    model,
+    device_label: str,
+    audio: np.ndarray,
+    total_duration_s: float,
+    language: Optional[str],
+    word_timestamps: bool,
+    progress_cb: Optional[Callable[[float, str, int, str], None]],
+    cancel_event: Optional[threading.Event],
+) -> tuple[list[str], list[dict], list[dict], str]:
+    segments_iter, info = model.transcribe(
+        audio,
+        language=language,
+        word_timestamps=word_timestamps,
+        vad_filter=True,
+    )
+
+    full_text_parts: list[str] = []
+    segments_out: list[dict] = []
+    words_out: list[dict] = []
+    reaction_count = 0
+
+    if progress_cb:
+        progress_cb(
+            0.20,
+            f"Transcribing speech ({device_label}): 00:00 / {_fmt_time(total_duration_s)}",
+            0,
+            device_label,
+        )
+
+    for segment in segments_iter:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled by user")
+
+        text = segment.text.strip()
+        full_text_parts.append(text)
+        segments_out.append({
+            "start": segment.start,
+            "end": segment.end,
+            "text": text,
+        })
+
+        if segment.words:
+            for w in segment.words:
+                word_lower = w.word.strip().lower()
+                is_reaction = any(r in word_lower for r in REACTION_WORDS)
+                if is_reaction:
+                    reaction_count += 1
+                words_out.append({
+                    "word": w.word.strip(),
+                    "start": w.start,
+                    "end": w.end,
+                    "probability": round(w.probability, 3),
+                    "is_reaction": is_reaction,
+                })
+
+        if progress_cb and total_duration_s > 0:
+            seg_frac = min(0.99, float(segment.end) / total_duration_s)
+            progress_cb(
+                0.20 + seg_frac * 0.80,
+                f"Transcribing speech ({device_label}): {_fmt_time(segment.end)} / {_fmt_time(total_duration_s)}",
+                reaction_count,
+                device_label,
+            )
+
+    if progress_cb:
+        progress_cb(1.0, f"Transcription complete ({device_label})", reaction_count, device_label)
+
+    return full_text_parts, segments_out, words_out, info.language
 
 
 def _transcribe_sync(
     video_path: str,
     language: Optional[str],
     word_timestamps: bool,
+    wav_path: Optional[Path] = None,
+    duration_s: float = 0.0,
+    progress_cb: Optional[Callable[[float, str, int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> dict:
-    import subprocess
-    import tempfile
+    owned_wav = False
+    target_wav = wav_path
+    if target_wav is None or not target_wav.exists():
+        target_wav = Path(tempfile.mktemp(suffix=".wav"))
+        owned_wav = True
 
-    wav_path = Path(tempfile.mktemp(suffix=".wav"))
     try:
-        subprocess.run(
-            [
-                "ffmpeg", "-i", video_path,
-                "-vn", "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1",
-                str(wav_path), "-y",
-            ],
-            capture_output=True,
-            check=True,
-        )
+        if owned_wav:
+            extract_audio_wav(
+                video_path,
+                target_wav,
+                sample_rate=16000,
+                duration_s=duration_s,
+                cancel_event=cancel_event,
+            )
 
-        audio = _load_pcm16_wav_mono(wav_path)
-        model = _get_model()
+        audio = _load_pcm16_wav_mono(target_wav)
+        total_duration_s = duration_s if duration_s > 0 else (len(audio) / 16000.0)
+        model, device_label = _get_model(progress_cb=progress_cb, cancel_event=cancel_event)
 
         try:
-            segments_iter, info = model.transcribe(
-                audio,
-                language=language,
-                word_timestamps=word_timestamps,
-                vad_filter=True,
+            full_text_parts, segments_out, words_out, lang = _run_segments(
+                model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event
             )
-            segments_list = list(segments_iter)
         except RuntimeError as exc:
             err_lower = str(exc).lower()
-            if any(tok in err_lower for tok in ("cublas", "cudnn", "cuda")):
-                model = _get_model(force_cpu=True)
-                segments_iter, info = model.transcribe(
-                    audio,
-                    language=language,
-                    word_timestamps=word_timestamps,
-                    vad_filter=True,
+            if any(tok in err_lower for tok in ("cublas", "cudnn", "cuda", "out of memory")):
+                model, device_label = _get_model(force_cpu=True, progress_cb=progress_cb, cancel_event=cancel_event)
+                full_text_parts, segments_out, words_out, lang = _run_segments(
+                    model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event
                 )
-                segments_list = list(segments_iter)
             else:
                 raise
-
-        full_text_parts: list[str] = []
-        segments_out: list[dict] = []
-        words_out: list[dict] = []
-
-        for segment in segments_list:
-            full_text_parts.append(segment.text.strip())
-            seg_data = {
-                "start": segment.start,
-                "end": segment.end,
-                "text": segment.text.strip(),
-            }
-            segments_out.append(seg_data)
-
-            if segment.words:
-                for w in segment.words:
-                    word_lower = w.word.strip().lower()
-                    is_reaction = any(r in word_lower for r in REACTION_WORDS)
-                    words_out.append({
-                        "word": w.word.strip(),
-                        "start": w.start,
-                        "end": w.end,
-                        "probability": round(w.probability, 3),
-                        "is_reaction": is_reaction,
-                    })
 
         return {
             "text": " ".join(full_text_parts),
             "segments": segments_out,
             "words": words_out,
-            "language": info.language,
+            "language": lang,
+            "device": device_label,
         }
     finally:
-        wav_path.unlink(missing_ok=True)
+        if owned_wav:
+            target_wav.unlink(missing_ok=True)

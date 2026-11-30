@@ -251,6 +251,8 @@ CREATE TABLE IF NOT EXISTS processing_jobs (
     clips_found INTEGER DEFAULT 0,
     clips_approved INTEGER DEFAULT 0,
     error TEXT,
+    stage_detail TEXT,
+    device TEXT,
     started_at TEXT,
     completed_at TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))

@@ -82,7 +82,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p src-tauri/binaries
-          for bin in clipper-sidecar ffmpeg ffprobe; do
+          for bin in clipper-sidecar ffmpeg; do
             touch "src-tauri/binaries/${bin}-x86_64-unknown-linux-gnu"
             chmod +x "src-tauri/binaries/${bin}-x86_64-unknown-linux-gnu"
           done
@@ -91,7 +91,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           New-Item -ItemType Directory -Force -Path src-tauri/binaries | Out-Null
-          foreach ($bin in @("clipper-sidecar", "ffmpeg", "ffprobe")) {
+          foreach ($bin in @("clipper-sidecar", "ffmpeg")) {
             New-Item -ItemType File -Force -Path "src-tauri/binaries/${bin}-x86_64-pc-windows-msvc.exe" | Out-Null
           }
 

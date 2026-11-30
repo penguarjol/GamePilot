@@ -63,15 +63,25 @@ def burn_captions(input_path: str, output_path: str, srt_path: str, style: str =
     return output_path
 
 
+def _probe_duration_s(video_path: str) -> float:
+    """Read video duration in seconds via OpenCV without requiring ffprobe."""
+    import cv2
+
+    cap = cv2.VideoCapture(video_path)
+    try:
+        fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
+        frame_count = cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0
+        if fps <= 0.0 or frame_count <= 0.0:
+            raise RuntimeError(f"Could not determine duration for {video_path}")
+        return float(frame_count / fps)
+    finally:
+        cap.release()
+
+
 def apply_transition(clip_a: str, clip_b: str, output_path: str, transition_type: str = "fade", duration_s: float = 0.5) -> str:
     """Apply a transition between two clips using xfade."""
-    import json
-    probe = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", clip_a],
-        capture_output=True, text=True,
-    )
-    dur_a = float(json.loads(probe.stdout)["format"]["duration"])
-    offset = dur_a - duration_s
+    dur_a = _probe_duration_s(clip_a)
+    offset = max(0.0, dur_a - duration_s)
 
     cmd = [
         "ffmpeg",

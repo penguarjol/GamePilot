@@ -442,6 +442,36 @@ async def list_sfx():
     return {"sounds": sounds}
 
 
+# ── Self-Test ────────────────────────────────────────────────────────────────
+
+def _run_self_test() -> None:
+    """Verify bundled assets, ML runtime, and VAD ONNX model inside frozen builds."""
+    sfx_dir = resource_dir(__file__) / "sfx"
+    sfx_files = list(sfx_dir.glob("*.wav")) + list(sfx_dir.glob("*.mp3")) if sfx_dir.exists() else []
+    if not sfx_files:
+        raise RuntimeError(f"Bundled SFX assets missing in {sfx_dir}")
+
+    import cv2  # noqa: F401
+    import librosa  # noqa: F401
+    import scenedetect  # noqa: F401
+    from faster_whisper.vad import get_vad_model
+
+    vad = get_vad_model()
+    if vad is None:
+        raise RuntimeError("faster_whisper VAD model failed to initialize")
+
+    print(
+        json.dumps(
+            {
+                "status": "ok",
+                "sfx_count": len(sfx_files),
+                "vad_loaded": True,
+            }
+        ),
+        flush=True,
+    )
+
+
 # ── Entrypoint ───────────────────────────────────────────────────────────────
 
 def main():
@@ -458,7 +488,12 @@ def main():
     )
     parser.add_argument("--token", type=str, default=None, help="Per-launch auth token")
     parser.add_argument("--parent-pid", type=int, default=None, help="Tauri parent PID for watchdog")
+    parser.add_argument("--self-test", action="store_true", help="Verify bundled assets and ML runtime, then exit")
     args = parser.parse_args()
+
+    if args.self_test:
+        _run_self_test()
+        return
 
     LAUNCH_TOKEN = args.token
     PARENT_PID = args.parent_pid

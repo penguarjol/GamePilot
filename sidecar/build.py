@@ -90,6 +90,12 @@ def build():
     for hi in hidden_imports:
         cmd.extend(["--hidden-import", hi])
 
+    for pkg in ("faster_whisper", "librosa"):
+        cmd.extend(["--collect-data", pkg])
+
+    for pkg in ("ctranslate2", "onnxruntime"):
+        cmd.extend(["--collect-binaries", pkg])
+
     sfx_dir = SIDECAR_DIR / "sfx"
     if sfx_dir.exists():
         cmd.extend(["--add-data", f"{sfx_dir}{os.pathsep}sfx"])

@@ -163,14 +163,16 @@ jobs:
           Write-Host "Sidecar binary size:"
           Get-ChildItem src-tauri/binaries/clipper-sidecar* | Format-Table Name, Length
 
-      - name: Restore cached FFmpeg binaries
+      - name: Verify frozen sidecar assets and VAD runtime
+        run: |
+          & "src-tauri/binaries/clipper-sidecar-x86_64-pc-windows-msvc.exe" --self-test
+
+      - name: Restore cached FFmpeg binary
         id: ffmpeg-cache
         uses: actions/cache@v4
         with:
-          path: |
-            src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
-            src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe
-          key: ffmpeg-win64-v1
+          path: src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe
+          key: ffmpeg-win64-v2
 
       - name: Download FFmpeg
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
@@ -179,9 +181,7 @@ jobs:
           Invoke-WebRequest -Uri $ffmpegUrl -OutFile ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-tmp
           $ffmpegBin = Get-ChildItem -Path ffmpeg-tmp -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-          $ffprobeBin = Get-ChildItem -Path ffmpeg-tmp -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
           Copy-Item $ffmpegBin.FullName "src-tauri/binaries/ffmpeg-x86_64-pc-windows-msvc.exe"
-          Copy-Item $ffprobeBin.FullName "src-tauri/binaries/ffprobe-x86_64-pc-windows-msvc.exe"
           Remove-Item -Recurse ffmpeg-tmp, ffmpeg.zip
 
       - name: Verify bundled binaries

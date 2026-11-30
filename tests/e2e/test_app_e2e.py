@@ -972,8 +972,18 @@ def main() -> None:
                 page.get_by_role("button", name="Resume Queue", exact=True).click()
                 time.sleep(0.3)
 
-                # Verify One-Click Beat-Synced & Speed-Ramped Montage Compilation (stitches 2 real clips + music!)
-                two_clips = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 20 }).then(cs => cs.filter(c => c.clip_path).slice(0, 2).map(c => c.id))") or []
+                # Verify One-Click Beat-Synced & Speed-Ramped Montage Compilation (stitches 2 real same-game clips + music!)
+                two_clips = page.evaluate("""() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 50 }).then(cs => {
+                    const byGame = {};
+                    for (const c of cs) {
+                        if (!c.clip_path) continue;
+                        const g = (c.game_id || '').toLowerCase();
+                        if (!g) continue;
+                        (byGame[g] = byGame[g] || []).push(c.id);
+                    }
+                    const best = Object.values(byGame).find(ids => ids.length >= 2) || [];
+                    return best.slice(0, 2);
+                })""") or []
                 if len(two_clips) >= 2:
                     beat_wav = Path(tmp) / "e2e_beat_track.wav"
                     subprocess.run(

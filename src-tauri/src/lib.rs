@@ -4966,9 +4966,35 @@ fn generate_cs2_gsi_config(state: tauri::State<'_, AppState>) -> Result<serde_js
 
 // ── One-Click Themed Montage / Compilation Builder ───────────────────────────
 
+fn validate_single_game_montage(clips: &[clipper::clips::Clip]) -> Result<Option<String>, String> {
+    let mut distinct_games: Vec<String> = Vec::new();
+    for clip in clips {
+        let normalized = clip
+            .game_id
+            .as_deref()
+            .map(|g| g.trim().to_lowercase())
+            .filter(|g| !g.is_empty())
+            .unwrap_or_else(|| "unknown".to_string());
+        if !distinct_games.contains(&normalized) {
+            distinct_games.push(normalized);
+        }
+    }
+    if distinct_games.len() > 1 {
+        return Err(format!(
+            "Montages must contain clips from a single game (found: {}). Select clips from one game only.",
+            distinct_games.join(", ")
+        ));
+    }
+    Ok(distinct_games
+        .into_iter()
+        .next()
+        .filter(|g| g != "unknown"))
+}
+
 #[tauri::command]
 async fn build_themed_compilation(
     theme: Option<String>,
+    game_id: Option<String>,
     clip_ids: Option<Vec<String>>,
     title: Option<String>,
     title_card: Option<String>,
@@ -4980,6 +5006,10 @@ async fn build_themed_compilation(
 ) -> Result<serde_json::Value, String> {
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
     let mut selected_clips: Vec<clipper::clips::Clip> = Vec::new();
+    let requested_game = game_id
+        .as_deref()
+        .map(|g| g.trim().to_lowercase())
+        .filter(|g| !g.is_empty());
 
     if let Some(ids) = clip_ids {
         for cid in ids {
@@ -4990,14 +5020,42 @@ async fn build_themed_compilation(
     } else if let Some(ref th) = theme {
         let all = clipper::clips::list_clips(&state.db, None, None, 200)?;
         let th_low = th.trim().to_lowercase();
+        let mut by_game: std::collections::BTreeMap<String, Vec<clipper::clips::Clip>> =
+            std::collections::BTreeMap::new();
         for c in all {
             if c.collection_theme
                 .as_deref()
                 .is_some_and(|t| t.trim().to_lowercase() == th_low)
                 && matches!(c.status.as_str(), "approved" | "scored" | "favorite")
             {
-                selected_clips.push(c);
+                let cg = c
+                    .game_id
+                    .as_deref()
+                    .map(|g| g.trim().to_lowercase())
+                    .filter(|g| !g.is_empty());
+                if let Some(ref req_g) = requested_game {
+                    if cg.as_deref() == Some(req_g.as_str()) {
+                        selected_clips.push(c);
+                    }
+                } else if let Some(g) = cg {
+                    by_game.entry(g).or_default().push(c);
+                }
             }
+        }
+        if requested_game.is_none() {
+            if let Some((_, best_bucket)) = by_game.into_iter().max_by_key(|(_, v)| v.len()) {
+                selected_clips = best_bucket;
+            }
+        }
+    }
+
+    let verified_game_id = validate_single_game_montage(&selected_clips)?;
+    if let (Some(req_g), Some(actual_g)) = (requested_game.as_deref(), verified_game_id.as_deref()) {
+        if req_g != actual_g {
+            return Err(format!(
+                "Montage clips belong to '{}' instead of requested game '{}'.",
+                actual_g, req_g
+            ));
         }
     }
 
@@ -5090,7 +5148,7 @@ async fn build_themed_compilation(
         .iter()
         .map(|c| c.duration_ms.unwrap_or((c.end_time_ms - c.start_time_ms).max(1000)))
         .sum();
-    let game_id = selected_clips.first().and_then(|c| c.game_id.clone());
+    let game_id = verified_game_id.or_else(|| selected_clips.first().and_then(|c| c.game_id.clone()));
 
     let new_clip = clipper::clips::Clip {
         id: comp_id.clone(),
@@ -6208,5 +6266,40 @@ mod job_lifecycle_tests {
         fallback_clip.id = "clip-midpoint".to_string();
         fallback_clip.rationale = None;
         assert_eq!(compute_clip_impact_ms(&db, &fallback_clip), 6000);
+    }
+
+    #[test]
+    fn single_game_montage_validation_blocks_mixed_games() {
+        let make_clip = |id: &str, game: Option<&str>| clipper::clips::Clip {
+            id: id.to_string(),
+            session_id: None,
+            game_id: game.map(|s| s.to_string()),
+            source_video: "vod.mp4".to_string(),
+            clip_path: None,
+            edited_clip_path: None,
+            start_time_ms: 0,
+            end_time_ms: 10_000,
+            duration_ms: Some(10_000),
+            status: "approved".to_string(),
+            composite_score: Some(85.0),
+            decima_confidence: Some(0.9),
+            thumbnail_path: None,
+            title: Some("Clip".to_string()),
+            transcript: None,
+            transcript_segments: None,
+            rationale: None,
+            mood_scores: None,
+            format_recommendation: None,
+            collection_theme: Some("Funny Comms".to_string()),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+
+        let same_game = vec![make_clip("c1", Some("league")), make_clip("c2", Some("League"))];
+        assert_eq!(validate_single_game_montage(&same_game).unwrap(), Some("league".to_string()));
+
+        let mixed = vec![make_clip("c1", Some("league")), make_clip("c2", Some("pubg"))];
+        let err = validate_single_game_montage(&mixed).unwrap_err();
+        assert!(err.contains("single game"), "unexpected error: {}", err);
+        assert!(err.contains("league") && err.contains("pubg"), "unexpected error: {}", err);
     }
 }

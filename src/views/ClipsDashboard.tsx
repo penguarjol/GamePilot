@@ -97,6 +97,8 @@ function videoBasename(path: string): string {
 
 interface ThemedMontageGroup {
   key: string;
+  gameId: string;
+  gameLabel: string;
   theme: string;
   clipIds: string[];
   count: number;
@@ -117,18 +119,22 @@ interface NativeMusicAsset {
   path: string;
 }
 
-function buildThemedGroups(clips: Clip[]): ThemedMontageGroup[] {
-  const buckets = new Map<string, { theme: string; clips: Clip[] }>();
+function buildThemedGroups(clips: Clip[], activeGameFilter: string = "All"): ThemedMontageGroup[] {
+  const buckets = new Map<string, { gameId: string; theme: string; clips: Clip[] }>();
   for (const clip of clips) {
     if (clip.status === "rejected") continue;
     const rawTheme = (clip.collection_theme ?? "").trim();
     if (!rawTheme) continue;
-    const key = rawTheme.toLowerCase();
+    const gameId = (clip.game_id ?? "").trim().toLowerCase();
+    // Never mix different games (or unknown game with a known game) in one montage
+    if (!gameId) continue;
+    if (activeGameFilter !== "All" && gameId !== activeGameFilter.toLowerCase()) continue;
+    const key = `${gameId}::${rawTheme.toLowerCase()}`;
     const existing = buckets.get(key);
     if (existing) {
       existing.clips.push(clip);
     } else {
-      buckets.set(key, { theme: rawTheme, clips: [clip] });
+      buckets.set(key, { gameId, theme: rawTheme, clips: [clip] });
     }
   }
   const groups: ThemedMontageGroup[] = [];
@@ -139,12 +145,16 @@ function buildThemedGroups(clips: Clip[]): ThemedMontageGroup[] {
     );
     groups.push({
       key,
+      gameId: bucket.gameId,
+      gameLabel: formatGameLabel(bucket.gameId),
       theme: bucket.theme,
       clipIds: ordered.map(c => c.id),
       count: ordered.length,
     });
   }
-  return groups.sort((a, b) => b.count - a.count || a.theme.localeCompare(b.theme));
+  return groups.sort(
+    (a, b) => b.count - a.count || a.gameLabel.localeCompare(b.gameLabel) || a.theme.localeCompare(b.theme)
+  );
 }
 
 export function ClipsDashboard() {
@@ -216,7 +226,7 @@ export function ClipsDashboard() {
 
   const approved = clips.filter(c => c.status === "approved").length;
   const pending = clips.filter(c => c.status === "detected" || c.status === "scored").length;
-  const themedGroups = buildThemedGroups(clips);
+  const themedGroups = buildThemedGroups(clips, gameFilter);
 
   const handleBrowseMontageMusic = async () => {
     try {
@@ -236,13 +246,15 @@ export function ClipsDashboard() {
   const handleBuildMontage = async (group: ThemedMontageGroup) => {
     if (buildingThemeKey) return;
     setBuildingThemeKey(group.key);
-    toast.info(`Building "${group.theme}" montage from ${group.count} clips...`);
+    const montageLabel = `${group.gameLabel} · ${group.theme}`;
+    toast.info(`Building "${montageLabel}" montage from ${group.count} clips...`);
     try {
       const res = await invoke<CompilationResult>("build_themed_compilation", {
         theme: group.theme,
+        gameId: group.gameId,
         clipIds: group.clipIds,
         transition: "fade",
-        titleCard: group.theme,
+        titleCard: montageLabel,
         musicPath: montageMusicPath.trim() || null,
         beatSync: montageBeatSync,
         speedRamp: montageSpeedRamp,
@@ -253,7 +265,7 @@ export function ClipsDashboard() {
         res?.speed_ramped ? "speed-ramped" : "",
       ].filter(Boolean).join(", ");
       toast.success(
-        `Montage ready: "${group.theme}" (${res?.clips_used ?? group.count} clips${secs > 0 ? `, ${secs}s` : ""}${extras ? ` · ${extras}` : ""})`
+        `Montage ready: "${montageLabel}" (${res?.clips_used ?? group.count} clips${secs > 0 ? `, ${secs}s` : ""}${extras ? ` · ${extras}` : ""})`
       );
       await loadClips();
     } catch (e) {
@@ -470,6 +482,9 @@ export function ClipsDashboard() {
                     key={group.key}
                     className="flex items-center gap-2 rounded-md border border-border bg-background/80 px-2.5 py-1.5 text-xs"
                   >
+                    <Badge variant="outline" className="text-[10px] capitalize">
+                      {group.gameLabel}
+                    </Badge>
                     <Badge variant="secondary" className="text-[11px]">
                       {group.theme} ({group.count} clips)
                     </Badge>

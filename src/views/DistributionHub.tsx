@@ -44,6 +44,18 @@ interface BatchScheduleResult {
   message?: string;
 }
 
+interface ViralThumbnailVariant {
+  style: string;
+  label: string;
+  path: string;
+  peak_ms: number;
+}
+
+interface ViralThumbnailsResult {
+  hook_text: string;
+  variants: ViralThumbnailVariant[];
+}
+
 function formatViralSourceLabel(source: string): string {
   const s = source.toLowerCase();
   if (s.includes("scrapebadger") || s.includes("tiktok")) return "ScrapeBadger TikTok";
@@ -144,6 +156,10 @@ export function DistributionHub() {
   const [exportingPack, setExportingPack] = useState(false);
   const [lastExportPack, setLastExportPack] = useState<ExportPackResult | null>(null);
 
+  const [generatingThumbnails, setGeneratingThumbnails] = useState(false);
+  const [thumbnailVariants, setThumbnailVariants] = useState<ViralThumbnailVariant[]>([]);
+  const [activeThumbnailPath, setActiveThumbnailPath] = useState<string | null>(null);
+
   const refreshStatus = useCallback(async (urlToCheck: string, keyToCheck: string) => {
     setChecking(true);
     try {
@@ -220,6 +236,8 @@ export function DistributionHub() {
     setCaption(buildDefaultCaption(selectedClip));
     setUseAiEdit(Boolean(selectedClip.edited_clip_path));
     setLastExportPack(null);
+    setThumbnailVariants([]);
+    setActiveThumbnailPath(selectedClip.thumbnail_path ?? null);
   }, [selectedClip?.id]);
 
   const saveAndConnect = async (overrideUrl?: string, overrideKey?: string) => {
@@ -435,6 +453,46 @@ export function DistributionHub() {
       toast.error(`Batch schedule failed: ${e}`);
     } finally {
       setBatchScheduling(false);
+    }
+  };
+
+  const handleGenerateThumbnails = async () => {
+    if (!selectedClip || generatingThumbnails) return;
+    setGeneratingThumbnails(true);
+    toast.info("Generating 3 AI viral thumbnail variants...");
+    try {
+      const res = await invoke<ViralThumbnailsResult>("generate_viral_thumbnails", {
+        clipId: selectedClip.id,
+      });
+      const variants = Array.isArray(res?.variants) ? res.variants : [];
+      setThumbnailVariants(variants);
+      if (variants.length > 0) {
+        toast.success(`Generated ${variants.length} AI thumbnail variants`);
+      } else {
+        toast.info("No thumbnail variants returned");
+      }
+    } catch (e) {
+      toast.error(`Thumbnail generation failed: ${e}`);
+    } finally {
+      setGeneratingThumbnails(false);
+    }
+  };
+
+  const handleSelectThumbnail = async (variant: ViralThumbnailVariant) => {
+    if (!selectedClip) return;
+    try {
+      const res = await invoke<{ clip_id: string; thumbnail_path: string }>("set_clip_thumbnail", {
+        clipId: selectedClip.id,
+        thumbnailPath: variant.path,
+      });
+      const chosen = res?.thumbnail_path || variant.path;
+      setActiveThumbnailPath(chosen);
+      setClips(prev =>
+        prev.map(c => (c.id === selectedClip.id ? { ...c, thumbnail_path: chosen } : c))
+      );
+      toast.success(`Selected "${variant.label}" cover thumbnail`);
+    } catch (e) {
+      toast.error(`Failed to set thumbnail: ${e}`);
     }
   };
 
@@ -668,7 +726,7 @@ export function DistributionHub() {
                 </div>
 
                 {selectedClip && (
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div className="flex gap-1">
                       <Button
                         variant={!useAiEdit ? "default" : "outline"}
@@ -688,14 +746,25 @@ export function DistributionHub() {
                         AI Edit MP4
                       </Button>
                     </div>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className="text-xs h-7"
-                      onClick={() => navigate(`/editor?clipId=${selectedClip.id}`)}
-                    >
-                      Open in Editor
-                    </Button>
+                    <div className="flex gap-1 items-center">
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        className="text-xs h-7"
+                        disabled={generatingThumbnails || !selectedClip}
+                        onClick={handleGenerateThumbnails}
+                      >
+                        {generatingThumbnails ? "Generating..." : "Generate AI Thumbnail"}
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-xs h-7"
+                        onClick={() => navigate(`/editor?clipId=${selectedClip.id}`)}
+                      >
+                        Open in Editor
+                      </Button>
+                    </div>
                   </div>
                 )}
 
@@ -712,6 +781,46 @@ export function DistributionHub() {
                 ) : (
                   <div className="rounded-lg bg-muted aspect-video flex items-center justify-center text-xs text-muted-foreground">
                     No MP4 file rendered for this clip yet
+                  </div>
+                )}
+
+                {thumbnailVariants.length > 0 && (
+                  <div className="space-y-1.5 rounded-md bg-muted/40 border border-border/60 p-2">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-medium">AI Viral Covers (Pick Thumbnail)</span>
+                      <span className="text-muted-foreground">1280×720</span>
+                    </div>
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {thumbnailVariants.map(variant => {
+                        const isActive = activeThumbnailPath === variant.path;
+                        return (
+                          <button
+                            key={`${variant.style}-${variant.path}`}
+                            type="button"
+                            onClick={() => handleSelectThumbnail(variant)}
+                            className={`text-left rounded overflow-hidden border transition-all ${
+                              isActive
+                                ? "border-primary ring-2 ring-primary/60 bg-primary/10"
+                                : "border-border hover:border-primary/60 bg-background/60"
+                            }`}
+                          >
+                            <div className="aspect-video bg-black overflow-hidden">
+                              <img
+                                src={convertFileSrc(variant.path)}
+                                alt={variant.label}
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                            <div className="px-1.5 py-1 flex items-center justify-between gap-1 text-[10px]">
+                              <span className="font-medium truncate">{variant.label}</span>
+                              {isActive && (
+                                <Badge variant="default" className="text-[9px] h-4 px-1 shrink-0">Active</Badge>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 )}
               </div>

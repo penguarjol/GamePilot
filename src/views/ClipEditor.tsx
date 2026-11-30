@@ -152,6 +152,106 @@ interface CaptionSegment {
   start: number;
   end: number;
   text: string;
+  speaker_id?: string;
+}
+
+interface SpeakerProfile {
+  speaker_id: string;
+  name: string;
+  color: string;
+}
+
+const DEFAULT_SPEAKER_PROFILES: SpeakerProfile[] = [
+  { speaker_id: "speaker_0", name: "You", color: "#22d3ee" },
+  { speaker_id: "speaker_1", name: "Squadmate 1", color: "#facc15" },
+  { speaker_id: "speaker_2", name: "Squadmate 2", color: "#34d399" },
+  { speaker_id: "speaker_3", name: "Squadmate 3", color: "#fb7185" },
+];
+
+type OverlayEffect =
+  | "none"
+  | "pop_in"
+  | "fade_out"
+  | "fade_inout"
+  | "shake"
+  | "spin"
+  | "explosion";
+
+type OverlayPairedSfx =
+  | "none"
+  | "explosion"
+  | "vine_boom"
+  | "airhorn"
+  | "bruh"
+  | "sad_violin"
+  | "mlg_hitmarker"
+  | "ding";
+
+const OVERLAY_EFFECTS: Array<{ id: OverlayEffect; label: string }> = [
+  { id: "none", label: "None" },
+  { id: "pop_in", label: "Pop In" },
+  { id: "fade_out", label: "Fade Away" },
+  { id: "fade_inout", label: "Fade In & Out" },
+  { id: "shake", label: "Shake" },
+  { id: "spin", label: "Spin" },
+  { id: "explosion", label: "Explosion Burst" },
+];
+
+const OVERLAY_PAIRED_SFX: Array<{ id: OverlayPairedSfx; label: string }> = [
+  { id: "none", label: "None" },
+  { id: "explosion", label: "Explosion Boom" },
+  { id: "vine_boom", label: "Vine Boom" },
+  { id: "airhorn", label: "Airhorn" },
+  { id: "bruh", label: "Bruh" },
+  { id: "sad_violin", label: "Sad Violin" },
+  { id: "mlg_hitmarker", label: "Hitmarker" },
+  { id: "ding", label: "Ding" },
+];
+
+interface CompositionOverlayItem {
+  id: string;
+  type: string;
+  source: SegmentSource;
+  x: number;
+  y: number;
+  scale: number;
+  start_s: number;
+  duration_s: number;
+  effect: OverlayEffect;
+  paired_sfx: OverlayPairedSfx;
+}
+
+interface ViralThumbnailVariant {
+  style: string;
+  label: string;
+  path: string;
+  peak_ms: number;
+}
+
+interface ViralThumbnailsResult {
+  hook_text: string;
+  variants: ViralThumbnailVariant[];
+}
+
+function isVisualOverlayItem(seg: CompositionOverlayItem): boolean {
+  return (
+    seg.source.type === "gif" ||
+    seg.source.type === "sticker" ||
+    seg.source.type === "image" ||
+    seg.source.type === "text" ||
+    seg.type === "meme_text" ||
+    seg.type === "badge"
+  );
+}
+
+function overlayDisplayLabel(seg: CompositionOverlayItem): string {
+  if ("name" in seg.source && seg.source.name) return seg.source.name;
+  if ("content" in seg.source && seg.source.content) return seg.source.content;
+  if ("giphy_id" in seg.source && seg.source.giphy_id) return seg.source.giphy_id;
+  if ("path" in seg.source && seg.source.path) {
+    return seg.source.path.split(/[/\\]/).pop() || seg.type;
+  }
+  return seg.type;
 }
 
 function markerColor(type: string): string {
@@ -189,6 +289,65 @@ function AudioBrowser({
   const [freesoundQuery, setFreesoundQuery] = useState("gaming");
   const [freesoundList, setFreesoundList] = useState<Array<{ id: number; name: string; username: string; duration: number; previewUrl: string }>>([]);
   const [loading, setLoading] = useState(false);
+  const [playingUrl, setPlayingUrl] = useState<string | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
+
+  const stopPreviewAudio = useCallback(() => {
+    const current = previewAudioRef.current;
+    if (current) {
+      current.onended = null;
+      current.onerror = null;
+      current.pause();
+      try {
+        current.currentTime = 0;
+      } catch {
+        /* ignore seek reset on unloaded stream */
+      }
+      current.src = "";
+      previewAudioRef.current = null;
+    }
+    setPlayingUrl(null);
+  }, []);
+
+  const togglePreviewAudio = useCallback(
+    (url: string, errorMessage = "Cannot play audio") => {
+      if (!url) return;
+      if (playingUrl === url && previewAudioRef.current) {
+        stopPreviewAudio();
+        return;
+      }
+      stopPreviewAudio();
+      const audio = new Audio(url);
+      previewAudioRef.current = audio;
+      setPlayingUrl(url);
+      audio.onended = () => {
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+          setPlayingUrl(null);
+        }
+      };
+      audio.onerror = () => {
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+          setPlayingUrl(null);
+        }
+      };
+      audio.play().catch(() => {
+        if (previewAudioRef.current === audio) {
+          previewAudioRef.current = null;
+          setPlayingUrl(null);
+        }
+        toast.error(errorMessage);
+      });
+    },
+    [playingUrl, stopPreviewAudio]
+  );
+
+  useEffect(() => {
+    return () => {
+      stopPreviewAudio();
+    };
+  }, [stopPreviewAudio]);
 
   const loadSfx = async () => {
     try {
@@ -261,18 +420,26 @@ function AudioBrowser({
             {sfxList.length === 0 && localSfx.length === 0 && (
               <p className="text-xs text-muted-foreground">No sound effects loaded. Check clip processing status.</p>
             )}
-            {sfxList.map(s => (
-              <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
-                <span className="text-xs truncate">{s.name}</span>
-                <div className="flex gap-1 shrink-0">
-                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                    const audio = new Audio(convertFileSrc(s.path));
-                    audio.play().catch(() => toast.error("Cannot play audio"));
-                  }}>Play</Button>
-                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} — click Apply & Render Preview`); }}>Add</Button>
+            {sfxList.map(s => {
+              const previewSrc = convertFileSrc(s.path);
+              const isTrackPlaying = playingUrl === previewSrc;
+              return (
+                <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
+                  <span className="text-xs truncate">{s.name}</span>
+                  <div className="flex gap-1 shrink-0">
+                    <Button
+                      variant={isTrackPlaying ? "secondary" : "ghost"}
+                      size="sm"
+                      className="text-xs h-5 px-1"
+                      onClick={() => togglePreviewAudio(previewSrc, "Cannot play audio")}
+                    >
+                      {isTrackPlaying ? "Stop" : "Play"}
+                    </Button>
+                    <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} — click Apply & Render Preview`); }}>Add</Button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
 
           <div className="space-y-1 pt-1 border-t border-border/60">
@@ -288,21 +455,29 @@ function AudioBrowser({
               <p className="text-[11px] text-muted-foreground">Drop .wav or .mp3 files into your local SFX folder for instant zero-key sounds.</p>
             ) : (
               <div className="space-y-1 max-h-28 overflow-y-auto">
-                {localSfx.map(s => (
-                  <div key={s.path} className="flex items-center justify-between bg-muted/40 rounded px-2 py-1">
-                    <span className="text-xs truncate">{s.name}</span>
-                    <div className="flex gap-1 shrink-0">
-                      <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                        const audio = new Audio(convertFileSrc(s.path));
-                        audio.play().catch(() => toast.error("Cannot play audio"));
-                      }}>Play</Button>
-                      <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                        onAdd({ type: "audio", path: s.path, url: s.path, name: s.name, artist: "Local SFX" });
-                        toast.success(`Added local SFX "${s.name}"`);
-                      }}>Add</Button>
+                {localSfx.map(s => {
+                  const previewSrc = convertFileSrc(s.path);
+                  const isTrackPlaying = playingUrl === previewSrc;
+                  return (
+                    <div key={s.path} className="flex items-center justify-between bg-muted/40 rounded px-2 py-1">
+                      <span className="text-xs truncate">{s.name}</span>
+                      <div className="flex gap-1 shrink-0">
+                        <Button
+                          variant={isTrackPlaying ? "secondary" : "ghost"}
+                          size="sm"
+                          className="text-xs h-5 px-1"
+                          onClick={() => togglePreviewAudio(previewSrc, "Cannot play audio")}
+                        >
+                          {isTrackPlaying ? "Stop" : "Play"}
+                        </Button>
+                        <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                          onAdd({ type: "audio", path: s.path, url: s.path, name: s.name, artist: "Local SFX" });
+                          toast.success(`Added local SFX "${s.name}"`);
+                        }}>Add</Button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -316,6 +491,7 @@ function AudioBrowser({
           {trendingSounds.map((s, i) => {
             const creator = s.author || s.artist || "TikTok Audio";
             const uses = typeof s.user_count === "number" ? `${(s.user_count / 1000).toFixed(0)}K uses` : "";
+            const isTrackPlaying = playingUrl === s.play_url;
             return (
               <div key={i} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
                 <div className="min-w-0 flex-1">
@@ -323,10 +499,14 @@ function AudioBrowser({
                   <p className="text-xs text-muted-foreground truncate">{creator}{uses ? ` · ${uses}` : ""}</p>
                 </div>
                 <div className="flex gap-1 shrink-0">
-                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                    const audio = new Audio(s.play_url);
-                    audio.play().catch(() => toast.error("Cannot play preview stream"));
-                  }}>Play</Button>
+                  <Button
+                    variant={isTrackPlaying ? "secondary" : "ghost"}
+                    size="sm"
+                    className="text-xs h-5 px-1"
+                    onClick={() => togglePreviewAudio(s.play_url, "Cannot play preview stream")}
+                  >
+                    {isTrackPlaying ? "Stop" : "Play"}
+                  </Button>
                   <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "audio", url: s.play_url, name: s.title, artist: creator }); toast.success(`Added "${s.title}" — click Apply & Render Preview`); }}>Add</Button>
                 </div>
               </div>
@@ -351,21 +531,28 @@ function AudioBrowser({
           <div className="space-y-1 max-h-40 overflow-y-auto">
             {loading && <p className="text-xs text-muted-foreground">Searching Freesound...</p>}
             {!loading && freesoundList.length === 0 && <p className="text-xs text-muted-foreground">Set a free Freesound API key in Settings to search Creative Commons audio.</p>}
-            {freesoundList.map(s => (
-              <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs font-medium truncate">{s.name}</p>
-                  <p className="text-[11px] text-muted-foreground truncate">{s.username} · {s.duration.toFixed(1)}s</p>
+            {freesoundList.map(s => {
+              const isTrackPlaying = playingUrl === s.previewUrl;
+              return (
+                <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-medium truncate">{s.name}</p>
+                    <p className="text-[11px] text-muted-foreground truncate">{s.username} · {s.duration.toFixed(1)}s</p>
+                  </div>
+                  <div className="flex gap-1 shrink-0">
+                    <Button
+                      variant={isTrackPlaying ? "secondary" : "ghost"}
+                      size="sm"
+                      className="text-xs h-5 px-1"
+                      onClick={() => togglePreviewAudio(s.previewUrl, "Cannot play audio")}
+                    >
+                      {isTrackPlaying ? "Stop" : "Play"}
+                    </Button>
+                    <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "audio", url: s.previewUrl, name: s.name, artist: s.username }); toast.success(`Added "${s.name}"`); }}>Add</Button>
+                  </div>
                 </div>
-                <div className="flex gap-1 shrink-0">
-                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                    const audio = new Audio(s.previewUrl);
-                    audio.play().catch(() => toast.error("Cannot play audio"));
-                  }}>Play</Button>
-                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "audio", url: s.previewUrl, name: s.name, artist: s.username }); toast.success(`Added "${s.name}"`); }}>Add</Button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}
@@ -541,6 +728,20 @@ function GiphyBrowser({
             value={memeTextStartS}
             onChange={e => onMemeTextStartChange(Math.max(0, Number(e.target.value) || 0))}
           />
+          {memeText.trim() && (
+            <Button
+              variant="outline"
+              size="sm"
+              className="h-7 px-2 text-[10px] shrink-0"
+              title="Add as draggable overlay on canvas"
+              onClick={() => {
+                onAdd({ type: "text", content: memeText.trim(), style: "meme_text" });
+                toast.success(`Added draggable meme text "${memeText.trim()}"`);
+              }}
+            >
+              + Layer
+            </Button>
+          )}
         </div>
         {badges.length > 0 && (
           <div className="flex flex-wrap gap-1 pt-1">
@@ -709,9 +910,16 @@ export function ClipEditor() {
 
   const [clip, setClip] = useState<Clip | null>(null);
   const [moments, setMoments] = useState<KeyMoment[]>([]);
-  const [compSegments, setCompSegments] = useState<Array<{ id: string; type: string; source: SegmentSource }>>([]);
+  const [compSegments, setCompSegments] = useState<CompositionOverlayItem[]>([]);
+  const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
   const [audioTracks, setAudioTracks] = useState<AudioTrackItem[]>([]);
   const [loadingTracks, setLoadingTracks] = useState(false);
+  const [speakerProfiles, setSpeakerProfiles] = useState<SpeakerProfile[]>(DEFAULT_SPEAKER_PROFILES);
+
+  const [thumbnailHook, setThumbnailHook] = useState("");
+  const [generatingThumbnails, setGeneratingThumbnails] = useState(false);
+  const [thumbnailVariants, setThumbnailVariants] = useState<ViralThumbnailVariant[]>([]);
+  const [activeThumbnailPath, setActiveThumbnailPath] = useState<string | null>(null);
 
   const [viewMode, setViewMode] = useState<"original" | "ai" | "custom">("original");
   const [customPreviewPath, setCustomPreviewPath] = useState<string | null>(null);
@@ -759,13 +967,39 @@ export function ClipEditor() {
   const [exporting, setExporting] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement>(null);
+  const overlayCanvasRef = useRef<HTMLDivElement>(null);
+  const draggingOverlayRef = useRef<{ id: string; pointerId: number } | null>(null);
   // Multi-track synced HTMLAudioElement + Web Audio GainNode refs for real-time >100% boost!
   const audioCtxRef = useRef<AudioContext | null>(null);
   const trackNodesRef = useRef<Map<number, { el: HTMLAudioElement; gain: GainNode }>>(new Map());
 
   const addToComposition = (source: SegmentSource) => {
-    setCompSegments(prev => [...prev, { id: crypto.randomUUID(), type: source.type, source }]);
+    const id = crypto.randomUUID();
+    const resolvedType =
+      source.type === "text" && (source.style === "meme_text" || source.style === "badge")
+        ? source.style
+        : source.type;
+    const item: CompositionOverlayItem = {
+      id,
+      type: resolvedType,
+      source,
+      x: 0.5,
+      y: 0.35,
+      scale: 0.28,
+      start_s: Math.round(currentTime * 10) / 10,
+      duration_s: 2.5,
+      effect: "none",
+      paired_sfx: "none",
+    };
+    setCompSegments(prev => [...prev, item]);
+    if (isVisualOverlayItem(item)) {
+      setSelectedOverlayId(id);
+    }
   };
+
+  const updateOverlayItem = useCallback((id: string, patch: Partial<CompositionOverlayItem>) => {
+    setCompSegments(prev => prev.map(seg => (seg.id === id ? { ...seg, ...patch } : seg)));
+  }, []);
 
   useEffect(() => {
     invoke<NativeAssetsResponse>("list_native_assets")
@@ -773,6 +1007,13 @@ export function ClipEditor() {
       .catch(() => {});
     invoke<BrandPreset[]>("list_brand_presets")
       .then(res => setBrandPresets(Array.isArray(res) ? res : []))
+      .catch(() => {});
+    invoke<SpeakerProfile[]>("list_speaker_profiles")
+      .then(res => {
+        if (Array.isArray(res) && res.length > 0) {
+          setSpeakerProfiles(res);
+        }
+      })
       .catch(() => {});
   }, []);
 
@@ -784,12 +1025,15 @@ export function ClipEditor() {
     setTrimEndOffset(0);
     setLastExportPack(null);
     setCaptionsModified(false);
+    setThumbnailVariants([]);
+    setActiveThumbnailPath(null);
 
     invoke<Clip>("get_clip", { clipId }).then((c) => {
       setClip(c);
       const dur = Math.max(1, ((c.duration_ms ?? (c.end_time_ms - c.start_time_ms)) / 1000));
       setTrimEndOffset(Math.round(dur * 10) / 10);
       setEditedCaptions(parseTranscriptSegments(c.transcript_segments));
+      setActiveThumbnailPath(c.thumbnail_path ?? null);
       if (c.edited_clip_path) {
         setViewMode("ai");
       }
@@ -912,20 +1156,41 @@ export function ClipEditor() {
     [clip?.transcript_segments]
   );
 
-  const activeCaptionText = useMemo(() => {
-    if (!captionsOn || !clip || viewMode === "ai" || viewMode === "custom") return "";
+  const speakerColorFor = useCallback(
+    (speakerId?: string): string | undefined => {
+      if (!speakerId) return undefined;
+      return speakerProfiles.find(p => p.speaker_id === speakerId)?.color;
+    },
+    [speakerProfiles]
+  );
+
+  const activeCaption = useMemo(() => {
+    if (!captionsOn || !clip || viewMode === "ai" || viewMode === "custom") {
+      return { text: "", color: undefined as string | undefined };
+    }
     const absSec = (clip.start_time_ms / 1000) + currentTime;
     const hit = editedCaptions.find(s => absSec >= s.start - 0.1 && absSec <= s.end + 0.15);
-    if (!hit) return "";
+    if (!hit) return { text: "", color: undefined as string | undefined };
+    const color = speakerColorFor(hit.speaker_id);
     if (captionStyle === "hormozi") {
       const words = hit.text.trim().split(/\s+/);
-      if (words.length <= 1) return hit.text.toUpperCase();
+      if (words.length <= 1) return { text: hit.text.toUpperCase(), color };
       const span = Math.max(0.2, hit.end - hit.start);
       const frac = Math.min(0.999, Math.max(0, (absSec - hit.start) / span));
-      return words[Math.floor(frac * words.length)].toUpperCase();
+      return { text: words[Math.floor(frac * words.length)].toUpperCase(), color };
     }
-    return hit.text;
-  }, [captionsOn, clip, viewMode, currentTime, editedCaptions, captionStyle]);
+    return { text: hit.text, color };
+  }, [captionsOn, clip, viewMode, currentTime, editedCaptions, captionStyle, speakerColorFor]);
+
+  const visualOverlays = useMemo(
+    () => compSegments.filter(isVisualOverlayItem),
+    [compSegments]
+  );
+
+  const selectedOverlay = useMemo(
+    () => visualOverlays.find(o => o.id === selectedOverlayId) ?? visualOverlays[0] ?? null,
+    [visualOverlays, selectedOverlayId]
+  );
 
   const activePath =
     viewMode === "custom" && customPreviewPath ? customPreviewPath :
@@ -964,11 +1229,21 @@ export function ClipEditor() {
       crop_x: cropX,
       caption_style: captionStyle,
       caption_segments: editedCaptions,
+      speaker_profiles: speakerProfiles,
       voice_mod: overrideVoice ?? voicePreset,
       transition,
       playback_speed: playbackSpeed,
       track_volumes: trackVolumesPayload(),
-      overlays: compSegments.map(s => s.source),
+      overlays: compSegments.map(s => ({
+        ...s.source,
+        x: s.x,
+        y: s.y,
+        scale: s.scale,
+        start_s: s.start_s,
+        duration_s: s.duration_s,
+        effect: s.effect,
+        paired_sfx: s.paired_sfx,
+      })),
       trim_start_ms: isTrimmed ? startMs : undefined,
       trim_end_ms: isTrimmed ? endMs : undefined,
       music_path: musicPath.trim() || undefined,
@@ -988,10 +1263,18 @@ export function ClipEditor() {
     setCaptionsModified(true);
   };
 
+  const updateCaptionSpeaker = (index: number, speakerId: string) => {
+    setEditedCaptions(prev =>
+      prev.map((seg, i) => (i === index ? { ...seg, speaker_id: speakerId || undefined } : seg))
+    );
+    setCaptionsModified(true);
+  };
+
   const addManualCaption = () => {
     if (!clip) return;
     const baseSec = Math.round(((clip.start_time_ms / 1000) + currentTime) * 10) / 10;
-    setEditedCaptions(prev => [...prev, { start: baseSec, end: baseSec + 2.0, text: "" }]);
+    const defaultSpeakerId = speakerProfiles[0]?.speaker_id ?? "speaker_0";
+    setEditedCaptions(prev => [...prev, { start: baseSec, end: baseSec + 2.0, text: "", speaker_id: defaultSpeakerId }]);
     setCaptionsModified(true);
   };
 
@@ -999,6 +1282,87 @@ export function ClipEditor() {
     setEditedCaptions(originalCaptionSegments);
     setCaptionsModified(false);
     toast.info("Restored original Whisper captions");
+  };
+
+  const handleGenerateThumbnails = async () => {
+    if (!clip || generatingThumbnails) return;
+    setGeneratingThumbnails(true);
+    toast.info("Generating 3 AI viral thumbnail variants...");
+    try {
+      const payload: { clipId: string; hookText?: string } = { clipId: clip.id };
+      if (thumbnailHook.trim()) {
+        payload.hookText = thumbnailHook.trim();
+      }
+      const res = await invoke<ViralThumbnailsResult>("generate_viral_thumbnails", payload);
+      const variants = Array.isArray(res?.variants) ? res.variants : [];
+      setThumbnailVariants(variants);
+      if (res?.hook_text && !thumbnailHook.trim()) {
+        setThumbnailHook(res.hook_text);
+      }
+      if (variants.length > 0) {
+        toast.success(`Generated ${variants.length} viral thumbnail variants`);
+      } else {
+        toast.info("No thumbnail variants returned");
+      }
+    } catch (e) {
+      toast.error(`Thumbnail generation failed: ${e}`);
+    } finally {
+      setGeneratingThumbnails(false);
+    }
+  };
+
+  const handleSelectThumbnail = async (variant: ViralThumbnailVariant) => {
+    if (!clip) return;
+    try {
+      const res = await invoke<{ clip_id: string; thumbnail_path: string }>("set_clip_thumbnail", {
+        clipId: clip.id,
+        thumbnailPath: variant.path,
+      });
+      const chosen = res?.thumbnail_path || variant.path;
+      setActiveThumbnailPath(chosen);
+      setClip(prev => (prev ? { ...prev, thumbnail_path: chosen } : prev));
+      toast.success(`Set "${variant.label}" as clip cover thumbnail`);
+    } catch (e) {
+      toast.error(`Failed to set thumbnail: ${e}`);
+    }
+  };
+
+  const handleOverlayPointerDown = (e: React.PointerEvent<HTMLDivElement>, overlayId: string) => {
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      /* ignore if capture unsupported */
+    }
+    setSelectedOverlayId(overlayId);
+    draggingOverlayRef.current = { id: overlayId, pointerId: e.pointerId };
+  };
+
+  const handleOverlayPointerMove = (e: React.PointerEvent<HTMLDivElement>, overlayId: string) => {
+    if (draggingOverlayRef.current?.id !== overlayId || !overlayCanvasRef.current) return;
+    e.stopPropagation();
+    const rect = overlayCanvasRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const nx = Math.min(0.95, Math.max(0.05, (e.clientX - rect.left) / rect.width));
+    const ny = Math.min(0.95, Math.max(0.05, (e.clientY - rect.top) / rect.height));
+    updateOverlayItem(overlayId, {
+      x: Math.round(nx * 1000) / 1000,
+      y: Math.round(ny * 1000) / 1000,
+    });
+  };
+
+  const handleOverlayPointerUp = (e: React.PointerEvent<HTMLDivElement>, overlayId: string) => {
+    if (draggingOverlayRef.current?.id !== overlayId) return;
+    e.stopPropagation();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      /* ignore */
+    }
+    draggingOverlayRef.current = null;
   };
 
   const pickBackgroundMusic = async () => {
@@ -1277,49 +1641,125 @@ export function ClipEditor() {
               <CardContent className="pt-4 space-y-3">
                 {videoSrc ? (
                   <div className="relative flex justify-center bg-black rounded-lg overflow-hidden">
-                    <video
-                      key={`${clip?.id ?? "v"}-${viewMode}-${videoSrc}`}
-                      ref={videoRef}
-                      src={videoSrc}
-                      controls
-                      muted={useLiveMultiTrackMixer}
-                      onLoadedMetadata={handleVideoLoadedMetadata}
-                      onTimeUpdate={handleVideoTimeUpdate}
-                      onPlay={() => { setIsPlaying(true); syncTracksToVideo("play"); }}
-                      onPause={() => { setIsPlaying(false); syncTracksToVideo("pause"); }}
-                      onSeeked={() => syncTracksToVideo("seek")}
-                      className="rounded-lg"
+                    <div
+                      ref={overlayCanvasRef}
+                      className="relative flex items-center justify-center"
                       style={{
                         maxHeight: format === "16:9" ? 320 : 400,
                         aspectRatio: format === "16:9" ? "16/9" : "9/16",
-                        objectFit: format === "9:16" && verticalLayout !== "blur_canvas" ? "cover" : "contain",
-                        objectPosition: `${Math.round(cropX * 100)}% 50%`,
-                        background: "#000",
                         width: format === "9:16" ? 225 : "100%",
                       }}
-                    />
-                    {memeText.trim() && viewMode === "original" && (
-                      <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-black/75 border border-yellow-400/70 text-yellow-300 font-black text-sm tracking-wider uppercase shadow-lg">
-                        {memeText}
-                      </div>
-                    )}
-                    {activeCaptionText && (
-                      <div
-                        data-testid="live-caption-overlay"
-                        className="pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 px-3 py-1 text-center max-w-[90%]"
-                        style={
-                          captionStyle === "bar"
-                            ? { background: "rgba(0,0,0,0.75)", color: "#fff", fontSize: 16, fontWeight: 700, borderRadius: 4 }
-                            : captionStyle === "karaoke"
-                            ? { color: "#fde047", fontSize: 20, fontWeight: 800, textShadow: "0 2px 6px #000" }
-                            : captionStyle === "hormozi"
-                            ? { color: "#facc15", fontSize: 26, fontWeight: 900, textShadow: "0 3px 8px #000", letterSpacing: "0.04em" }
-                            : { color: "#ffffff", fontSize: 19, fontWeight: 800, textShadow: "0 2px 6px #000" }
-                        }
-                      >
-                        {activeCaptionText}
-                      </div>
-                    )}
+                    >
+                      <video
+                        key={`${clip?.id ?? "v"}-${viewMode}-${videoSrc}`}
+                        ref={videoRef}
+                        src={videoSrc}
+                        controls
+                        muted={useLiveMultiTrackMixer}
+                        onLoadedMetadata={handleVideoLoadedMetadata}
+                        onTimeUpdate={handleVideoTimeUpdate}
+                        onPlay={() => { setIsPlaying(true); syncTracksToVideo("play"); }}
+                        onPause={() => { setIsPlaying(false); syncTracksToVideo("pause"); }}
+                        onSeeked={() => syncTracksToVideo("seek")}
+                        className="rounded-lg w-full h-full"
+                        style={{
+                          objectFit: format === "9:16" && verticalLayout !== "blur_canvas" ? "cover" : "contain",
+                          objectPosition: `${Math.round(cropX * 100)}% 50%`,
+                          background: "#000",
+                        }}
+                      />
+                      {/* Interactive Overlay Positioning Layer (pointer-events only on overlay boxes) */}
+                      {visualOverlays.length > 0 && (
+                        <div
+                          data-testid="overlay-canvas"
+                          className="pointer-events-none absolute inset-0 overflow-hidden"
+                        >
+                          {visualOverlays.map(ov => {
+                            const isSelected = selectedOverlay?.id === ov.id;
+                            const label = overlayDisplayLabel(ov);
+                            return (
+                              <div
+                                key={ov.id}
+                                data-testid={`draggable-overlay-${ov.id}`}
+                                role="button"
+                                tabIndex={0}
+                                aria-label={`Drag overlay ${label}`}
+                                title={`${label} (${Math.round(ov.x * 100)}%, ${Math.round(ov.y * 100)}%) — drag to position`}
+                                onPointerDown={e => handleOverlayPointerDown(e, ov.id)}
+                                onPointerMove={e => handleOverlayPointerMove(e, ov.id)}
+                                onPointerUp={e => handleOverlayPointerUp(e, ov.id)}
+                                onPointerCancel={e => handleOverlayPointerUp(e, ov.id)}
+                                onClick={e => {
+                                  e.stopPropagation();
+                                  setSelectedOverlayId(ov.id);
+                                }}
+                                className={`pointer-events-auto absolute select-none touch-none cursor-grab active:cursor-grabbing rounded transition-shadow ${
+                                  isSelected
+                                    ? "border-2 border-primary ring-2 ring-primary/50 bg-black/25 shadow-lg"
+                                    : "border-2 border-dashed border-yellow-400/80 bg-black/20 hover:border-primary"
+                                }`}
+                                style={{
+                                  left: `${ov.x * 100}%`,
+                                  top: `${ov.y * 100}%`,
+                                  width: `${ov.scale * 100}%`,
+                                  transform: "translate(-50%, -50%)",
+                                }}
+                              >
+                                {ov.source.type === "gif" || ov.source.type === "sticker" ? (
+                                  <img
+                                    src={ov.source.url}
+                                    alt={label}
+                                    draggable={false}
+                                    className="w-full h-auto max-h-36 object-contain pointer-events-none rounded"
+                                  />
+                                ) : ov.source.type === "image" ? (
+                                  <img
+                                    src={ov.source.path ? convertFileSrc(ov.source.path) : (ov.source.url ?? "")}
+                                    alt={label}
+                                    draggable={false}
+                                    className="w-full h-auto max-h-36 object-contain pointer-events-none rounded"
+                                  />
+                                ) : ov.source.type === "text" ? (
+                                  <div className="px-2 py-1 text-center font-black text-xs sm:text-sm tracking-wide uppercase text-yellow-300 drop-shadow">
+                                    {ov.source.content}
+                                  </div>
+                                ) : (
+                                  <div className="px-2 py-1 text-center text-[11px] font-semibold text-white truncate">
+                                    {label}
+                                  </div>
+                                )}
+                                <span className="pointer-events-none absolute -top-4 left-0 rounded bg-black/80 px-1 py-0.5 text-[9px] font-mono text-white/90 whitespace-nowrap">
+                                  {Math.round(ov.x * 100)}%,{Math.round(ov.y * 100)}%
+                                  {ov.effect !== "none" ? ` · ${ov.effect}` : ""}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {memeText.trim() && viewMode === "original" && (
+                        <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-black/75 border border-yellow-400/70 text-yellow-300 font-black text-sm tracking-wider uppercase shadow-lg">
+                          {memeText}
+                        </div>
+                      )}
+                      {activeCaption.text && (
+                        <div
+                          data-testid="live-caption-overlay"
+                          className="pointer-events-none absolute bottom-12 left-1/2 -translate-x-1/2 px-3 py-1 text-center max-w-[90%]"
+                          style={
+                            captionStyle === "bar"
+                              ? { background: "rgba(0,0,0,0.75)", color: activeCaption.color || "#fff", fontSize: 16, fontWeight: 700, borderRadius: 4 }
+                              : captionStyle === "karaoke"
+                              ? { color: activeCaption.color || "#fde047", fontSize: 20, fontWeight: 800, textShadow: "0 2px 6px #000" }
+                              : captionStyle === "hormozi"
+                              ? { color: activeCaption.color || "#facc15", fontSize: 26, fontWeight: 900, textShadow: "0 3px 8px #000", letterSpacing: "0.04em" }
+                              : { color: activeCaption.color || "#ffffff", fontSize: 19, fontWeight: 800, textShadow: "0 2px 6px #000" }
+                          }
+                        >
+                          {activeCaption.text}
+                        </div>
+                      )}
+                    </div>
                   </div>
                 ) : (
                   <div className="aspect-video bg-muted rounded-lg flex items-center justify-center">
@@ -1649,9 +2089,13 @@ export function ClipEditor() {
                             No Whisper transcript segments detected. Click &quot;+ Line&quot; to add manual captions.
                           </p>
                         ) : (
-                          <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                          <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
                             {editedCaptions.map((seg, idx) => {
                               const relStart = clip ? Math.max(0, seg.start - clip.start_time_ms / 1000) : seg.start;
+                              const activeSpeakerId = seg.speaker_id || speakerProfiles[0]?.speaker_id || "speaker_0";
+                              const activeProfile =
+                                speakerProfiles.find(p => p.speaker_id === activeSpeakerId) ?? speakerProfiles[0];
+                              const speakerColor = activeProfile?.color ?? "#22d3ee";
                               return (
                                 <div key={`${idx}-${seg.start}`} className="flex items-center gap-1">
                                   <button
@@ -1666,6 +2110,27 @@ export function ClipEditor() {
                                   >
                                     {relStart.toFixed(1)}s
                                   </button>
+                                  <select
+                                    aria-label={`Caption speaker ${idx + 1}`}
+                                    title={`Speaker: ${activeProfile?.name ?? activeSpeakerId}`}
+                                    className="h-5 max-w-[78px] shrink-0 text-[10px] font-medium rounded-full px-1.5 bg-background border cursor-pointer"
+                                    style={{
+                                      borderColor: speakerColor,
+                                      color: speakerColor,
+                                    }}
+                                    value={activeSpeakerId}
+                                    onChange={e => updateCaptionSpeaker(idx, e.target.value)}
+                                  >
+                                    {speakerProfiles.map(sp => (
+                                      <option
+                                        key={sp.speaker_id}
+                                        value={sp.speaker_id}
+                                        style={{ color: sp.color, backgroundColor: "#0f172a" }}
+                                      >
+                                        ● {sp.name}
+                                      </option>
+                                    ))}
+                                  </select>
                                   <input
                                     type="text"
                                     aria-label={`Caption segment ${idx + 1}`}
@@ -1815,12 +2280,33 @@ export function ClipEditor() {
                         {renderingPreview ? "Rendering..." : "Render Mix"}
                       </Button>
                     </div>
-                    {compSegments.map(seg => (
-                      <div key={seg.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1 text-[11px]">
-                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : ("content" in seg.source ? seg.source.content : seg.id))}</span>
-                        <Button variant="ghost" size="sm" className="h-5 px-1 text-[11px]" onClick={() => setCompSegments(prev => prev.filter(x => x.id !== seg.id))}>Remove</Button>
-                      </div>
-                    ))}
+                    {compSegments.map(seg => {
+                      const visual = isVisualOverlayItem(seg);
+                      const isSel = selectedOverlay?.id === seg.id;
+                      return (
+                        <div
+                          key={seg.id}
+                          className={`flex items-center justify-between rounded px-2 py-1 text-[11px] ${
+                            visual ? "cursor-pointer" : ""
+                          } ${isSel ? "bg-primary/15 border border-primary/50" : "bg-muted/50"}`}
+                          onClick={() => { if (visual) setSelectedOverlayId(seg.id); }}
+                        >
+                          <span className="truncate">{seg.type}: {overlayDisplayLabel(seg)}</span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            className="h-5 px-1 text-[11px]"
+                            onClick={e => {
+                              e.stopPropagation();
+                              setCompSegments(prev => prev.filter(x => x.id !== seg.id));
+                              if (selectedOverlayId === seg.id) setSelectedOverlayId(null);
+                            }}
+                          >
+                            Remove
+                          </Button>
+                        </div>
+                      );
+                    })}
                   </div>
                 )}
               </TabsContent>
@@ -1835,24 +2321,213 @@ export function ClipEditor() {
                   onMemeTextStartChange={setMemeTextStartS}
                 />
                 {compSegments.length > 0 && (
-                  <div className="space-y-1.5 pt-2 border-t border-border">
+                  <div className="space-y-2 pt-2 border-t border-border">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-medium">Added Overlays & Audio ({compSegments.length})</span>
                       <Button variant="secondary" size="sm" className="text-[11px] h-6 px-2" disabled={renderingPreview} onClick={() => handleRenderPreview()}>
                         {renderingPreview ? "Rendering..." : "Render Overlays"}
                       </Button>
                     </div>
-                    {compSegments.map(seg => (
-                      <div key={seg.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1 text-[11px]">
-                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : ("content" in seg.source ? seg.source.content : seg.id))}</span>
-                        <Button variant="ghost" size="sm" className="h-5 px-1 text-[11px]" onClick={() => setCompSegments(prev => prev.filter(x => x.id !== seg.id))}>Remove</Button>
+                    <div className="space-y-1">
+                      {compSegments.map(seg => {
+                        const visual = isVisualOverlayItem(seg);
+                        const isSel = selectedOverlay?.id === seg.id;
+                        return (
+                          <div
+                            key={seg.id}
+                            className={`flex items-center justify-between rounded px-2 py-1 text-[11px] ${
+                              visual ? "cursor-pointer" : ""
+                            } ${isSel ? "bg-primary/15 border border-primary/50" : "bg-muted/50"}`}
+                            onClick={() => { if (visual) setSelectedOverlayId(seg.id); }}
+                          >
+                            <span className="truncate">
+                              {seg.type}: {overlayDisplayLabel(seg)}
+                            </span>
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              className="h-5 px-1 text-[11px]"
+                              onClick={e => {
+                                e.stopPropagation();
+                                setCompSegments(prev => prev.filter(x => x.id !== seg.id));
+                                if (selectedOverlayId === seg.id) setSelectedOverlayId(null);
+                              }}
+                            >
+                              Remove
+                            </Button>
+                          </div>
+                        );
+                      })}
+                    </div>
+
+                    {/* Per-Overlay Inspector (Scale, Timing, Effect & Paired SFX) */}
+                    {selectedOverlay && (
+                      <div className="rounded-md bg-muted/40 border border-border/70 p-2 space-y-2">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-[11px] font-semibold truncate">
+                            Overlay: {overlayDisplayLabel(selectedOverlay)}
+                          </span>
+                          <span className="text-[10px] font-mono text-muted-foreground shrink-0">
+                            {Math.round(selectedOverlay.x * 100)}%, {Math.round(selectedOverlay.y * 100)}%
+                          </span>
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px]">
+                            <span className="text-muted-foreground">Scale</span>
+                            <span className="tabular-nums">{Math.round(selectedOverlay.scale * 100)}%</span>
+                          </div>
+                          <input
+                            type="range"
+                            aria-label="Overlay Scale"
+                            min={10}
+                            max={70}
+                            step={1}
+                            value={Math.round(selectedOverlay.scale * 100)}
+                            onChange={e =>
+                              updateOverlayItem(selectedOverlay.id, {
+                                scale: Math.min(0.7, Math.max(0.1, Number(e.target.value) / 100)),
+                              })
+                            }
+                            className="w-full"
+                          />
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <label className="space-y-0.5">
+                            <span className="text-[10px] text-muted-foreground block">Start (s)</span>
+                            <input
+                              type="number"
+                              aria-label="Overlay Start (s)"
+                              min={0}
+                              step={0.1}
+                              value={selectedOverlay.start_s}
+                              onChange={e =>
+                                updateOverlayItem(selectedOverlay.id, {
+                                  start_s: Math.max(0, Number(e.target.value) || 0),
+                                })
+                              }
+                              className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-0.5 tabular-nums"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="text-[10px] text-muted-foreground block">Duration (s)</span>
+                            <input
+                              type="number"
+                              aria-label="Overlay Duration (s)"
+                              min={0.2}
+                              step={0.1}
+                              value={selectedOverlay.duration_s}
+                              onChange={e =>
+                                updateOverlayItem(selectedOverlay.id, {
+                                  duration_s: Math.max(0.2, Number(e.target.value) || 0.2),
+                                })
+                              }
+                              className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-0.5 tabular-nums"
+                            />
+                          </label>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[10px] text-muted-foreground block">Overlay Effect</label>
+                          <select
+                            aria-label="Overlay Effect"
+                            className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-1"
+                            value={selectedOverlay.effect}
+                            onChange={e =>
+                              updateOverlayItem(selectedOverlay.id, {
+                                effect: e.target.value as OverlayEffect,
+                              })
+                            }
+                          >
+                            {OVERLAY_EFFECTS.map(eff => (
+                              <option key={eff.id} value={eff.id}>{eff.label}</option>
+                            ))}
+                          </select>
+                        </div>
+                        <div className="space-y-1">
+                          <label className="text-[10px] text-muted-foreground block">Paired Sound FX</label>
+                          <select
+                            aria-label="Overlay Paired SFX"
+                            className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-1"
+                            value={selectedOverlay.paired_sfx}
+                            onChange={e =>
+                              updateOverlayItem(selectedOverlay.id, {
+                                paired_sfx: e.target.value as OverlayPairedSfx,
+                              })
+                            }
+                          >
+                            {OVERLAY_PAIRED_SFX.map(sfx => (
+                              <option key={sfx.id} value={sfx.id}>{sfx.label}</option>
+                            ))}
+                          </select>
+                        </div>
                       </div>
-                    ))}
+                    )}
                   </div>
                 )}
               </TabsContent>
 
               <TabsContent value="export" className="space-y-3 mt-3">
+                {/* AI Viral Thumbnail Studio */}
+                <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium">Viral Thumbnail Studio</span>
+                    <Badge variant="secondary" className="text-[10px]">1280×720</Badge>
+                  </div>
+                  <input
+                    type="text"
+                    aria-label="Thumbnail Hook"
+                    className="w-full text-xs bg-background border border-border rounded px-2 py-1"
+                    placeholder="Optional hook text (e.g. 1v5 CLUTCH!)"
+                    value={thumbnailHook}
+                    onChange={e => setThumbnailHook(e.target.value)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="w-full text-xs"
+                    disabled={generatingThumbnails || !clip}
+                    onClick={handleGenerateThumbnails}
+                  >
+                    {generatingThumbnails ? "Generating Thumbnails..." : "Generate AI Thumbnails"}
+                  </Button>
+                  {thumbnailVariants.length > 0 && (
+                    <div className="grid grid-cols-1 gap-2 pt-1">
+                      {thumbnailVariants.map(variant => {
+                        const isActive = activeThumbnailPath === variant.path;
+                        return (
+                          <button
+                            key={`${variant.style}-${variant.path}`}
+                            type="button"
+                            onClick={() => handleSelectThumbnail(variant)}
+                            className={`text-left rounded-md overflow-hidden border transition-all ${
+                              isActive
+                                ? "border-primary ring-2 ring-primary/60 bg-primary/10"
+                                : "border-border hover:border-primary/60 bg-background/60"
+                            }`}
+                          >
+                            <div className="aspect-video bg-black overflow-hidden">
+                              <img
+                                src={convertFileSrc(variant.path)}
+                                alt={variant.label}
+                                className="w-full h-full object-cover"
+                              />
+                            </div>
+                            <div className="flex items-center justify-between px-2 py-1 text-[11px]">
+                              <span className="font-medium truncate">{variant.label}</span>
+                              {isActive ? (
+                                <Badge variant="default" className="text-[9px] h-4 px-1.5">Active Cover</Badge>
+                              ) : (
+                                <span className="text-[10px] text-muted-foreground">Use Cover</span>
+                              )}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <Separator />
+
                 {/* Creator Brand Kit Preset */}
                 <div>
                   <label className="text-xs font-medium">Apply Brand Preset</label>

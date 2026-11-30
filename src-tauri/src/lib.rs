@@ -183,6 +183,241 @@ fn load_active_brand_preset(db: &Database) -> Option<serde_json::Value> {
     .ok()
 }
 
+const DEFAULT_SPEAKER_PROFILES: [(&str, &str, &str); 4] = [
+    ("speaker_1", "You", "#22d3ee"),
+    ("speaker_2", "Squadmate 1", "#facc15"),
+    ("speaker_3", "Squadmate 2", "#4ade80"),
+    ("speaker_4", "Squadmate 3", "#fb7185"),
+];
+
+fn load_speaker_profiles(db: &Database) -> Vec<serde_json::Value> {
+    let mut saved: HashMap<String, (String, String, Option<String>)> = HashMap::new();
+    if let Ok(conn) = db.conn() {
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT speaker_id, name, color, updated_at FROM speaker_profiles ORDER BY speaker_id ASC",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            }) {
+                for (sid, name, color, updated_at) in rows.flatten() {
+                    saved.insert(sid, (name, color, updated_at));
+                }
+            }
+        }
+    }
+
+    let mut profiles: Vec<serde_json::Value> = Vec::with_capacity(DEFAULT_SPEAKER_PROFILES.len() + saved.len());
+    for (default_id, default_name, default_color) in DEFAULT_SPEAKER_PROFILES {
+        if let Some((name, color, updated_at)) = saved.remove(default_id) {
+            profiles.push(serde_json::json!({
+                "speaker_id": default_id,
+                "name": name,
+                "color": color,
+                "is_default": false,
+                "updated_at": updated_at,
+            }));
+        } else {
+            profiles.push(serde_json::json!({
+                "speaker_id": default_id,
+                "name": default_name,
+                "color": default_color,
+                "is_default": true,
+                "updated_at": serde_json::Value::Null,
+            }));
+        }
+    }
+
+    let mut extra: Vec<(String, (String, String, Option<String>))> = saved.into_iter().collect();
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    for (sid, (name, color, updated_at)) in extra {
+        profiles.push(serde_json::json!({
+            "speaker_id": sid,
+            "name": name,
+            "color": color,
+            "is_default": false,
+            "updated_at": updated_at,
+        }));
+    }
+
+    profiles
+}
+
+fn save_speaker_profile_in_db(
+    db: &Database,
+    speaker_id: &str,
+    name: &str,
+    color: &str,
+) -> Result<serde_json::Value, String> {
+    let sid = speaker_id.trim();
+    if sid.is_empty() {
+        return Err("speaker_id is required".to_string());
+    }
+    let clean_name = {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            sid.to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let clean_color = {
+        let trimmed = color.trim();
+        if trimmed.is_empty() {
+            "#22d3ee".to_string()
+        } else if !trimmed.starts_with('#') && trimmed.len() == 6 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            format!("#{}", trimmed)
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let conn = db.conn()?;
+    conn.execute(
+        "INSERT OR REPLACE INTO speaker_profiles (speaker_id, name, color, updated_at) \
+         VALUES (?1, ?2, ?3, datetime('now'))",
+        rusqlite::params![sid, &clean_name, &clean_color],
+    )
+    .map_err(|e| format!("Failed to save speaker profile: {}", e))?;
+
+    Ok(serde_json::json!({
+        "speaker_id": sid,
+        "name": clean_name,
+        "color": clean_color,
+    }))
+}
+
+fn delete_speaker_profile_in_db(db: &Database, speaker_id: &str) -> Result<(), String> {
+    let conn = db.conn()?;
+    conn.execute(
+        "DELETE FROM speaker_profiles WHERE speaker_id = ?1",
+        rusqlite::params![speaker_id.trim()],
+    )
+    .map_err(|e| format!("Failed to delete speaker profile: {}", e))?;
+    Ok(())
+}
+
+fn inject_speaker_profiles_if_missing(payload: &mut serde_json::Value, db: &Database) {
+    if let Some(obj) = payload.as_object_mut() {
+        let missing = match obj.get("speaker_profiles") {
+            None => true,
+            Some(v) => v.is_null(),
+        };
+        if missing {
+            obj.insert(
+                "speaker_profiles".to_string(),
+                serde_json::Value::Array(load_speaker_profiles(db)),
+            );
+        }
+    }
+}
+
+fn set_clip_thumbnail_in_db(
+    db: &Database,
+    clip_id: &str,
+    thumbnail_path: &str,
+) -> Result<serde_json::Value, String> {
+    let conn = db.conn()?;
+    let rows = conn
+        .execute(
+            "UPDATE clips SET thumbnail_path = ?1 WHERE id = ?2",
+            rusqlite::params![thumbnail_path, clip_id],
+        )
+        .map_err(|e| format!("Failed to update clip thumbnail: {}", e))?;
+    if rows == 0 {
+        return Err(format!("Clip not found: {}", clip_id));
+    }
+    Ok(serde_json::json!({
+        "clip_id": clip_id,
+        "thumbnail_path": thumbnail_path,
+    }))
+}
+
+fn format_game_label(game_id: Option<&str>) -> Option<String> {
+    let gid = game_id?.trim();
+    if gid.is_empty() {
+        return None;
+    }
+    let label = match gid.to_lowercase().as_str() {
+        "cs2" => "CS2".to_string(),
+        "pubg" => "PUBG".to_string(),
+        "cod" => "COD".to_string(),
+        "tft" => "TFT".to_string(),
+        "poe" => "Path of Exile".to_string(),
+        "lol" | "league" => "League of Legends".to_string(),
+        "arc-raiders" => "ARC Raiders".to_string(),
+        _ => gid
+            .split(['-', '_'])
+            .filter(|s| !s.is_empty())
+            .map(|w| {
+                let mut chars = w.chars();
+                match chars.next() {
+                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    if label.is_empty() { None } else { Some(label) }
+}
+
+fn compute_clip_impact_ms(db: &Database, clip: &clipper::clips::Clip) -> i64 {
+    let dur_ms = clip
+        .duration_ms
+        .unwrap_or((clip.end_time_ms - clip.start_time_ms).max(1000))
+        .max(1000);
+
+    if let Some(ref raw) = clip.rationale {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
+            for key in ["impact_ms", "peak_ms"] {
+                if let Some(ms) = v.get(key).and_then(|x| x.as_i64()) {
+                    if ms > 0 && ms < dur_ms {
+                        return ms;
+                    }
+                }
+            }
+            if let Some(zoom_s) = v
+                .get("edit_plan")
+                .and_then(|p| p.get("zoom_peak_s"))
+                .and_then(|x| x.as_f64())
+            {
+                let ms = (zoom_s * 1000.0).round() as i64;
+                if ms > 0 && ms < dur_ms {
+                    return ms;
+                }
+            }
+            for key in ["peak_timestamp_ms", "timestamp_ms"] {
+                if let Some(abs_ms) = v.get(key).and_then(|x| x.as_i64()) {
+                    let rel = abs_ms - clip.start_time_ms;
+                    if rel > 0 && rel < dur_ms {
+                        return rel;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Ok(conn) = db.conn() {
+        if let Ok(abs_ms) = conn.query_row(
+            "SELECT timestamp_ms FROM clip_signals WHERE clip_id = ?1 ORDER BY signal_value DESC LIMIT 1",
+            rusqlite::params![&clip.id],
+            |row| row.get::<_, i64>(0),
+        ) {
+            let rel = abs_ms - clip.start_time_ms;
+            if rel > 0 && rel < dur_ms {
+                return rel;
+            }
+        }
+    }
+
+    dur_ms / 2
+}
+
 fn probe_video_duration_ms(video_path: &str) -> i64 {
     let mut cmd = std::process::Command::new("ffprobe");
     cmd.args([
@@ -2721,6 +2956,7 @@ async fn execute_video_processing(
         "auto_stickers_sfx": auto_stickers_sfx,
         "giphy_api_key": giphy_api_key,
         "brand_preset": brand_preset,
+        "speaker_profiles": load_speaker_profiles(&state.db),
     });
 
     let start_res = clipper::sidecar::sidecar_request(sidecar, "POST", "/detect/start", Some(body)).await;
@@ -3696,7 +3932,7 @@ async fn export_clip(
     vertical_crop: bool,
     burn_captions: bool,
     extra_options: Option<serde_json::Value>,
-    _state: tauri::State<'_, AppState>,
+    state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
     let mut body = serde_json::json!({
@@ -3712,6 +3948,7 @@ async fn export_clip(
             obj.insert(k.clone(), v.clone());
         }
     }
+    inject_speaker_profiles_if_missing(&mut body, &state.db);
     let sidecar_clone = sidecar.clone();
     tokio::task::spawn(async move {
         clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/process", Some(body)).await
@@ -3749,9 +3986,11 @@ async fn get_clip_audio_tracks(
 
 #[tauri::command]
 async fn render_clip_preview(
-    options: serde_json::Value,
+    mut options: serde_json::Value,
+    state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
+    inject_speaker_profiles_if_missing(&mut options, &state.db);
     let sidecar_clone = sidecar.clone();
     tokio::task::spawn(async move {
         clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/render-preview", Some(options)).await
@@ -3797,6 +4036,7 @@ async fn generate_ai_edit(
         "burn_captions": plan.get("captions_on").and_then(|v| v.as_bool()).unwrap_or(true),
         "caption_style": plan.get("caption_style").and_then(|v| v.as_str()).unwrap_or("bold"),
         "caption_segments": segments,
+        "speaker_profiles": load_speaker_profiles(&state.db),
         "voice_mod": plan.get("voice_mod").and_then(|v| v.as_str()).unwrap_or("none"),
         "transition": plan.get("transition").and_then(|v| v.as_str()).unwrap_or("fade"),
         "zoom_peak_s": if plan.get("zoom_peak").and_then(|v| v.as_bool()).unwrap_or(true) { Some(dur_s * 0.45) } else { None },
@@ -3831,6 +4071,104 @@ async fn generate_thumbnails(video_path: String) -> Result<serde_json::Value, St
     tokio::task::spawn(async move {
         clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/thumbnail-strip", Some(body)).await
     }).await.map_err(|e| format!("Task error: {}", e))?
+}
+
+#[tauri::command]
+async fn generate_viral_thumbnails(
+    clip_id: String,
+    hook_text: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
+    let clip = clipper::clips::get_clip(&state.db, &clip_id)?;
+
+    let (video_path, start_ms, end_ms) = if std::path::Path::new(&clip.source_video).exists() {
+        (clip.source_video.clone(), clip.start_time_ms, clip.end_time_ms)
+    } else if let Some(p) = clip
+        .edited_clip_path
+        .as_deref()
+        .filter(|p| std::path::Path::new(p).exists())
+        .or_else(|| clip.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+    {
+        let dur = clip
+            .duration_ms
+            .unwrap_or((clip.end_time_ms - clip.start_time_ms).max(1000));
+        (p.to_string(), 0, dur)
+    } else {
+        (clip.source_video.clone(), clip.start_time_ms, clip.end_time_ms)
+    };
+
+    let thumb_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("clips")
+        .join("thumbnails")
+        .join(&clip.id);
+    let _ = std::fs::create_dir_all(&thumb_dir);
+
+    let ollama_url = {
+        let v = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+        if v.trim().is_empty() {
+            "http://localhost:11434".to_string()
+        } else {
+            v
+        }
+    };
+    let clean_hook = hook_text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let game_label = format_game_label(clip.game_id.as_deref());
+
+    let body = serde_json::json!({
+        "video_path": video_path,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "output_dir": thumb_dir.to_string_lossy().to_string(),
+        "hook_text": clean_hook,
+        "game_label": game_label,
+        "ollama_url": ollama_url,
+        "ollama_model": "qwen3:8b",
+        "clip_title": clip.title,
+        "transcript": clip.transcript,
+    });
+
+    let sidecar_clone = sidecar.clone();
+    let res = tokio::task::spawn(async move {
+        clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/thumbnail/viral", Some(body)).await
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))??;
+
+    let first_variant_path = res
+        .get("variants")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|item| {
+            item.get("path")
+                .and_then(|p| p.as_str())
+                .or_else(|| item.get("thumbnail_path").and_then(|p| p.as_str()))
+                .or_else(|| item.as_str())
+        })
+        .map(|s| s.to_string());
+
+    if let Some(ref thumb_path) = first_variant_path {
+        if !thumb_path.trim().is_empty() {
+            let _ = set_clip_thumbnail_in_db(&state.db, &clip.id, thumb_path);
+        }
+    }
+
+    Ok(res)
+}
+
+#[tauri::command]
+fn set_clip_thumbnail(
+    clip_id: String,
+    thumbnail_path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    set_clip_thumbnail_in_db(&state.db, &clip_id, &thumbnail_path)
 }
 
 #[tauri::command]
@@ -4635,6 +4973,9 @@ async fn build_themed_compilation(
     title: Option<String>,
     title_card: Option<String>,
     transition: Option<String>,
+    music_path: Option<String>,
+    beat_sync: Option<bool>,
+    speed_ramp: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
@@ -4668,16 +5009,20 @@ async fn build_themed_compilation(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let clip_paths: Vec<String> = selected_clips
-        .iter()
-        .filter_map(|c| {
-            c.edited_clip_path
-                .as_deref()
-                .filter(|p| std::path::Path::new(p).exists())
-                .or_else(|| c.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
-                .map(|s| s.to_string())
-        })
-        .collect();
+    let mut clip_paths: Vec<String> = Vec::new();
+    let mut clip_impacts_ms: Vec<i64> = Vec::new();
+    for c in &selected_clips {
+        let resolved_path = c
+            .edited_clip_path
+            .as_deref()
+            .filter(|p| std::path::Path::new(p).exists())
+            .or_else(|| c.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+            .map(|s| s.to_string());
+        if let Some(path) = resolved_path {
+            clip_paths.push(path);
+            clip_impacts_ms.push(compute_clip_impact_ms(&state.db, c));
+        }
+    }
 
     if clip_paths.len() < 2 {
         return Err("At least 2 rendered clips are required to build a montage compilation.".to_string());
@@ -4699,6 +5044,12 @@ async fn build_themed_compilation(
         .unwrap_or_else(|| "Highlight Montage".to_string());
     let output_path = comp_dir.join(format!("montage_{}.mp4", &comp_id[..8]));
 
+    let beat_sync_enabled = beat_sync.unwrap_or(false);
+    let speed_ramp_enabled = speed_ramp.unwrap_or(false);
+    let clean_music_path = music_path
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let body = serde_json::json!({
         "clip_paths": clip_paths,
         "output_path": output_path.to_string_lossy().to_string(),
@@ -4706,6 +5057,10 @@ async fn build_themed_compilation(
         "transition_duration": 0.35,
         "title_card": &comp_title,
         "normalize_lufs": true,
+        "music_path": clean_music_path,
+        "beat_sync": beat_sync_enabled,
+        "speed_ramp": speed_ramp_enabled,
+        "clip_impacts_ms": clip_impacts_ms,
     });
 
     let sidecar_clone = sidecar.clone();
@@ -4720,6 +5075,16 @@ async fn build_themed_compilation(
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| output_path.to_string_lossy().to_string());
+
+    let beat_synced = res
+        .get("beat_synced")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(beat_sync_enabled && clean_music_path.is_some());
+    let bpm = res.get("bpm").and_then(|v| v.as_f64());
+    let speed_ramped = res
+        .get("speed_ramped")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(speed_ramp_enabled);
 
     let total_dur_ms: i64 = selected_clips
         .iter()
@@ -4748,6 +5113,9 @@ async fn build_themed_compilation(
             serde_json::json!({
                 "summary": format!("Compiled montage of {} clips", clip_paths.len()),
                 "source_clip_count": clip_paths.len(),
+                "beat_synced": beat_synced,
+                "bpm": bpm,
+                "speed_ramped": speed_ramped,
             })
             .to_string(),
         ),
@@ -4764,6 +5132,9 @@ async fn build_themed_compilation(
         "clip_count": clip_paths.len(),
         "title": comp_title,
         "theme": theme,
+        "beat_synced": beat_synced,
+        "bpm": bpm,
+        "speed_ramped": speed_ramped,
     }))
 }
 
@@ -4958,6 +5329,31 @@ fn delete_brand_preset(id: String, state: tauri::State<'_, AppState>) -> Result<
     conn.execute("DELETE FROM brand_presets WHERE id = ?1", rusqlite::params![id])
         .map_err(|e| format!("Failed to delete brand preset: {}", e))?;
     Ok(())
+}
+
+#[tauri::command]
+fn list_speaker_profiles(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>, String> {
+    Ok(load_speaker_profiles(&state.db))
+}
+
+#[tauri::command]
+fn save_speaker_profile(
+    speaker_id: String,
+    name: String,
+    color: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    save_speaker_profile_in_db(&state.db, &speaker_id, &name, &color)
+}
+
+#[tauri::command]
+fn delete_speaker_profile(
+    speaker_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    delete_speaker_profile_in_db(&state.db, &speaker_id)
 }
 
 async fn export_ready_pack_inner(
@@ -5497,6 +5893,9 @@ pub fn run() {
             list_brand_presets,
             save_brand_preset,
             delete_brand_preset,
+            list_speaker_profiles,
+            save_speaker_profile,
+            delete_speaker_profile,
             export_ready_pack,
             proxy_giphy_text,
             batch_schedule_approved,
@@ -5519,6 +5918,8 @@ pub fn run() {
             render_clip_preview,
             generate_ai_edit,
             generate_thumbnails,
+            generate_viral_thumbnails,
+            set_clip_thumbnail,
             preview_effect,
             get_model_status,
             download_model,
@@ -5690,7 +6091,7 @@ mod job_lifecycle_tests {
     fn db_migrations_create_game_events_viral_benchmarks_and_brand_presets() {
         let db = Database::open_in_memory().unwrap();
         let conn = db.conn().unwrap();
-        for tbl in ["game_events", "viral_benchmarks", "brand_presets"] {
+        for tbl in ["game_events", "viral_benchmarks", "brand_presets", "speaker_profiles"] {
             let count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
@@ -5700,5 +6101,112 @@ mod job_lifecycle_tests {
                 .unwrap();
             assert_eq!(count, 1, "missing table {}", tbl);
         }
+    }
+
+    #[test]
+    fn speaker_profiles_defaults_save_override_and_delete_back_to_default() {
+        let db = Database::open_in_memory().unwrap();
+
+        let defaults = load_speaker_profiles(&db);
+        assert_eq!(defaults.len(), 4);
+        assert_eq!(defaults[0]["speaker_id"], "speaker_1");
+        assert_eq!(defaults[0]["name"], "You");
+        assert_eq!(defaults[0]["color"], "#22d3ee");
+        assert_eq!(defaults[1]["speaker_id"], "speaker_2");
+        assert_eq!(defaults[1]["name"], "Squadmate 1");
+        assert_eq!(defaults[1]["color"], "#facc15");
+        assert_eq!(defaults[2]["speaker_id"], "speaker_3");
+        assert_eq!(defaults[2]["name"], "Squadmate 2");
+        assert_eq!(defaults[2]["color"], "#4ade80");
+        assert_eq!(defaults[3]["speaker_id"], "speaker_4");
+        assert_eq!(defaults[3]["name"], "Squadmate 3");
+        assert_eq!(defaults[3]["color"], "#fb7185");
+
+        // Save override for a default speaker + add a custom speaker
+        let saved = save_speaker_profile_in_db(&db, "speaker_1", "Astro", "#ff00ff").unwrap();
+        assert_eq!(saved["speaker_id"], "speaker_1");
+        assert_eq!(saved["name"], "Astro");
+        assert_eq!(saved["color"], "#ff00ff");
+
+        save_speaker_profile_in_db(&db, "speaker_5", "Coach", "aabbcc").unwrap();
+
+        let after_save = load_speaker_profiles(&db);
+        assert_eq!(after_save.len(), 5);
+        assert_eq!(after_save[0]["speaker_id"], "speaker_1");
+        assert_eq!(after_save[0]["name"], "Astro");
+        assert_eq!(after_save[0]["color"], "#ff00ff");
+        assert_eq!(after_save[4]["speaker_id"], "speaker_5");
+        assert_eq!(after_save[4]["name"], "Coach");
+        assert_eq!(after_save[4]["color"], "#aabbcc");
+
+        // Deleting a built-in speaker falls back to its built-in default
+        delete_speaker_profile_in_db(&db, "speaker_1").unwrap();
+        delete_speaker_profile_in_db(&db, "speaker_5").unwrap();
+
+        let after_delete = load_speaker_profiles(&db);
+        assert_eq!(after_delete.len(), 4);
+        assert_eq!(after_delete[0]["speaker_id"], "speaker_1");
+        assert_eq!(after_delete[0]["name"], "You");
+        assert_eq!(after_delete[0]["color"], "#22d3ee");
+    }
+
+    #[test]
+    fn speaker_profiles_injection_and_thumbnail_and_impact_helpers() {
+        let db = Database::open_in_memory().unwrap();
+        save_speaker_profile_in_db(&db, "speaker_2", "Duo", "#ffaa00").unwrap();
+
+        // Injects when missing
+        let mut payload = serde_json::json!({ "video_path": "match.mp4" });
+        inject_speaker_profiles_if_missing(&mut payload, &db);
+        let injected = payload["speaker_profiles"].as_array().unwrap();
+        assert_eq!(injected.len(), 4);
+        assert_eq!(injected[1]["name"], "Duo");
+
+        // Preserves caller-supplied speaker_profiles
+        let mut custom = serde_json::json!({
+            "video_path": "match.mp4",
+            "speaker_profiles": [{ "speaker_id": "speaker_1", "name": "Custom", "color": "#111111" }]
+        });
+        inject_speaker_profiles_if_missing(&mut custom, &db);
+        assert_eq!(custom["speaker_profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(custom["speaker_profiles"][0]["name"], "Custom");
+
+        // Thumbnail update + clip impact calculation
+        let clip = clipper::clips::Clip {
+            id: "clip-thumb-test".to_string(),
+            session_id: None,
+            game_id: Some("arc-raiders".to_string()),
+            source_video: "vod.mp4".to_string(),
+            clip_path: None,
+            edited_clip_path: None,
+            start_time_ms: 10_000,
+            end_time_ms: 22_000,
+            duration_ms: Some(12_000),
+            status: "scored".to_string(),
+            composite_score: Some(85.0),
+            decima_confidence: Some(0.9),
+            thumbnail_path: None,
+            title: Some("Insane Clutch".to_string()),
+            transcript: Some("Let's go!".to_string()),
+            transcript_segments: None,
+            rationale: Some(serde_json::json!({ "impact_ms": 4200 }).to_string()),
+            mood_scores: None,
+            format_recommendation: None,
+            collection_theme: None,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        clipper::clips::create_clip(&db, &clip).unwrap();
+
+        let thumb_res = set_clip_thumbnail_in_db(&db, "clip-thumb-test", "C:/thumbs/v1.jpg").unwrap();
+        assert_eq!(thumb_res["clip_id"], "clip-thumb-test");
+        assert_eq!(thumb_res["thumbnail_path"], "C:/thumbs/v1.jpg");
+        let reloaded = clipper::clips::get_clip(&db, "clip-thumb-test").unwrap();
+        assert_eq!(reloaded.thumbnail_path.as_deref(), Some("C:/thumbs/v1.jpg"));
+
+        assert_eq!(compute_clip_impact_ms(&db, &clip), 4200);
+        let mut fallback_clip = clip.clone();
+        fallback_clip.id = "clip-midpoint".to_string();
+        fallback_clip.rationale = None;
+        assert_eq!(compute_clip_impact_ms(&db, &fallback_clip), 6000);
     }
 }

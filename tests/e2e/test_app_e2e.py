@@ -789,11 +789,52 @@ def main() -> None:
                 page.get_by_role("tab", name="Export").click()
                 time.sleep(0.3)
                 has_discord_fit = page.locator("[aria-label='Discord Auto-Fit']").count() > 0
+                has_thumb_hook = page.locator("[aria-label='Thumbnail Hook']").count() > 0
                 record(
-                    "Editor / v3.5.0 vertical layout, trim, native meme text, auto-duck, LUFS & Discord fit",
-                    has_vlayout and has_trim and has_native_meme and has_audio_mastering and has_discord_fit,
-                    f"vlayout={has_vlayout}, trim={has_trim}, native_meme={has_native_meme}, mastering={has_audio_mastering}, discord_fit={has_discord_fit}",
+                    "Editor / v3.5.0 vertical layout, trim, native meme text, auto-duck, LUFS, Discord fit & Thumbnail Studio",
+                    has_vlayout and has_trim and has_native_meme and has_audio_mastering and has_discord_fit and has_thumb_hook,
+                    f"vlayout={has_vlayout}, trim={has_trim}, native_meme={has_native_meme}, mastering={has_audio_mastering}, discord_fit={has_discord_fit}, thumb_studio={has_thumb_hook}",
                 )
+
+                # Verify Free Overlay Positioning + Per-Overlay FX & Paired SFX controls in Editor
+                page.get_by_role("tab", name="GIFs").click()
+                time.sleep(0.3)
+                meme_chip = page.get_by_role("button", name="WAIT FOR IT", exact=True)
+                if meme_chip.count() > 0:
+                    meme_chip.first.click()
+                    time.sleep(0.25)
+                add_layer_btn = page.get_by_role("button", name="+ Layer", exact=True)
+                if add_layer_btn.count() > 0:
+                    add_layer_btn.first.click()
+                    time.sleep(0.3)
+                has_drag_box = page.locator("[data-testid^='draggable-overlay-']").count() > 0
+                has_ov_fx = page.locator("[aria-label='Overlay Effect']").count() > 0
+                has_ov_sfx = page.locator("[aria-label='Overlay Paired SFX']").count() > 0
+                record("Editor / Draggable Overlay Canvas + Overlay FX & Paired SFX selectors", has_drag_box and has_ov_fx and has_ov_sfx, f"draggable={has_drag_box}, overlay_fx={has_ov_fx}, overlay_sfx={has_ov_sfx}")
+
+                # Verify Speaker Voice Profiles CRUD & Caption Color Profiles
+                orig_sp = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_speaker_profiles')") or []
+                saved_sp = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('save_speaker_profile', { speakerId: 'speaker_e2e', name: 'E2E Teammate', color: '#ff00aa' })") or {}
+                after_sp = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_speaker_profiles')") or []
+                sp_ok = len(orig_sp) >= 4 and saved_sp.get("name") == "E2E Teammate" and any(s.get("speaker_id") == "speaker_e2e" for s in after_sp)
+                page.evaluate("() => window.__TAURI_INTERNALS__.invoke('delete_speaker_profile', { speakerId: 'speaker_e2e' })")
+                record("Voice Profiles / Multi-speaker color profiles CRUD", sp_ok, f"defaults={len(orig_sp)}, saved={saved_sp.get('name')}")
+
+                # Verify AI Viral Thumbnail Generator (3 stylized 1280x720 JPEGs + set_clip_thumbnail)
+                thumb_clip_id = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 10 }).then(cs => (cs.find(c => c.clip_path) || {}).id || null)")
+                if thumb_clip_id:
+                    vt_res = page.evaluate(
+                        "(cid) => window.__TAURI_INTERNALS__.invoke('generate_viral_thumbnails', { clipId: cid, hookText: '1V5 CLUTCH' })",
+                        thumb_clip_id,
+                    ) or {}
+                    vt_vars = vt_res.get("variants") or []
+                    vt_ok = len(vt_vars) == 3 and all(Path(v.get("path") or "").exists() and Path(v.get("path") or "").stat().st_size > 5000 for v in vt_vars)
+                    if vt_ok:
+                        page.evaluate(
+                            "(args) => window.__TAURI_INTERNALS__.invoke('set_clip_thumbnail', { clipId: args.cid, thumbnailPath: args.tp })",
+                            {"cid": thumb_clip_id, "tp": vt_vars[1]["path"]},
+                        )
+                    record("Thumbnails / AI Viral Thumbnail Generator produces 3 stylized 1280x720 variants", vt_ok, f"hook={vt_res.get('hook_text')}, variants={len(vt_vars)}")
 
                 # Verify Zero-Key Native Assets, Brand Preset CRUD & Ready-to-Post Export Pack
                 native_assets = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_native_assets')") or {}
@@ -886,16 +927,23 @@ def main() -> None:
                 page.get_by_role("button", name="Resume Queue", exact=True).click()
                 time.sleep(0.3)
 
-                # Verify One-Click Themed Montage Compilation (stitches 2 real clips into a playable montage MP4!)
+                # Verify One-Click Beat-Synced & Speed-Ramped Montage Compilation (stitches 2 real clips + music!)
                 two_clips = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 20 }).then(cs => cs.filter(c => c.clip_path).slice(0, 2).map(c => c.id))") or []
                 if len(two_clips) >= 2:
+                    beat_wav = Path(tmp) / "e2e_beat_track.wav"
+                    subprocess.run(
+                        [str(ffmpeg_exe), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                         "-f", "lavfi", "-i", "sine=frequency=110:sample_rate=48000:duration=8",
+                         str(beat_wav)],
+                        capture_output=True, check=True,
+                    )
                     comp_res = page.evaluate(
-                        "(ids) => window.__TAURI_INTERNALS__.invoke('build_themed_compilation', { theme: 'E2E Test Montage', clipIds: ids, transition: 'fade', titleCard: 'E2E Montage' })",
-                        two_clips,
+                        "(args) => window.__TAURI_INTERNALS__.invoke('build_themed_compilation', { theme: 'E2E Beat Montage', clipIds: args.ids, transition: 'fade', titleCard: 'E2E Montage', musicPath: args.music, beatSync: true, speedRamp: true })",
+                        {"ids": two_clips, "music": str(beat_wav)},
                     ) or {}
                     comp_path = Path(comp_res.get("output_path") or "")
-                    comp_ok = comp_path.exists() and comp_path.stat().st_size > 20_000
-                    record("Compilation / One-click themed montage stitches real MP4", comp_ok, f"clips_used={comp_res.get('clips_used')}, bytes={comp_path.stat().st_size if comp_path.exists() else 0}")
+                    comp_ok = comp_path.exists() and comp_path.stat().st_size > 20_000 and bool(comp_res.get("beat_synced")) and bool(comp_res.get("speed_ramped"))
+                    record("Compilation / Beat-synced & speed-ramped themed montage stitches real MP4", comp_ok, f"beat_synced={comp_res.get('beat_synced')}, speed_ramped={comp_res.get('speed_ramped')}, bpm={comp_res.get('bpm')}, bytes={comp_path.stat().st_size if comp_path.exists() else 0}")
                     # Clean up synthetic montage clip from DB + disk
                     if comp_res.get("clip_id"):
                         try:

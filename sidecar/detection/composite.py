@@ -43,6 +43,60 @@ def _filter_supported_kwargs(fn: Callable, kwargs: dict) -> dict:
         return kwargs
 
 
+def _attach_speaker_ids_to_clips(clips: list[dict], transcript_segments: list[dict]) -> None:
+    """Propagate speaker_id from diarized transcript segments onto each clip's transcript_segments."""
+    exact_map: dict[tuple[float, float, str], str] = {}
+    timed_sources: list[tuple[float, float, str]] = []
+    for src in transcript_segments or []:
+        spk = str(src.get("speaker_id") or "").strip()
+        if not spk:
+            continue
+        s0 = round(float(src.get("start", 0.0)), 2)
+        s1 = round(float(src.get("end", 0.0)), 2)
+        txt = str(src.get("text", "")).strip()
+        exact_map[(s0, s1, txt)] = spk
+        timed_sources.append((s0, s1, spk))
+
+    for clip in clips:
+        segs = clip.get("transcript_segments")
+        if not isinstance(segs, list):
+            continue
+        for seg in segs:
+            if not isinstance(seg, dict):
+                continue
+            existing = str(seg.get("speaker_id") or "").strip()
+            if existing:
+                continue
+            s0 = round(float(seg.get("start", 0.0)), 2)
+            s1 = round(float(seg.get("end", 0.0)), 2)
+            txt = str(seg.get("text", "")).strip()
+            found = exact_map.get((s0, s1, txt))
+            if not found and timed_sources:
+                best_overlap = 0.0
+                for ts0, ts1, spk in timed_sources:
+                    ov = min(s1, ts1) - max(s0, ts0)
+                    if ov > best_overlap:
+                        best_overlap = ov
+                        found = spk
+            seg["speaker_id"] = found or "speaker_1"
+
+
+def _ensure_clip_impact_offset(clip: dict) -> None:
+    """Guarantee clip['impact_offset_ms'] has a clamped relative offset even when Ollama is offline."""
+    start_ms = int(clip.get("start_time_ms", 0))
+    end_ms = int(clip.get("end_time_ms", start_ms + int(clip.get("duration_ms", 10000))))
+    dur_ms = max(1000, int(clip.get("duration_ms") or (end_ms - start_ms)))
+    min_ms = min(500, dur_ms // 2)
+    max_ms = max(min_ms, dur_ms - 500)
+    existing = clip.get("impact_offset_ms")
+    if isinstance(existing, (int, float)) and not isinstance(existing, bool):
+        clip["impact_offset_ms"] = int(max(min_ms, min(max_ms, round(float(existing)))))
+        return
+    peak_ms = int(clip.get("timestamp_ms", start_ms + dur_ms // 2))
+    rel_ms = peak_ms - start_ms
+    clip["impact_offset_ms"] = int(max(min_ms, min(max_ms, rel_ms)))
+
+
 async def run_detection(
     video_path: str,
     game_id: Optional[str] = None,
@@ -65,6 +119,7 @@ async def run_detection(
     auto_stickers_sfx: bool = False,
     giphy_api_key: Optional[str] = None,
     brand_preset: Optional[dict] = None,
+    speaker_profiles: Optional[list[dict]] = None,
 ) -> dict:
     """Run requested detection signals with per-game skills, durable stage checkpointing,
     multi-track audio, visual motion fallback, telemetry fusion, Smart Whisper, batched/vision
@@ -120,6 +175,7 @@ async def run_detection(
 
     audio_tmp_dir: Optional[Path] = None
     shared_wav: Optional[Path] = None
+    track_wav_paths: list[Path] = []
     has_audio = bool(ckpt.get("has_audio", False))
     audio_all_muted = bool(ckpt.get("audio_all_muted", False))
     audio_peaks_count = len(ckpt.get("audio_peaks") or [])
@@ -154,6 +210,9 @@ async def run_detection(
             clips = list(ckpt.get("scored_clips") or [])
             used_llm = bool(ckpt.get("used_llm", False))
             signals_used = list(signals)
+            _attach_speaker_ids_to_clips(clips, list(ckpt.get("transcript_segments") or []))
+            for c in clips:
+                _ensure_clip_impact_offset(c)
             _emit("scoring", 0.81, f"Resumed {len(clips)} scored clips from checkpoint", active_device, len(clips))
         else:
             multitrack_result: Optional[dict] = None
@@ -177,6 +236,9 @@ async def run_detection(
                     )
                     whisper_wav_str = multitrack_result.get("whisper_wav")
                     shared_wav = Path(whisper_wav_str) if whisper_wav_str else None
+                    track_wav_paths = [
+                        Path(p) for p in (multitrack_result.get("track_wavs") or []) if p
+                    ]
                     audio_all_muted = bool(multitrack_result.get("all_muted", True))
                     has_audio = (
                         not audio_all_muted
@@ -286,6 +348,15 @@ async def run_detection(
             if "whisper" in signals:
                 if whisper_done:
                     transcript_segments = list(ckpt.get("transcript_segments") or [])
+                    if transcript_segments:
+                        from .diarization import assign_speakers_to_segments
+                        transcript_segments = await asyncio.to_thread(
+                            assign_speakers_to_segments,
+                            transcript_segments,
+                            mix_wav_path=shared_wav,
+                            track_wavs=track_wav_paths or None,
+                        )
+                        ckpt["transcript_segments"] = transcript_segments
                     cached_words = list(ckpt.get("whisper_words") or [])
                     for word in cached_words:
                         if word.get("is_reaction", False):
@@ -326,6 +397,14 @@ async def run_detection(
                     )
                     active_device = whisper_result.get("device") or active_device
                     transcript_segments = whisper_result.get("segments", [])
+                    if transcript_segments:
+                        from .diarization import assign_speakers_to_segments
+                        transcript_segments = await asyncio.to_thread(
+                            assign_speakers_to_segments,
+                            transcript_segments,
+                            mix_wav_path=shared_wav,
+                            track_wavs=track_wav_paths or None,
+                        )
                     whisper_words = whisper_result.get("words", [])
                     for word in whisper_words:
                         if word.get("is_reaction", False):
@@ -372,6 +451,7 @@ async def run_detection(
                 game_skill=parsed_skill,
                 telemetry_events=telemetry_events,
             )
+            _attach_speaker_ids_to_clips(clips, transcript_segments)
 
             # Score clips with local Ollama (Qwen3 / optional Vision-LLM)
             used_llm = False
@@ -396,6 +476,9 @@ async def run_detection(
                     video_path=str(path),
                     vision_model=vision_model,
                 )
+
+            for c in clips:
+                _ensure_clip_impact_offset(c)
 
             ckpt["scored_clips"] = clips
             ckpt["used_llm"] = used_llm
@@ -487,6 +570,9 @@ async def run_detection(
                         "normalize_audio": True,
                         "cancel_event": cancel_event,
                     }
+
+                    if speaker_profiles is not None:
+                        render_kwargs["speaker_profiles"] = speaker_profiles
 
                     if auto_stickers_sfx:
                         auto_overlays: list[dict] = []

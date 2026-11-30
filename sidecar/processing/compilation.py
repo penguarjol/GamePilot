@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from .clip import (
+    _atempo_chain,
     _escape_ffmpeg_filter_path,
     _run_ffmpeg_drained,
     _sanitize_ass_text,
@@ -254,6 +255,347 @@ def _stitch_with_xfade(
     return False
 
 
+def _detect_beats_numpy_fallback(wav_path: Path) -> dict:
+    """Pure-NumPy spectral-flux / energy-peak beat and drop detector (never crashes without librosa)."""
+    import wave
+    import numpy as np
+
+    with wave.open(str(wav_path), "rb") as wf:
+        sr = wf.getframerate() or 22050
+        n_frames = wf.getnframes()
+        raw = wf.readframes(n_frames)
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if samples.size == 0:
+        return {"bpm": 120.0, "beat_timestamps": [], "drop_timestamps": [], "duration_s": 0.0}
+
+    dur_s = float(samples.size) / float(sr)
+    win = 1024
+    hop = 512
+    n_hops = max(1, (samples.size - win) // hop + 1)
+    if samples.size < win:
+        pad = np.zeros(win, dtype=np.float32)
+        pad[: samples.size] = samples
+        samples = pad
+        n_hops = 1
+
+    # Frame-wise RMS and positive spectral-flux onset envelope
+    window = np.hanning(win).astype(np.float32)
+    rms = np.zeros(n_hops, dtype=np.float32)
+    flux = np.zeros(n_hops, dtype=np.float32)
+    prev_mag: Optional[np.ndarray] = None
+    for i in range(n_hops):
+        seg = samples[i * hop : i * hop + win]
+        rms[i] = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+        mag = np.abs(np.fft.rfft(seg * window))
+        if prev_mag is not None:
+            diff = mag - prev_mag
+            flux[i] = float(np.sum(np.maximum(0.0, diff)))
+        prev_mag = mag
+
+    hop_s = float(hop) / float(sr)
+    times = np.arange(n_hops, dtype=np.float32) * hop_s
+
+    # Estimate BPM via autocorrelation of flux envelope across 70-180 BPM
+    bpm = 120.0
+    if n_hops > 24 and float(np.std(flux)) > 1e-5:
+        env = flux - float(np.mean(flux))
+        ac = np.correlate(env, env, mode="full")[n_hops - 1 :]
+        min_lag = max(1, int(round((60.0 / 180.0) / hop_s)))
+        max_lag = min(len(ac) - 1, int(round((60.0 / 70.0) / hop_s)))
+        if max_lag > min_lag:
+            best_lag = min_lag + int(np.argmax(ac[min_lag : max_lag + 1]))
+            if best_lag > 0 and ac[best_lag] > 0:
+                bpm = float(np.clip(60.0 / (best_lag * hop_s), 70.0, 180.0))
+
+    # Pick local peaks in onset flux
+    min_sep_hops = max(1, int(round(0.25 / hop_s)))
+    thresh = float(np.mean(flux) + 0.85 * np.std(flux))
+    beats: list[float] = []
+    last_i = -min_sep_hops
+    for i in range(1, n_hops - 1):
+        if i - last_i >= min_sep_hops and flux[i] > thresh and flux[i] >= flux[i - 1] and flux[i] >= flux[i + 1]:
+            beats.append(round(float(times[i]), 3))
+            last_i = i
+
+    if len(beats) < 2 and dur_s > 0.3:
+        period = 60.0 / bpm
+        t = period
+        beats = []
+        while t < dur_s:
+            beats.append(round(t, 3))
+            t += period
+
+    # High-energy bass drops from RMS peaks
+    drop_thresh = float(np.percentile(rms, 85)) if rms.size > 4 else 0.0
+    drop_sep_hops = max(1, int(round(0.8 / hop_s)))
+    drops: list[float] = []
+    last_d = -drop_sep_hops
+    for i in range(1, n_hops - 1):
+        if i - last_d >= drop_sep_hops and rms[i] >= drop_thresh and rms[i] >= rms[i - 1] and rms[i] >= rms[i + 1]:
+            drops.append(round(float(times[i]), 3))
+            last_d = i
+    if not drops:
+        drops = beats[::2] if len(beats) >= 2 else list(beats)
+
+    return {
+        "bpm": round(float(bpm), 2),
+        "beat_timestamps": beats,
+        "drop_timestamps": drops,
+        "duration_s": round(dur_s, 3),
+    }
+
+
+def detect_music_beats(music_path: str) -> dict:
+    """Detect BPM, beat timestamps, and high-energy drop timestamps (librosa with pure-numpy fallback)."""
+    wav_tmp = Path(tempfile.mktemp(suffix=".wav", prefix="gp_beats_"))
+    try:
+        rc, err = _run_ffmpeg_drained([
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(music_path),
+            "-vn", "-acodec", "pcm_s16le", "-ar", "22050", "-ac", "1",
+            str(wav_tmp),
+        ])
+        if rc != 0 or not wav_tmp.exists() or wav_tmp.stat().st_size < 100:
+            raise RuntimeError(f"Failed to decode audio for beat detection: {err[-250:]}")
+
+        try:
+            import librosa
+            import numpy as np
+
+            y, sr = librosa.load(str(wav_tmp), sr=22050, mono=True)
+            dur_s = float(len(y)) / float(sr) if sr else 0.0
+            tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+            bpm_raw = float(tempo[0]) if hasattr(tempo, "__len__") and len(tempo) > 0 else float(tempo)
+            bpm = bpm_raw if 40.0 <= bpm_raw <= 240.0 else 120.0
+            beat_times = [round(float(t), 3) for t in librosa.frames_to_time(beat_frames, sr=sr).tolist()]
+
+            if len(beat_times) < 2 and dur_s > 0.3:
+                period = 60.0 / bpm
+                t = period
+                beat_times = []
+                while t < dur_s:
+                    beat_times.append(round(t, 3))
+                    t += period
+
+            # Bass-drop / high-energy onset detection via RMS + low-frequency emphasis
+            rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
+            rms_times = librosa.frames_to_time(range(len(rms)), sr=sr, hop_length=512)
+            p85 = float(np.percentile(rms, 85)) if len(rms) > 4 else 0.0
+            drops: list[float] = []
+            last_t = -1.0
+            for idx in range(1, len(rms) - 1):
+                t_val = float(rms_times[idx])
+                if (
+                    t_val - last_t >= 0.8
+                    and rms[idx] >= p85
+                    and rms[idx] >= rms[idx - 1]
+                    and rms[idx] >= rms[idx + 1]
+                ):
+                    drops.append(round(t_val, 3))
+                    last_t = t_val
+            if not drops:
+                drops = beat_times[::2] if len(beat_times) >= 2 else list(beat_times)
+
+            return {
+                "bpm": round(bpm, 2),
+                "beat_timestamps": beat_times,
+                "drop_timestamps": drops,
+                "duration_s": round(dur_s, 3),
+            }
+        except Exception:
+            return _detect_beats_numpy_fallback(wav_tmp)
+    finally:
+        wav_tmp.unlink(missing_ok=True)
+
+
+def _compute_speed_ramp_plan(
+    dur_s: float,
+    impact_ms: int,
+    target_lead_in_s: float = 1.6,
+) -> tuple[list[tuple[float, float, float]], float]:
+    """Compute (segments[(s0, s1, speed)], new_impact_s) around impact_ms.
+
+    Pattern: 1.5x brisk build-up -> 0.55x dramatic slow-mo (~0.6s output) -> 1.0x post-impact release.
+    """
+    imp_s = max(0.15, min(max(0.2, dur_s - 0.15), float(impact_ms) / 1000.0))
+    slow_start = max(0.0, imp_s - 0.12)
+    slow_end = min(dur_s, slow_start + 0.33)  # 0.33s / 0.55x ~= 0.60s slow-mo
+    pre_start = max(0.0, slow_start - max(0.3, float(target_lead_in_s)) * 1.5)
+
+    segs: list[tuple[float, float, float]] = []
+    if slow_start - pre_start >= 0.10:
+        segs.append((pre_start, slow_start, 1.5))
+    if slow_end - slow_start >= 0.08:
+        segs.append((slow_start, slow_end, 0.55))
+    if dur_s - slow_end >= 0.10:
+        segs.append((slow_end, dur_s, 1.0))
+
+    pre_out = ((slow_start - pre_start) / 1.5) if (slow_start - pre_start >= 0.10) else 0.0
+    imp_in_slow = max(0.0, imp_s - slow_start) / 0.55
+    return segs, pre_out + imp_in_slow
+
+
+def _apply_speed_ramp(
+    clip_path: str,
+    impact_ms: int,
+    out_path: str,
+    target_lead_in_s: float = 1.6,
+) -> str:
+    """Apply 1.5x build-up -> 0.55x impact slow-mo (0.6s) -> 1.0x release around impact_ms."""
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _, _, _, dur_s = _probe_video_geometry(clip_path)
+    if dur_s < 0.5:
+        shutil.copy2(clip_path, dst)
+        return str(dst)
+
+    segs, _ = _compute_speed_ramp_plan(dur_s, impact_ms, target_lead_in_s=target_lead_in_s)
+    if len(segs) < 2:
+        shutil.copy2(clip_path, dst)
+        return str(dst)
+
+    has_audio = bool(probe_audio_streams(clip_path))
+    fc_lines: list[str] = []
+    concat_inputs: list[str] = []
+
+    for idx, (s0, s1, spd) in enumerate(segs):
+        fc_lines.append(
+            f"[0:v]trim=start={s0:.3f}:end={s1:.3f},setpts=(PTS-STARTPTS)/{spd:.4f}[rv{idx}]"
+        )
+        if has_audio:
+            atempo_parts = _atempo_chain(spd)
+            atempo_suffix = f",{','.join(atempo_parts)}" if atempo_parts else ""
+            fc_lines.append(
+                f"[0:a]atrim=start={s0:.3f}:end={s1:.3f},asetpts=PTS-STARTPTS{atempo_suffix}[ra{idx}]"
+            )
+            concat_inputs.append(f"[rv{idx}][ra{idx}]")
+        else:
+            concat_inputs.append(f"[rv{idx}]")
+
+    n = len(segs)
+    if has_audio:
+        fc_lines.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=1[vout][aout]")
+    else:
+        fc_lines.append(f"{''.join(concat_inputs)}concat=n={n}:v=1:a=0[vout]")
+
+    for enc_args in _video_encoder_candidates("h264", high_quality=False):
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+            "-i", clip_path,
+            "-filter_complex", ";".join(fc_lines),
+            "-map", "[vout]",
+        ]
+        if has_audio:
+            cmd.extend(["-map", "[aout]"])
+        cmd.extend([
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+        ])
+        if has_audio:
+            cmd.extend(["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k"])
+        cmd.extend(["-movflags", "+faststart", str(dst)])
+
+        rc, _ = _run_ffmpeg_drained(cmd)
+        if rc == 0 and dst.exists() and dst.stat().st_size > 1000:
+            return str(dst)
+
+    shutil.copy2(clip_path, dst)
+    return str(dst)
+
+
+def _trim_segment_lead_in(
+    src_path: Path,
+    trim_s: float,
+    dst_path: Path,
+    fps: int,
+) -> float:
+    """Trim trim_s seconds from the start of a normalized clip segment cleanly."""
+    for enc_args in _video_encoder_candidates("h264", high_quality=False):
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+            "-ss", f"{trim_s:.3f}",
+            "-i", str(src_path),
+            "-vf", f"fps={fps},format=yuv420p",
+            *enc_args,
+            "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(dst_path),
+        ]
+        rc, _ = _run_ffmpeg_drained(cmd)
+        if rc == 0 and dst_path.exists() and dst_path.stat().st_size > 1000:
+            _, _, _, dur = _probe_video_geometry(str(dst_path))
+            return dur if dur > 0.0 else 0.6
+    shutil.copy2(src_path, dst_path)
+    _, _, _, dur = _probe_video_geometry(str(dst_path))
+    return dur if dur > 0.0 else 1.0
+
+
+def _mix_music_into_montage(
+    stitched_path: Path,
+    music_path: Path,
+    output_path: Path,
+    montage_dur_s: float,
+    normalize_lufs: bool,
+) -> None:
+    """Mix background music ducked -6 dB behind montage audio and optionally normalize to -14 LUFS."""
+    fc = [
+        "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[game_a]",
+        (
+            f"[1:a:0]atrim=0:{max(0.5, montage_dur_s):.3f},asetpts=PTS-STARTPTS,"
+            "aformat=sample_rates=48000:channel_layouts=stereo,volume=-6dB[mus_a]"
+        ),
+        "[game_a][mus_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[mixed_a]",
+    ]
+    if normalize_lufs:
+        fc.append("[mixed_a]loudnorm=I=-14:TP=-1.5:LRA=11[aout]")
+        audio_map = "[aout]"
+    else:
+        audio_map = "[mixed_a]"
+
+    cmd = [
+        "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+        "-i", str(stitched_path),
+        "-stream_loop", "-1", "-i", str(music_path),
+        "-filter_complex", ";".join(fc),
+        "-map", "0:v:0",
+        "-map", audio_map,
+        "-c:v", "copy",
+        "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
+    rc, err = _run_ffmpeg_drained(cmd)
+    if rc != 0 or not output_path.exists() or output_path.stat().st_size < 1000:
+        raise RuntimeError(f"Music mix compilation failed: {err[-300:]}")
+
+
+def _extend_beat_targets(beats_info: dict, horizon_s: float) -> list[float]:
+    """Build a sorted list of beat/drop timestamps covering at least horizon_s seconds."""
+    bpm = max(40.0, min(240.0, float(beats_info.get("bpm") or 120.0)))
+    period = 60.0 / bpm
+    raw = sorted(set(
+        [float(t) for t in (beats_info.get("drop_timestamps") or [])]
+        + [float(t) for t in (beats_info.get("beat_timestamps") or [])]
+    ))
+    if not raw:
+        t = period
+        while t <= horizon_s + period * 2:
+            raw.append(round(t, 3))
+            t += period
+        return raw
+
+    loop_len = max(float(beats_info.get("duration_s") or 0.0), raw[-1] + period)
+    extended = list(raw)
+    k = 1
+    while extended[-1] < horizon_s + period * 2 and k < 200:
+        offset = k * loop_len
+        for t in raw:
+            extended.append(round(t + offset, 3))
+        k += 1
+    return sorted(set(extended))
+
+
 def build_themed_compilation(
     clip_paths: list[str],
     output_path: str,
@@ -261,14 +603,30 @@ def build_themed_compilation(
     transition_duration: float = 0.4,
     title_card: Optional[str] = None,
     normalize_lufs: bool = True,
+    music_path: Optional[str] = None,
+    beat_sync: bool = False,
+    speed_ramp: bool = False,
+    clip_impacts_ms: Optional[list[int]] = None,
 ) -> dict:
-    """Normalize heterogeneous clips to uniform resolution/fps/audio and stitch into a playable montage MP4."""
+    """Normalize heterogeneous clips to uniform resolution/fps/audio and stitch into a playable montage MP4.
+
+    Optionally applies per-clip speed ramping around clip_impacts_ms and beat-synced music alignment/mixing.
+    """
     valid_paths = [str(p) for p in (clip_paths or []) if p and Path(p).is_file()]
     if not valid_paths:
         raise ValueError("No valid clip files to compile")
 
     dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
+
+    valid_music: Optional[Path] = Path(music_path) if (music_path and Path(music_path).is_file()) else None
+    did_beat_sync = False
+    detected_bpm = 0.0
+    beats_info: Optional[dict] = None
+    if valid_music is not None and beat_sync:
+        beats_info = detect_music_beats(str(valid_music))
+        detected_bpm = float(beats_info.get("bpm") or 0.0)
+        did_beat_sync = True
 
     first_w, first_h, first_fps, _ = _probe_video_geometry(valid_paths[0])
     if first_w > 0 and first_h > 0 and first_h > first_w:
@@ -281,6 +639,9 @@ def build_themed_compilation(
     try:
         segments: list[Path] = []
         seg_durs: list[float] = []
+        clip_seg_indices: list[int] = []
+        clip_impact_s_list: list[float] = []
+        did_speed_ramp = False
 
         if title_card and str(title_card).strip():
             tc_path = tmp_dir / "00_title_card.mp4"
@@ -291,23 +652,91 @@ def build_themed_compilation(
         for idx, clip_p in enumerate(valid_paths):
             norm_p = tmp_dir / f"seg_{idx + 1:03d}.mp4"
             dur = _normalize_clip_segment(clip_p, norm_p, target_w, target_h, target_fps)
+
+            raw_imp_ms = (
+                int(clip_impacts_ms[idx])
+                if (clip_impacts_ms is not None and idx < len(clip_impacts_ms) and clip_impacts_ms[idx] is not None)
+                else int(round(dur * 500.0))
+            )
+            imp_s = max(0.15, min(max(0.2, dur - 0.15), raw_imp_ms / 1000.0))
+
+            if speed_ramp and dur >= 0.6:
+                ramp_p = tmp_dir / f"seg_{idx + 1:03d}_ramp.mp4"
+                _, ramped_imp_s = _compute_speed_ramp_plan(dur, raw_imp_ms)
+                _apply_speed_ramp(str(norm_p), raw_imp_ms, str(ramp_p))
+                _, _, _, ramped_dur = _probe_video_geometry(str(ramp_p))
+                if ramped_dur > 0.2:
+                    norm_p = ramp_p
+                    dur = ramped_dur
+                    imp_s = min(max(0.15, ramped_imp_s), max(0.2, dur - 0.1))
+                    did_speed_ramp = True
+
+            clip_seg_indices.append(len(segments))
+            clip_impact_s_list.append(imp_s)
             segments.append(norm_p)
             seg_durs.append(dur)
 
+        # Beat-sync: trim each clip's lead-in so its impact lands squarely on a music beat/drop
         trans_mode = (transition or "fade").strip().lower()
+        est_td = (
+            float(transition_duration or 0.0)
+            if (len(segments) >= 2 and trans_mode != "cut" and float(transition_duration or 0.0) > 0.05)
+            else 0.0
+        )
+        if did_beat_sync and beats_info is not None:
+            total_est = sum(seg_durs) + 10.0
+            beat_targets = _extend_beat_targets(beats_info, horizon_s=total_est)
+            cur_pos_s = 2.0 if (title_card and str(title_card).strip()) else 0.0
+            for list_i, seg_i in enumerate(clip_seg_indices):
+                seg_dur = seg_durs[seg_i]
+                imp_s = clip_impact_s_list[list_i]
+                # Overlap from previous segment if xfade is active
+                eff_start_pos = max(0.0, cur_pos_s - (est_td if seg_i > 0 else 0.0))
+                natural_impact_pos = eff_start_pos + imp_s
+                # Find the closest beat <= natural_impact_pos that keeps >= 0.3s lead-in
+                candidates = [
+                    b for b in beat_targets
+                    if (eff_start_pos + 0.25) <= b <= natural_impact_pos
+                ]
+                if candidates:
+                    target_b = candidates[-1]
+                    trim_lead = natural_impact_pos - target_b
+                    if 0.04 < trim_lead < (seg_dur - 0.55):
+                        trimmed_p = tmp_dir / f"seg_{seg_i:03d}_beat.mp4"
+                        new_dur = _trim_segment_lead_in(segments[seg_i], trim_lead, trimmed_p, target_fps)
+                        segments[seg_i] = trimmed_p
+                        seg_durs[seg_i] = new_dur
+                cur_pos_s = eff_start_pos + seg_durs[seg_i]
+
+        stitch_target = (tmp_dir / "stitched_pre_music.mp4") if valid_music is not None else dst
+        stitch_lufs = normalize_lufs if valid_music is None else False
+
         used_xfade = False
         if len(segments) >= 2 and trans_mode != "cut" and float(transition_duration or 0.0) > 0.05:
             used_xfade = _stitch_with_xfade(
                 segments,
                 seg_durs,
-                dst,
+                stitch_target,
                 transition=trans_mode,
                 transition_duration=float(transition_duration),
-                normalize_lufs=normalize_lufs,
+                normalize_lufs=stitch_lufs,
             )
 
         if not used_xfade:
-            _stitch_with_concat_filter(segments, dst, normalize_lufs=normalize_lufs)
+            _stitch_with_concat_filter(segments, stitch_target, normalize_lufs=stitch_lufs)
+
+        if valid_music is not None:
+            try:
+                stitched_dur = _probe_duration_s(str(stitch_target))
+            except Exception:
+                stitched_dur = sum(seg_durs)
+            _mix_music_into_montage(
+                stitched_path=stitch_target,
+                music_path=valid_music,
+                output_path=dst,
+                montage_dur_s=stitched_dur,
+                normalize_lufs=normalize_lufs,
+            )
 
         try:
             final_dur_s = _probe_duration_s(str(dst))
@@ -318,6 +747,9 @@ def build_themed_compilation(
             "output_path": str(dst),
             "duration_ms": int(round(final_dur_s * 1000)),
             "clips_used": len(valid_paths),
+            "beat_synced": did_beat_sync,
+            "bpm": round(detected_bpm, 2),
+            "speed_ramped": did_speed_ramp,
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

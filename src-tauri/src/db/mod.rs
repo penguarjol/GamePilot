@@ -91,6 +91,13 @@ impl Database {
                 auto_duck_music INTEGER DEFAULT 1,
                 discord_fit INTEGER DEFAULT 0,
                 updated_at TEXT DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS speaker_profiles (
+                speaker_id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                color TEXT NOT NULL,
+                updated_at TEXT DEFAULT (datetime('now'))
             );"
         )?;
         Ok(())

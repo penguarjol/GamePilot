@@ -295,16 +295,72 @@ def _sanitize_ass_text(text: str) -> str:
     )
 
 
+_DEFAULT_SPEAKER_COLORS: dict[str, str] = {
+    "speaker_1": "#22d3ee",
+    "speaker_2": "#facc15",
+    "speaker_3": "#4ade80",
+    "speaker_4": "#fb7185",
+}
+_DEFAULT_SPEAKER_PALETTE: list[str] = [
+    "#22d3ee",
+    "#facc15",
+    "#4ade80",
+    "#fb7185",
+]
+
+
+def _hex_to_ass_color(hex_color: str) -> str:
+    """Convert '#RRGGBB' (or 'RRGGBB'/'#RGB') to ASS color format '&H00BBGGRR&'."""
+    raw = str(hex_color or "").strip().lstrip("#")
+    if len(raw) == 3 and all(c in "0123456789abcdefABCDEF" for c in raw):
+        raw = "".join(c * 2 for c in raw)
+    if len(raw) != 6 or not all(c in "0123456789abcdefABCDEF" for c in raw):
+        return "&H00FFFFFF&"
+    rr = raw[0:2].upper()
+    gg = raw[2:4].upper()
+    bb = raw[4:6].upper()
+    return f"&H00{bb}{gg}{rr}&"
+
+
+def _build_speaker_color_map(speaker_profiles: Optional[list[dict]] = None) -> dict[str, str]:
+    cmap: dict[str, str] = {
+        sid: _hex_to_ass_color(hx)
+        for sid, hx in _DEFAULT_SPEAKER_COLORS.items()
+    }
+    for prof in speaker_profiles or []:
+        if not isinstance(prof, dict):
+            continue
+        sid = str(prof.get("speaker_id") or "").strip()
+        color = str(prof.get("color") or "").strip()
+        if sid and color:
+            cmap[sid] = _hex_to_ass_color(color)
+    return cmap
+
+
+def _speaker_ass_prefix(speaker_id: Optional[str], color_map: dict[str, str]) -> str:
+    sid = str(speaker_id or "").strip()
+    if not sid:
+        return ""
+    ass_col = color_map.get(sid)
+    if not ass_col:
+        m = re.search(r"(\d+)$", sid)
+        idx = (int(m.group(1)) - 1) % len(_DEFAULT_SPEAKER_PALETTE) if m else (sum(ord(c) for c in sid) % len(_DEFAULT_SPEAKER_PALETTE))
+        ass_col = _hex_to_ass_color(_DEFAULT_SPEAKER_PALETTE[idx])
+    return f"{{\\c{ass_col}}}"
+
+
 def _write_ass_subtitles(
     segments: list[dict],
     clip_start_ms: int,
     clip_end_ms: int,
     style: str,
     ass_path: Path,
+    speaker_profiles: Optional[list[dict]] = None,
 ) -> bool:
-    """Write a styled ASS subtitle file relative to clip start (0:00)."""
+    """Write a styled ASS subtitle file relative to clip start (0:00), with optional speaker color-coding."""
     clip_start_s = clip_start_ms / 1000.0
     clip_dur_s = max(1.0, (clip_end_ms - clip_start_ms) / 1000.0)
+    speaker_colors = _build_speaker_color_map(speaker_profiles)
 
     style_defs = {
         # Style: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
@@ -325,6 +381,7 @@ def _write_ass_subtitles(
         s0 = max(0.0, s0)
         s1 = min(clip_dur_s, max(s0 + 0.3, s1))
         safe = _sanitize_ass_text(text)
+        spk_prefix = _speaker_ass_prefix(seg.get("speaker_id"), speaker_colors)
         if style == "hormozi":
             words = safe.split()
             if len(words) > 2:
@@ -332,10 +389,10 @@ def _write_ass_subtitles(
                 for idx, w in enumerate(words):
                     ws0 = s0 + idx * chunk_dur
                     ws1 = min(s1, ws0 + chunk_dur)
-                    events.append(f"Dialogue: 0,{_fmt_ass_time(ws0)},{_fmt_ass_time(ws1)},Default,,0,0,0,,{w.upper()}")
+                    events.append(f"Dialogue: 0,{_fmt_ass_time(ws0)},{_fmt_ass_time(ws1)},Default,,0,0,0,,{spk_prefix}{w.upper()}")
                 continue
             safe = safe.upper()
-        events.append(f"Dialogue: 0,{_fmt_ass_time(s0)},{_fmt_ass_time(s1)},Default,,0,0,0,,{safe}")
+        events.append(f"Dialogue: 0,{_fmt_ass_time(s0)},{_fmt_ass_time(s1)},Default,,0,0,0,,{spk_prefix}{safe}")
 
     if not events:
         return False
@@ -358,6 +415,34 @@ def _write_ass_subtitles(
     return True
 
 
+def _ass_effect_tag(effect: Optional[str], dur_s: float, default_anim: str) -> str:
+    eff = str(effect or "").strip().lower()
+    if not eff:
+        return default_anim
+    if eff == "none":
+        return ""
+    if eff == "pop_in":
+        return r"\fscx55\fscy55\t(0,140,\fscx114\fscy114)\t(140,240,\fscx100\fscy100)\fad(40,120)"
+    if eff == "fade_out":
+        fo = max(120, min(600, int(dur_s * 400)))
+        return f"\\fad(0,{fo})"
+    if eff == "fade_inout":
+        fi = max(80, min(350, int(dur_s * 250)))
+        fo = max(120, min(500, int(dur_s * 350)))
+        return f"\\fad({fi},{fo})"
+    if eff == "shake":
+        return r"\t(0,70,\frz5)\t(70,140,\frz-5)\t(140,210,\frz4)\t(210,280,\frz-4)\t(280,350,\frz3)\t(350,420,\frz0)"
+    if eff == "spin":
+        spin_ms = max(400, int(dur_s * 1000))
+        return f"\\t(0,{spin_ms},\\frz360)"
+    if eff == "explosion":
+        return (
+            r"\fscx155\fscy155\t(0,120,\fscx95\fscy95)\t(120,220,\fscx100\fscy100)"
+            r"\t(0,75,\frz6)\t(75,150,\frz-6)\t(150,225,\frz0)\fad(20,220)"
+        )
+    return default_anim
+
+
 def _write_ass_overlays(
     ass_path: Path,
     clip_start_ms: int,
@@ -371,8 +456,9 @@ def _write_ass_overlays(
     meme_text: Optional[str] = None,
     meme_text_start_s: Optional[float] = None,
     native_overlays: Optional[list[dict]] = None,
+    speaker_profiles: Optional[list[dict]] = None,
 ) -> bool:
-    """Write a unified ASS file containing captions, watermark, animated meme text, and native reaction badges."""
+    """Write a unified ASS file containing color-coded captions, watermark, animated meme text, and reaction badges."""
     from processing.native_assets import get_badge_preset, get_meme_text_preset
 
     clip_start_s = clip_start_ms / 1000.0
@@ -380,6 +466,7 @@ def _write_ass_overlays(
     res_x, res_y = (1080, 1920) if vertical else (1280, 720)
     cap_margin_v = 220 if vertical else 42
     meme_margin_v = 250 if vertical else 64
+    speaker_colors = _build_speaker_color_map(speaker_profiles)
 
     caption_style_defs = {
         "bold": f"Style: Default,Arial,44,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,3,1,2,40,40,{cap_margin_v},1",
@@ -407,6 +494,7 @@ def _write_ass_overlays(
             s0 = max(0.0, s0)
             s1 = min(clip_dur_s, max(s0 + 0.3, s1))
             safe = _sanitize_ass_text(text)
+            spk_prefix = _speaker_ass_prefix(seg.get("speaker_id"), speaker_colors)
             if caption_style == "hormozi":
                 words = safe.split()
                 if len(words) > 2:
@@ -414,26 +502,49 @@ def _write_ass_overlays(
                     for idx, w in enumerate(words):
                         ws0 = s0 + idx * chunk_dur
                         ws1 = min(s1, ws0 + chunk_dur)
-                        events.append(f"Dialogue: 0,{_fmt_ass_time(ws0)},{_fmt_ass_time(ws1)},Default,,0,0,0,,{w.upper()}")
+                        events.append(f"Dialogue: 0,{_fmt_ass_time(ws0)},{_fmt_ass_time(ws1)},Default,,0,0,0,,{spk_prefix}{w.upper()}")
                     continue
                 safe = safe.upper()
-            events.append(f"Dialogue: 0,{_fmt_ass_time(s0)},{_fmt_ass_time(s1)},Default,,0,0,0,,{safe}")
+            events.append(f"Dialogue: 0,{_fmt_ass_time(s0)},{_fmt_ass_time(s1)},Default,,0,0,0,,{spk_prefix}{safe}")
 
     if watermark_text and str(watermark_text).strip():
         safe_wm = _sanitize_ass_text(str(watermark_text).strip())
         events.append(f"Dialogue: 1,0:00:00.00,{_fmt_ass_time(clip_dur_s)},Watermark,,0,0,0,,{safe_wm}")
 
-    def _append_meme_event(raw_text: str, start_override: Optional[float], dur_s: float = 1.8) -> None:
+    def _pos_tag(x_val: Optional[float], y_val: Optional[float], default_x: float, default_y: float) -> str:
+        if x_val is None and y_val is None:
+            return ""
+        nx = max(0.0, min(1.0, float(x_val if x_val is not None else default_x)))
+        ny = max(0.0, min(1.0, float(y_val if y_val is not None else default_y)))
+        px = int(round(nx * res_x))
+        py = int(round(ny * res_y))
+        return f"\\an5\\pos({px},{py})"
+
+    def _append_meme_event(
+        raw_text: str,
+        start_override: Optional[float],
+        dur_s: float = 1.8,
+        x_val: Optional[float] = None,
+        y_val: Optional[float] = None,
+        scale_val: Optional[float] = None,
+        effect: Optional[str] = None,
+    ) -> None:
         preset = get_meme_text_preset(raw_text)
         m_start = float(start_override) if start_override is not None else min(0.35, clip_dur_s * 0.15)
         m_start = max(0.0, min(max(0.0, clip_dur_s - 0.3), m_start))
         m_end = min(clip_dur_s, max(m_start + 0.35, m_start + dur_s))
-        anim = (
+        default_anim = (
             r"\fscx145\fscy145\t(0,140,\fscx96\fscy96)\t(140,240,\fscx100\fscy100)\fad(50,180)"
             if preset.get("animation") == "slam"
             else r"\fscx60\fscy60\t(0,150,\fscx112\fscy112)\t(150,260,\fscx100\fscy100)\fad(60,180)"
         )
-        color_tag = f"\\c{preset['ass_primary']}\\3c{preset['ass_outline']}\\fs{int(preset.get('font_size', 76))}"
+        anim = _ass_effect_tag(effect, m_end - m_start, default_anim)
+        base_fs = int(preset.get("font_size", 76))
+        if scale_val is not None:
+            sc = max(0.08, min(0.85, float(scale_val)))
+            base_fs = max(24, min(180, int(round(base_fs * (sc / 0.25)))))
+        pos_part = _pos_tag(x_val, y_val, 0.5, 0.16)
+        color_tag = f"{pos_part}\\c{preset['ass_primary']}\\3c{preset['ass_outline']}\\fs{base_fs}"
         safe_meme = _sanitize_ass_text(preset["text"])
         events.append(
             f"Dialogue: 2,{_fmt_ass_time(m_start)},{_fmt_ass_time(m_end)},MemeText,,0,0,0,,"
@@ -450,10 +561,22 @@ def _write_ass_overlays(
         t0 = ov.get("start_s")
         t0_f = float(t0) if t0 is not None else None
         dur_f = float(ov.get("duration_s") or 1.8)
+        x_val = float(ov["x"]) if ov.get("x") is not None else None
+        y_val = float(ov["y"]) if ov.get("y") is not None else None
+        sc_val = float(ov["scale"]) if ov.get("scale") is not None else None
+        eff_val = str(ov.get("effect") or "").strip() or None
         if otype == "meme_text":
             txt = str(ov.get("text") or ov.get("preset_id") or "").strip()
             if txt:
-                _append_meme_event(txt, t0_f, dur_s=dur_f)
+                _append_meme_event(
+                    txt,
+                    t0_f,
+                    dur_s=dur_f,
+                    x_val=x_val,
+                    y_val=y_val,
+                    scale_val=sc_val,
+                    effect=eff_val,
+                )
         elif otype == "badge":
             bid = str(ov.get("preset_id") or ov.get("badge_id") or ov.get("text") or "").strip()
             badge = get_badge_preset(bid)
@@ -461,10 +584,14 @@ def _write_ass_overlays(
                 b_start = max(0.0, min(max(0.0, clip_dur_s - 0.3), t0_f if t0_f is not None else 0.4))
                 b_end = min(clip_dur_s, max(b_start + 0.4, b_start + dur_f))
                 safe_b = _sanitize_ass_text(badge["display_text"])
-                tag = (
-                    f"\\c{badge['ass_primary']}\\4c{badge['ass_back']}"
-                    r"\fscx70\fscy70\t(0,140,\fscx105\fscy105)\t(140,220,\fscx100\fscy100)\fad(60,160)"
-                )
+                default_badge_anim = r"\fscx70\fscy70\t(0,140,\fscx105\fscy105)\t(140,220,\fscx100\fscy100)\fad(60,160)"
+                anim = _ass_effect_tag(eff_val, b_end - b_start, default_badge_anim)
+                pos_part = _pos_tag(x_val, y_val, 0.85, 0.12)
+                fs_part = ""
+                if sc_val is not None:
+                    sc = max(0.08, min(0.85, sc_val))
+                    fs_part = f"\\fs{max(20, min(120, int(round(40 * (sc / 0.25)))))}"
+                tag = f"{pos_part}\\c{badge['ass_primary']}\\4c{badge['ass_back']}{fs_part}{anim}"
                 events.append(
                     f"Dialogue: 2,{_fmt_ass_time(b_start)},{_fmt_ass_time(b_end)},Badge,,0,0,0,,"
                     f"{{{tag}}} {safe_b} "
@@ -609,74 +736,313 @@ def extract_peak_thumbnail(
     raise RuntimeError(f"Failed to extract peak thumbnail: {err[-300:]}")
 
 
-def _resolve_overlay_media(overlays: Optional[list[dict]], tmp_files: list[Path]) -> tuple[list[Path], list[Path]]:
-    """Download/resolve GIF image overlays and SFX/audio track overlays into local paths."""
-    import urllib.request
+_SFX_ALIASES: dict[str, str] = {
+    "ding": "ding_notification",
+    "boom": "vine_boom",
+    "whoosh": "whoosh_fast",
+    "cheer": "crowd_cheer",
+    "hit": "impact_hit",
+    "buzzer": "buzzer_wrong",
+    "glass": "glass_break",
+    "suspense": "suspense_hit",
+    "drum": "drum_roll",
+}
 
-    gif_paths: list[Path] = []
-    audio_paths: list[Path] = []
-    if not overlays:
-        return gif_paths, audio_paths
 
-    sfx_dir: Optional[Path] = None
+def _sfx_directory() -> Path:
     try:
         from runtime import resource_dir
         cand = resource_dir(__file__).parent / "sfx"
-        sfx_dir = cand if cand.exists() else (resource_dir(__file__) / "sfx")
+        if cand.exists():
+            return cand
+        cand2 = resource_dir(__file__) / "sfx"
+        if cand2.exists():
+            return cand2
     except Exception:
-        sfx_dir = Path(__file__).resolve().parent.parent / "sfx"
+        pass
+    return Path(__file__).resolve().parent.parent / "sfx"
 
-    for item in overlays[:6]:
+
+def _synthesize_procedural_sfx(sfx_name: str, tmp_files: list[Path]) -> Path:
+    """Synthesize a punchy procedural 48kHz PCM WAV for built-in SFX presets when not bundled on disk."""
+    import wave
+    import numpy as np
+
+    key = str(sfx_name or "").strip().lower()
+    sr = 48000
+    rng = np.random.default_rng(42)
+
+    if key == "explosion":
+        dur = 0.95
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        freq = 115.0 * np.exp(-t * 4.5) + 26.0
+        phase = 2.0 * np.pi * np.cumsum(freq) / sr
+        sub = np.sin(phase) * np.exp(-t * 3.4) * 0.78
+        noise = rng.standard_normal(t.shape).astype(np.float32)
+        # Simple 1-pole lowpass moving average for heavy boom rumble
+        kernel = np.ones(18, dtype=np.float32) / 18.0
+        rumble = np.convolve(noise, kernel, mode="same") * np.exp(-t * 2.8) * 0.75
+        crack = noise * np.exp(-t * 16.0) * 0.45
+        sig = np.tanh((sub + rumble + crack) * 1.45) * 0.9
+    elif key == "mlg_hitmarker":
+        dur = 0.085
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        env = np.exp(-t * 65.0)
+        tone = (np.sin(2.0 * np.pi * 1850.0 * t) + 0.6 * np.sin(2.0 * np.pi * 3700.0 * t)) * env
+        click = rng.standard_normal(t.shape).astype(np.float32) * np.exp(-t * 140.0) * 0.55
+        sig = np.clip((tone + click) * 0.75, -0.95, 0.95)
+    elif key == "bruh":
+        dur = 0.55
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        f0 = 148.0 - 52.0 * (t / dur)
+        phase = 2.0 * np.pi * np.cumsum(f0) / sr
+        env = np.minimum(1.0, t / 0.03) * np.exp(-np.maximum(0.0, t - 0.18) * 4.5)
+        sig = (
+            0.55 * np.sin(phase)
+            + 0.30 * np.sin(2.0 * phase)
+            + 0.15 * np.sin(3.0 * phase)
+        ) * env * 0.85
+    elif key == "sad_violin":
+        dur = 1.35
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        # Two-note descending melancholic vibrato
+        base_f = np.where(t < 0.65, 440.0, 392.0)
+        vib = 1.0 + 0.012 * np.sin(2.0 * np.pi * 5.8 * t)
+        phase = 2.0 * np.pi * np.cumsum(base_f * vib) / sr
+        env = np.minimum(1.0, t / 0.12) * np.exp(-np.maximum(0.0, t - 0.95) * 4.2)
+        sig = (
+            0.60 * np.sin(phase)
+            + 0.25 * np.sin(2.0 * phase)
+            + 0.12 * np.sin(3.0 * phase)
+        ) * env * 0.72
+    else:
+        # Punchy 808 vine_boom / generic impact fallback
+        dur = 0.75
+        t = np.linspace(0.0, dur, int(sr * dur), endpoint=False, dtype=np.float32)
+        freq = 95.0 * np.exp(-t * 5.2) + 30.0
+        phase = 2.0 * np.pi * np.cumsum(freq) / sr
+        env = np.minimum(1.0, t / 0.008) * np.exp(-t * 3.8)
+        sig = np.tanh(np.sin(phase) * 1.6) * env * 0.88
+
+    pcm = np.clip(sig * 32767.0, -32767, 32767).astype(np.int16)
+    tmp = Path(tempfile.mktemp(suffix=".wav", prefix=f"gp_sfx_{re.sub(r'[^a-z0-9_]+', '', key)[:12]}_"))
+    with wave.open(str(tmp), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(pcm.tobytes())
+    tmp_files.append(tmp)
+    return tmp
+
+
+def _resolve_or_synthesize_sfx(sfx_ref: str, tmp_files: list[Path]) -> Optional[Path]:
+    """Resolve an SFX path or preset name from disk/bundled sfx/, or synthesize a procedural WAV."""
+    raw = str(sfx_ref or "").strip()
+    if not raw or raw.lower() == "none":
+        return None
+    direct = Path(raw)
+    if direct.is_file():
+        return direct
+
+    sfx_dir = _sfx_directory()
+    stem = raw.lower().replace(" ", "_").replace("-", "_")
+    candidates = [stem]
+    if stem in _SFX_ALIASES:
+        candidates.append(_SFX_ALIASES[stem])
+
+    for cand_stem in candidates:
+        for ext in (".wav", ".mp3", ".ogg"):
+            cand = sfx_dir / f"{cand_stem}{ext}"
+            if cand.is_file():
+                return cand
+
+    return _synthesize_procedural_sfx(stem, tmp_files)
+
+
+def _generate_explosion_burst_png(tmp_files: list[Path], size: int = 320) -> Path:
+    """Create a procedural fiery RGBA burst sprite for the 'explosion' overlay effect (zero external assets)."""
+    import cv2
+    import numpy as np
+
+    ys, xs = np.mgrid[0:size, 0:size].astype(np.float32)
+    cx = cy = (size - 1) / 2.0
+    dx = (xs - cx) / (size * 0.5)
+    dy = (ys - cy) / (size * 0.5)
+    r = np.sqrt(dx * dx + dy * dy)
+    theta = np.arctan2(dy, dx)
+
+    # Starburst jagged spikes + shockwave ring
+    spikes = 0.72 + 0.28 * np.abs(np.cos(theta * 7.0)) * (0.75 + 0.25 * np.sin(theta * 11.0))
+    r_eff = r / np.maximum(0.25, spikes)
+
+    core = np.clip(1.0 - r_eff / 0.42, 0.0, 1.0)
+    fire = np.clip(1.0 - r_eff / 0.92, 0.0, 1.0)
+    ring = np.exp(-((r - 0.74) ** 2) / (2.0 * 0.055 ** 2)) * 0.85
+
+    alpha = np.clip(np.maximum(fire ** 1.15, ring), 0.0, 1.0)
+    # BGRA: hot white core -> vivid gold -> fiery orange -> red edge
+    b = np.clip((core ** 1.4) * 255.0 + ring * 60.0, 0, 255)
+    g = np.clip((core * 255.0) + (fire * 185.0) + ring * 180.0, 0, 255)
+    red = np.clip((fire ** 0.55) * 255.0 + ring * 255.0, 0, 255)
+    a = np.clip(alpha * 255.0, 0, 255)
+
+    bgra = np.stack([b, g, red, a], axis=-1).astype(np.uint8)
+    tmp = Path(tempfile.mktemp(suffix=".png", prefix="gp_burst_"))
+    cv2.imwrite(str(tmp), bgra)
+    tmp_files.append(tmp)
+    return tmp
+
+
+def _probe_video_width(video_path: str) -> int:
+    try:
+        import cv2
+        cap = cv2.VideoCapture(video_path)
+        try:
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            return w if w > 0 else 1280
+        finally:
+            cap.release()
+    except Exception:
+        return 1280
+
+
+def _resolve_overlay_specs(
+    overlays: Optional[list[dict]],
+    duration_s: float,
+    tmp_files: list[Path],
+) -> tuple[list[dict], list[dict], list[dict]]:
+    """Resolve visual overlays, timed SFX/audio overlays (including paired_sfx), and explosion bursts."""
+    import urllib.request
+
+    visual_specs: list[dict] = []
+    audio_specs: list[dict] = []
+    explosion_specs: list[dict] = []
+    if not overlays:
+        return visual_specs, audio_specs, explosion_specs
+
+    burst_png_cache: Optional[Path] = None
+
+    def _get_burst_png() -> Path:
+        nonlocal burst_png_cache
+        if burst_png_cache is None:
+            burst_png_cache = _generate_explosion_burst_png(tmp_files)
+        return burst_png_cache
+
+    visual_idx = 0
+    for item in overlays[:12]:
         if not isinstance(item, dict):
             continue
         otype = str(item.get("type") or "").lower()
+        start_val = float(item.get("start_s")) if item.get("start_s") is not None else 0.0
+        start_val = max(0.0, min(max(0.0, duration_s - 0.1), start_val))
+        raw_dur = item.get("duration_s")
+        dur_val = float(raw_dur) if raw_dur is not None else max(0.5, duration_s - start_val)
+        end_val = min(duration_s, max(start_val + 0.2, start_val + max(0.2, dur_val)))
+        effect = str(item.get("effect") or "none").strip().lower() or "none"
+
+        default_x = 0.82 if otype in ("gif", "sticker") else (0.5 if otype == "meme_text" else 0.85)
+        default_y = min(0.85, 0.18 + visual_idx * 0.22) if otype in ("gif", "sticker") else 0.16
+        x_norm = max(0.0, min(1.0, float(item.get("x")) if item.get("x") is not None else default_x))
+        y_norm = max(0.0, min(1.0, float(item.get("y")) if item.get("y") is not None else default_y))
+        scale_norm = max(0.08, min(0.85, float(item.get("scale")) if item.get("scale") is not None else 0.22))
+
         if otype in ("gif", "sticker"):
             url = str(item.get("url") or item.get("path") or "").strip()
-            if not url:
-                continue
+            resolved_path: Optional[Path] = None
             if url.startswith("http://") or url.startswith("https://"):
                 try:
-                    ext = ".gif" if ".gif" in url.lower() else ".webp"
+                    low = url.lower()
+                    ext = ".gif" if ".gif" in low else (".png" if ".png" in low else ".webp")
                     tmp = Path(tempfile.mktemp(suffix=ext, prefix="gp_ov_"))
-                    req = urllib.request.Request(url, headers={"User-Agent": "GamePilot/3.5"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "GamePilot/3.5.1"})
                     with urllib.request.urlopen(req, timeout=10) as r:
                         tmp.write_bytes(r.read())
                     if tmp.stat().st_size > 200:
                         tmp_files.append(tmp)
-                        gif_paths.append(tmp)
+                        resolved_path = tmp
                 except Exception:
-                    continue
-            elif Path(url).exists():
-                gif_paths.append(Path(url))
+                    resolved_path = None
+            elif url and Path(url).is_file():
+                resolved_path = Path(url)
+
+            if resolved_path is not None:
+                visual_specs.append({
+                    "path": resolved_path,
+                    "x": x_norm,
+                    "y": y_norm,
+                    "scale": scale_norm,
+                    "start_s": start_val,
+                    "end_s": end_val,
+                    "duration_s": max(0.2, end_val - start_val),
+                    "effect": effect,
+                })
+                visual_idx += 1
+
         elif otype == "sfx":
             local_p = str(item.get("path") or "").strip()
-            preset = str(item.get("preset_id") or "").strip()
-            if local_p and Path(local_p).exists():
-                audio_paths.append(Path(local_p))
-            elif preset and sfx_dir:
-                for ext in (".wav", ".mp3", ".ogg"):
-                    cand = sfx_dir / f"{preset}{ext}"
-                    if cand.exists():
-                        audio_paths.append(cand)
-                        break
+            preset = str(item.get("preset_id") or item.get("sfx") or "").strip()
+            vol = max(0.05, min(2.0, float(item.get("volume", 0.70))))
+            resolved_sfx = _resolve_or_synthesize_sfx(local_p or preset, tmp_files)
+            if resolved_sfx is not None:
+                audio_specs.append({"path": resolved_sfx, "start_s": start_val, "volume": vol})
+
         elif otype == "audio":
             local_p = str(item.get("path") or "").strip()
             url = str(item.get("url") or "").strip()
-            if local_p and Path(local_p).exists():
-                audio_paths.append(Path(local_p))
+            vol = max(0.05, min(2.0, float(item.get("volume", 0.55))))
+            if local_p and Path(local_p).is_file():
+                audio_specs.append({"path": Path(local_p), "start_s": start_val, "volume": vol})
             elif url.startswith("http://") or url.startswith("https://"):
                 try:
                     tmp = Path(tempfile.mktemp(suffix=".mp3", prefix="gp_aud_"))
-                    req = urllib.request.Request(url, headers={"User-Agent": "GamePilot/3.5"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "GamePilot/3.5.1"})
                     with urllib.request.urlopen(req, timeout=12) as r:
                         tmp.write_bytes(r.read())
                     if tmp.stat().st_size > 500:
                         tmp_files.append(tmp)
-                        audio_paths.append(tmp)
+                        audio_specs.append({"path": tmp, "start_s": start_val, "volume": vol})
                 except Exception:
-                    continue
+                    pass
 
-    return gif_paths, audio_paths
+        # Explosion burst overlay for ANY overlay whose effect == "explosion"
+        if effect == "explosion":
+            explosion_specs.append({
+                "path": _get_burst_png(),
+                "x": x_norm,
+                "y": y_norm,
+                "scale": scale_norm,
+                "start_s": start_val,
+                "end_s": min(duration_s, start_val + 0.55),
+            })
+
+        # Paired SFX on ANY overlay (gif, sticker, meme_text, badge, etc.)
+        paired_sfx = str(item.get("paired_sfx") or "").strip()
+        if paired_sfx and paired_sfx.lower() != "none":
+            sfx_path = _resolve_or_synthesize_sfx(paired_sfx, tmp_files)
+            if sfx_path is not None:
+                sfx_vol = max(0.05, min(2.0, float(item.get("sfx_volume", 0.75))))
+                audio_specs.append({
+                    "path": sfx_path,
+                    "start_s": start_val,
+                    "volume": sfx_vol,
+                })
+
+    return visual_specs[:6], audio_specs[:8], explosion_specs[:4]
+
+
+def _resolve_overlay_media(overlays: Optional[list[dict]], tmp_files: list[Path]) -> tuple[list[Path], list[Path]]:
+    """Backwards-compatible wrapper returning (visual_paths, audio_paths)."""
+    vis, aud, _ = _resolve_overlay_specs(overlays, duration_s=60.0, tmp_files=tmp_files)
+    return [v["path"] for v in vis], [a["path"] for a in aud]
+
+
+def _visual_input_args(path: Path) -> list[str]:
+    ext = path.suffix.lower()
+    if ext == ".gif":
+        return ["-ignore_loop", "0", "-i", str(path)]
+    if ext in (".png", ".jpg", ".jpeg", ".bmp"):
+        return ["-loop", "1", "-framerate", "30", "-i", str(path)]
+    return ["-stream_loop", "-1", "-i", str(path)]
 
 
 def render_clip_with_edits(
@@ -711,6 +1077,7 @@ def render_clip_with_edits(
     watermark_pos: str = "bottom_right",
     meme_text: Optional[str] = None,
     meme_text_start_s: Optional[float] = None,
+    speaker_profiles: Optional[list[dict]] = None,
 ) -> dict:
     """Render a clip with full real-time editor / AI-edit settings into playable H.264/HEVC."""
     dst = Path(output_path)
@@ -730,7 +1097,11 @@ def render_clip_with_edits(
     overlay_tmp_files: list[Path] = []
 
     try:
-        gif_paths, extra_audio_paths = _resolve_overlay_media(overlays, overlay_tmp_files)
+        visual_specs, audio_specs, explosion_specs = _resolve_overlay_specs(
+            overlays,
+            duration_s=duration_s,
+            tmp_files=overlay_tmp_files,
+        )
         native_ass_overlays = [
             ov for ov in (overlays or [])
             if isinstance(ov, dict) and str(ov.get("type") or "").lower() in ("meme_text", "badge")
@@ -781,7 +1152,7 @@ def render_clip_with_edits(
         elif transition == "wipe" and duration_s > 1.0:
             vf_parts.append("fade=t=in:st=0:d=0.3")
 
-        # 5. Burn-in ASS captions, watermark, animated meme text, and native badges
+        # 5. Burn-in ASS captions (with speaker colors), watermark, animated meme text, and native badges
         needs_ass = (
             (burn_captions and bool(caption_segments))
             or bool(watermark_text and str(watermark_text).strip())
@@ -804,6 +1175,7 @@ def render_clip_with_edits(
                 meme_text=meme_text,
                 meme_text_start_s=meme_start,
                 native_overlays=native_ass_overlays,
+                speaker_profiles=speaker_profiles,
             )
             if wrote_ass:
                 vf_parts.append(f"ass='{_escape_ffmpeg_filter_path(ass_tmp)}'")
@@ -828,7 +1200,7 @@ def render_clip_with_edits(
         if normalize_lufs:
             af_parts.append("loudnorm=I=-14:TP=-1.5:LRA=11")
 
-        # 9. Multi-track audio mixing, background music ducking & overlays via filter_complex
+        # 9. Multi-track audio mixing, background music ducking & positioned FX overlays via filter_complex
         active_tracks = [
             t for t in (track_volumes or [])
             if not t.get("muted", False) and float(t.get("volume", 1.0)) > 0.001
@@ -839,10 +1211,17 @@ def render_clip_with_edits(
         use_multi_mix = len(valid_tracks) >= 1 and len(avail_streams) >= 1 and bool(track_volumes)
         use_filter_complex = (
             use_multi_mix
-            or bool(gif_paths)
-            or bool(extra_audio_paths)
+            or bool(visual_specs)
+            or bool(explosion_specs)
+            or bool(audio_specs)
             or (v_layout_graph is not None)
             or (valid_music_path is not None)
+        )
+
+        target_w = (
+            (2160 if quality == "4k" else 1080)
+            if vertical_crop
+            else (3840 if quality == "4k" else (1920 if quality == "1080p" else _probe_video_width(video_path)))
         )
 
         eff_dur_s = max(1.0, duration_s / spd)
@@ -869,18 +1248,25 @@ def render_clip_with_edits(
                 fc_lines: list[str] = []
                 next_input_idx = 1
 
-                # Add GIF overlay inputs (looped so short GIFs play cleanly over the clip)
-                gif_input_indices: list[int] = []
-                for gp in gif_paths[:2]:
-                    cmd.extend(["-ignore_loop", "0", "-i", str(gp)])
-                    gif_input_indices.append(next_input_idx)
+                # Add visual sticker / GIF overlay inputs
+                visual_input_entries: list[tuple[int, dict]] = []
+                for spec in visual_specs:
+                    cmd.extend(_visual_input_args(spec["path"]))
+                    visual_input_entries.append((next_input_idx, spec))
                     next_input_idx += 1
 
-                # Add SFX / audio overlay inputs
-                extra_audio_indices: list[int] = []
-                for ap in extra_audio_paths[:2]:
-                    cmd.extend(["-i", str(ap)])
-                    extra_audio_indices.append(next_input_idx)
+                # Add procedural explosion burst inputs
+                explosion_input_entries: list[tuple[int, dict]] = []
+                for espec in explosion_specs:
+                    cmd.extend(_visual_input_args(espec["path"]))
+                    explosion_input_entries.append((next_input_idx, espec))
+                    next_input_idx += 1
+
+                # Add timed SFX / audio overlay inputs
+                extra_audio_entries: list[tuple[int, dict]] = []
+                for aspec in audio_specs:
+                    cmd.extend(["-i", str(aspec["path"])])
+                    extra_audio_entries.append((next_input_idx, aspec))
                     next_input_idx += 1
 
                 # Add optional background music input (looped so shorter tracks cover the clip)
@@ -900,11 +1286,70 @@ def render_clip_with_edits(
                     fc_lines.append(f"{cur_v}{','.join(vf_parts)}[vbase]")
                     cur_v = "[vbase]"
 
-                for g_pos, g_idx in enumerate(gif_input_indices):
-                    fc_lines.append(f"[{g_idx}:v]scale=220:-1[gif{g_pos}]")
-                    y_off = 24 + g_pos * 180
+                for g_pos, (g_idx, spec) in enumerate(visual_input_entries):
+                    ov_w = max(32, (int(round(target_w * spec["scale"])) // 2) * 2)
+                    st = float(spec["start_s"])
+                    en = float(spec["end_s"])
+                    dur_ov = max(0.2, en - st)
+                    ox = float(spec["x"])
+                    oy = float(spec["y"])
+                    eff = spec["effect"]
+
+                    ov_chain = [f"scale={ov_w}:-2", "format=rgba"]
+                    x_expr = f"W*{ox:.4f}-w/2"
+                    y_expr = f"H*{oy:.4f}-h/2"
+
+                    if eff == "pop_in":
+                        fi_d = min(0.22, dur_ov * 0.35)
+                        ov_chain.append(f"fade=t=in:st={st:.3f}:d={fi_d:.3f}:alpha=1")
+                        y_expr = (
+                            f"H*{oy:.4f}-h/2-if(between(t,{st:.3f},{st + 0.30:.3f}),"
+                            f"24*(1-(t-{st:.3f})/0.30)*abs(sin((t-{st:.3f})*18)),0)"
+                        )
+                    elif eff == "fade_out":
+                        fo_d = min(0.60, dur_ov * 0.45)
+                        fo_st = max(st, en - fo_d)
+                        ov_chain.append(f"fade=t=out:st={fo_st:.3f}:d={fo_d:.3f}:alpha=1")
+                    elif eff == "fade_inout":
+                        fi_d = min(0.35, dur_ov * 0.30)
+                        fo_d = min(0.45, dur_ov * 0.35)
+                        fo_st = max(st + fi_d, en - fo_d)
+                        ov_chain.append(f"fade=t=in:st={st:.3f}:d={fi_d:.3f}:alpha=1")
+                        ov_chain.append(f"fade=t=out:st={fo_st:.3f}:d={fo_d:.3f}:alpha=1")
+                    elif eff == "spin":
+                        ov_chain.append("rotate=2*PI*t/1.2:c=none")
+                    elif eff == "shake":
+                        x_expr = f"W*{ox:.4f}-w/2+10*sin(40*t)"
+                        y_expr = f"H*{oy:.4f}-h/2+8*cos(45*t)"
+                    elif eff == "explosion":
+                        x_expr = f"W*{ox:.4f}-w/2+12*sin(55*t)"
+                        y_expr = f"H*{oy:.4f}-h/2+10*cos(60*t)"
+
+                    fc_lines.append(f"[{g_idx}:v]{','.join(ov_chain)}[ov{g_pos}]")
                     out_v = f"[vov{g_pos}]"
-                    fc_lines.append(f"{cur_v}[gif{g_pos}]overlay=W-w-24:{y_off}:shortest=1{out_v}")
+                    fc_lines.append(
+                        f"{cur_v}[ov{g_pos}]overlay=x='{x_expr}':y='{y_expr}'"
+                        f":enable='between(t,{st:.3f},{en:.3f})':shortest=1{out_v}"
+                    )
+                    cur_v = out_v
+
+                for b_pos, (b_idx, espec) in enumerate(explosion_input_entries):
+                    bw = max(96, (int(round(target_w * min(0.75, max(0.28, espec["scale"] * 1.45)))) // 2) * 2)
+                    bst = float(espec["start_s"])
+                    ben = float(espec["end_s"])
+                    bx = float(espec["x"])
+                    by = float(espec["y"])
+                    fc_lines.append(
+                        f"[{b_idx}:v]scale={bw}:-2,format=rgba,"
+                        f"fade=t=in:st={bst:.3f}:d=0.05:alpha=1,"
+                        f"fade=t=out:st={bst + 0.12:.3f}:d=0.40:alpha=1[exp{b_pos}]"
+                    )
+                    out_v = f"[vexp{b_pos}]"
+                    fc_lines.append(
+                        f"{cur_v}[exp{b_pos}]overlay=x='W*{bx:.4f}-w/2+14*sin(60*t)'"
+                        f":y='H*{by:.4f}-h/2+12*cos(65*t)'"
+                        f":enable='between(t,{bst:.3f},{ben:.3f})':shortest=1{out_v}"
+                    )
                     cur_v = out_v
 
                 video_map = "0:v:0" if cur_v == "[0:v:0]" else cur_v
@@ -915,20 +1360,31 @@ def render_clip_with_edits(
                     for pos, tr in enumerate(valid_tracks):
                         idx = int(tr["index"])
                         vol = max(0.0, min(4.0, float(tr.get("volume", 1.0))))
-                        fc_lines.append(f"[0:a:{idx}]volume={vol:.3f}[a{pos}]")
+                        fc_lines.append(
+                            f"[0:a:{idx}]aformat=sample_rates=48000:channel_layouts=stereo,volume={vol:.3f}[a{pos}]"
+                        )
                         mix_inputs.append(f"[a{pos}]")
                 elif avail_streams:
-                    fc_lines.append("[0:a:0]anull[a0]")
+                    fc_lines.append("[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[a0]")
                     mix_inputs.append("[a0]")
+                elif extra_audio_entries:
+                    fc_lines.append(f"aevalsrc=0:c=stereo:s=48000:d={duration_s:.3f}[asil]")
+                    mix_inputs.append("[asil]")
 
-                for e_pos, e_idx in enumerate(extra_audio_indices):
-                    fc_lines.append(f"[{e_idx}:a]volume=0.55[ea{e_pos}]")
+                for e_pos, (e_idx, aspec) in enumerate(extra_audio_entries):
+                    delay_ms = max(0, int(round(float(aspec["start_s"]) * 1000.0)))
+                    vol = float(aspec.get("volume", 0.70))
+                    a_chain = ["aformat=sample_rates=48000:channel_layouts=stereo"]
+                    if delay_ms > 0:
+                        a_chain.append(f"adelay={delay_ms}|{delay_ms}")
+                    a_chain.append(f"volume={vol:.3f}")
+                    fc_lines.append(f"[{e_idx}:a]{','.join(a_chain)}[ea{e_pos}]")
                     mix_inputs.append(f"[ea{e_pos}]")
 
                 audio_map: Optional[str] = None
                 if len(mix_inputs) > 1:
                     fc_lines.append(
-                        f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:normalize=0[amix]"
+                        f"{''.join(mix_inputs)}amix=inputs={len(mix_inputs)}:duration=first:dropout_transition=0:normalize=0[amix]"
                     )
                     audio_map = "[amix]"
                 elif len(mix_inputs) == 1:
@@ -1037,6 +1493,7 @@ async def extract_clip(
     watermark_pos: str = "bottom_right",
     meme_text: Optional[str] = None,
     meme_text_start_s: Optional[float] = None,
+    speaker_profiles: Optional[list[dict]] = None,
 ) -> dict:
     """Extract/export a clip with optional effects, captions, overlays, music ducking, and multi-track audio mix."""
     src = Path(video_path)
@@ -1073,6 +1530,7 @@ async def extract_clip(
         watermark_pos=watermark_pos,
         meme_text=meme_text,
         meme_text_start_s=meme_text_start_s,
+        speaker_profiles=speaker_profiles,
     )
 
 

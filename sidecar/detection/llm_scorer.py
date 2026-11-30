@@ -47,6 +47,13 @@ _VALID_SFX_CUES = (
     "ding",
 )
 
+_VALID_MONTAGE_ROLES = (
+    "opener",
+    "beat_drop",
+    "rapid_cut",
+    "closer",
+)
+
 
 def _list_ollama_models(ollama_url: str) -> list[str]:
     base = ollama_url.rstrip("/")
@@ -348,6 +355,9 @@ def _build_system_prompt(
         "- 72-87: Solid clip with clear entertainment or mechanical value.\n"
         "- 50-71: Situational moment (frustration, quick laugh, brief skirmish) that is weak alone and belongs in a themed COMPILATION or MONTAGE.\n"
         "- 0-49: Filler / unwatchable / skip.\n"
+        "BEAT-SYNCED MONTAGE RUBRIC:\n"
+        "- A high Montage clip (75-100) has a crisp kinetic impact moment (kill shot, sniper headshot, clutch finish, pentakill hit) with a clean visual build-up and low dependence on long dialogue — ideal for syncing to a song's bass drops with fast-forward lead-in and slow-motion impact.\n"
+        "- Estimate impact_offset_s (seconds from clip start where the main kill/impact hit lands) and montage_role (opener, beat_drop, rapid_cut, or closer) for beat-synced editing.\n"
         f"{game_skill_block}"
         f"{skill_block}"
         f"{viral_block}"
@@ -410,6 +420,8 @@ _CLIP_JSON_SCHEMA = (
     '  "viral": 0-100 integer,\n'
     '  "format_recommendation": "standalone" | "montage" | "compilation" | "skip",\n'
     '  "collection_theme": "Short theme if montage/compilation (e.g. Frustrating Moments, Teamfight Chaos, Clutch Plays, Funny Comms)",\n'
+    '  "impact_offset_s": float seconds from clip start where the main kill/impact hit lands,\n'
+    '  "montage_role": "opener" | "beat_drop" | "rapid_cut" | "closer",\n'
     '  "what_happened": "1-2 concise sentences grounded strictly in transcript, visuals, and signals",\n'
     '  "why_scored": "1 honest sentence explaining why it scored high or low and whether it stands alone or needs a compilation",\n'
     '  "mood_fit": {"skill": "short note", "funny": "short note", "montage": "short note", "viral": "short note"},\n'
@@ -483,7 +495,7 @@ def _score_single_clip_ollama(
         "keep_alive": "2m",
         "options": {
             "temperature": 0.25,
-            "num_predict": 480,
+            "num_predict": 520,
         },
     }).encode("utf-8")
 
@@ -553,7 +565,7 @@ def _score_batch_clips_ollama(
         "keep_alive": "2m",
         "options": {
             "temperature": 0.25,
-            "num_predict": min(2400, 500 * len(batch)),
+            "num_predict": min(2600, 540 * len(batch)),
         },
     }).encode("utf-8")
 
@@ -634,6 +646,43 @@ def _apply_llm_result_to_clip(
     clip["composite_score"] = float(max(blended_moods.values()))
     clip["scored_by"] = model_name
 
+    start_ms = int(clip.get("start_time_ms", 0))
+    end_ms = int(clip.get("end_time_ms", start_ms + int(clip.get("duration_ms", 10000))))
+    duration_ms = max(1000, int(clip.get("duration_ms") or (end_ms - start_ms)))
+    duration_s = duration_ms / 1000.0
+    min_impact_s = min(0.5, duration_s * 0.5)
+    max_impact_s = max(min_impact_s, duration_s - 0.5)
+
+    impact_s: Optional[float] = None
+    raw_impact = llm.get("impact_offset_s")
+    if raw_impact is not None and not isinstance(raw_impact, bool):
+        try:
+            parsed_impact = float(raw_impact)
+            if parsed_impact == parsed_impact and abs(parsed_impact) != float("inf"):
+                impact_s = max(min_impact_s, min(max_impact_s, parsed_impact))
+        except (TypeError, ValueError):
+            pass
+
+    if impact_s is None:
+        existing_ms = clip.get("impact_offset_ms")
+        if isinstance(existing_ms, (int, float)) and not isinstance(existing_ms, bool):
+            impact_s = max(min_impact_s, min(max_impact_s, float(existing_ms) / 1000.0))
+        elif clip.get("timestamp_ms") is not None:
+            rel_s = (int(clip["timestamp_ms"]) - start_ms) / 1000.0
+            impact_s = max(min_impact_s, min(max_impact_s, rel_s))
+        else:
+            impact_s = max(min_impact_s, min(max_impact_s, duration_s * 0.5))
+
+    impact_offset_ms = int(round(impact_s * 1000.0))
+    clip["impact_offset_ms"] = impact_offset_ms
+
+    raw_role = str(llm.get("montage_role") or clip.get("montage_role") or "").lower().strip()
+    if raw_role in _VALID_MONTAGE_ROLES:
+        montage_role = raw_role
+    else:
+        montage_role = "beat_drop" if (blended_moods["montage"] >= 72 or fmt_rec == "montage") else "rapid_cut"
+    clip["montage_role"] = montage_role
+
     raw_plan = llm.get("edit_plan")
     edit_plan = raw_plan if isinstance(raw_plan, dict) else {}
     raw_sfx = str(edit_plan.get("sfx_cue") or "none").lower().strip()
@@ -663,6 +712,8 @@ def _apply_llm_result_to_clip(
         "trending_fit": str(llm.get("trending_fit") or "").strip(),
         "format_recommendation": fmt_rec,
         "collection_theme": theme,
+        "impact_offset_ms": impact_offset_ms,
+        "montage_role": montage_role,
         "edit_plan": normalized_plan,
         "llm_model": model_name,
         "skill_name": skill_name or "Default Gaming",

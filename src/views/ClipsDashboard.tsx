@@ -107,6 +107,14 @@ interface CompilationResult {
   output_path: string;
   clips_used: number;
   duration_ms: number;
+  beat_synced?: boolean;
+  bpm?: number;
+  speed_ramped?: boolean;
+}
+
+interface NativeMusicAsset {
+  name: string;
+  path: string;
 }
 
 function buildThemedGroups(clips: Clip[]): ThemedMontageGroup[] {
@@ -151,6 +159,10 @@ export function ClipsDashboard() {
   const [groupByVideo, setGroupByVideo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [buildingThemeKey, setBuildingThemeKey] = useState<string | null>(null);
+  const [localMusic, setLocalMusic] = useState<NativeMusicAsset[]>([]);
+  const [montageMusicPath, setMontageMusicPath] = useState("");
+  const [montageBeatSync, setMontageBeatSync] = useState(false);
+  const [montageSpeedRamp, setMontageSpeedRamp] = useState(false);
 
   const loadClips = useCallback(async () => {
     try {
@@ -172,6 +184,12 @@ export function ClipsDashboard() {
   }, []);
 
   useEffect(() => { loadClips(); }, [loadClips]);
+
+  useEffect(() => {
+    invoke<{ local_music?: NativeMusicAsset[] }>("list_native_assets")
+      .then(res => setLocalMusic(Array.isArray(res?.local_music) ? res.local_music : []))
+      .catch(() => setLocalMusic([]));
+  }, []);
 
   const availableGames = Array.from(
     new Set(clips.map(c => c.game_id).filter((g): g is string => Boolean(g)))
@@ -200,6 +218,21 @@ export function ClipsDashboard() {
   const pending = clips.filter(c => c.status === "detected" || c.status === "scored").length;
   const themedGroups = buildThemedGroups(clips);
 
+  const handleBrowseMontageMusic = async () => {
+    try {
+      const picked = await open({
+        multiple: false,
+        filters: [{ name: "Audio", extensions: ["mp3", "wav", "m4a", "ogg", "flac"] }],
+      });
+      if (typeof picked === "string" && picked) {
+        setMontageMusicPath(picked);
+        toast.success(`Selected montage music "${videoBasename(picked)}"`);
+      }
+    } catch (e) {
+      toast.error(`Music selection failed: ${e}`);
+    }
+  };
+
   const handleBuildMontage = async (group: ThemedMontageGroup) => {
     if (buildingThemeKey) return;
     setBuildingThemeKey(group.key);
@@ -210,10 +243,17 @@ export function ClipsDashboard() {
         clipIds: group.clipIds,
         transition: "fade",
         titleCard: group.theme,
+        musicPath: montageMusicPath.trim() || null,
+        beatSync: montageBeatSync,
+        speedRamp: montageSpeedRamp,
       });
       const secs = Math.round((res?.duration_ms ?? 0) / 1000);
+      const extras = [
+        res?.beat_synced ? (res.bpm ? `beat-synced ${Math.round(res.bpm)} BPM` : "beat-synced") : "",
+        res?.speed_ramped ? "speed-ramped" : "",
+      ].filter(Boolean).join(", ");
       toast.success(
-        `Montage ready: "${group.theme}" (${res?.clips_used ?? group.count} clips${secs > 0 ? `, ${secs}s` : ""})`
+        `Montage ready: "${group.theme}" (${res?.clips_used ?? group.count} clips${secs > 0 ? `, ${secs}s` : ""}${extras ? ` · ${extras}` : ""})`
       );
       await loadClips();
     } catch (e) {
@@ -372,11 +412,55 @@ export function ClipsDashboard() {
       {themedGroups.length > 0 && (
         <Card className="border-primary/30 bg-primary/5">
           <CardContent className="py-3 space-y-2">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <span className="text-xs font-semibold">Themed Montages Ready</span>
               <span className="text-[11px] text-muted-foreground">
                 1-click crossfade compilation with loudness normalization
               </span>
+            </div>
+            <div className="flex items-center gap-2.5 flex-wrap rounded-md border border-border/60 bg-background/60 px-2.5 py-1.5 text-xs">
+              <span className="text-[11px] font-medium text-muted-foreground shrink-0">Beat-Synced Montage:</span>
+              <select
+                aria-label="Montage Music Track"
+                className="text-xs bg-muted border border-border rounded px-2 py-1 max-w-[200px]"
+                value={montageMusicPath}
+                onChange={e => setMontageMusicPath(e.target.value)}
+              >
+                <option value="">No music track</option>
+                {localMusic.map(m => (
+                  <option key={m.path} value={m.path}>{m.name}</option>
+                ))}
+                {montageMusicPath && !localMusic.some(m => m.path === montageMusicPath) && (
+                  <option value={montageMusicPath}>{videoBasename(montageMusicPath)}</option>
+                )}
+              </select>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="h-6 px-2 text-[11px]"
+                onClick={handleBrowseMontageMusic}
+              >
+                Browse Music...
+              </Button>
+              <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                <input
+                  type="checkbox"
+                  aria-label="Beat-Sync Montage"
+                  checked={montageBeatSync}
+                  onChange={e => setMontageBeatSync(e.target.checked)}
+                />
+                <span>Beat-Sync to Song</span>
+              </label>
+              <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                <input
+                  type="checkbox"
+                  aria-label="Speed-Ramp Montage"
+                  checked={montageSpeedRamp}
+                  onChange={e => setMontageSpeedRamp(e.target.checked)}
+                />
+                <span>Speed-Ramp Impacts</span>
+              </label>
             </div>
             <div className="flex flex-wrap gap-2">
               {themedGroups.map(group => {

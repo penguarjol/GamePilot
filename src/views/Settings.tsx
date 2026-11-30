@@ -111,6 +111,19 @@ interface BrandPreset {
   discord_fit: boolean;
 }
 
+interface SpeakerProfile {
+  speaker_id: string;
+  name: string;
+  color: string;
+}
+
+const DEFAULT_SPEAKER_PROFILES: SpeakerProfile[] = [
+  { speaker_id: "speaker_0", name: "You", color: "#22d3ee" },
+  { speaker_id: "speaker_1", name: "Squadmate 1", color: "#facc15" },
+  { speaker_id: "speaker_2", name: "Squadmate 2", color: "#34d399" },
+  { speaker_id: "speaker_3", name: "Squadmate 3", color: "#fb7185" },
+];
+
 export function Settings() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [appVersion, setAppVersion] = useState<string>("...");
@@ -144,6 +157,8 @@ export function Settings() {
   const [syncingViral, setSyncingViral] = useState<boolean>(false);
   const [lastViralPulse, setLastViralPulse] = useState<ViralBenchmarkResult | null>(null);
   const [brandPresets, setBrandPresets] = useState<BrandPreset[]>([]);
+  const [speakerProfiles, setSpeakerProfiles] = useState<SpeakerProfile[]>(DEFAULT_SPEAKER_PROFILES);
+  const [savingSpeakerId, setSavingSpeakerId] = useState<string | null>(null);
   const [presetName, setPresetName] = useState<string>("");
   const [presetWatermark, setPresetWatermark] = useState<string>("");
   const [presetWatermarkPos, setPresetWatermarkPos] = useState<string>("bottom_right");
@@ -206,6 +221,15 @@ export function Settings() {
     } catch { /* ignore */ }
   }, []);
 
+  const loadSpeakerProfiles = useCallback(async () => {
+    try {
+      const list = await invoke<SpeakerProfile[]>("list_speaker_profiles");
+      if (Array.isArray(list) && list.length > 0) {
+        setSpeakerProfiles(list);
+      }
+    } catch { /* fallback to defaults */ }
+  }, []);
+
   const loadTelemetryStatus = useCallback(async () => {
     try {
       const st = await invoke<TelemetryStatus>("get_telemetry_status");
@@ -257,6 +281,7 @@ export function Settings() {
     initClipperConfig();
     loadGameSkills();
     loadBrandPresets();
+    loadSpeakerProfiles();
     loadTelemetryStatus();
     getVersion().then(setAppVersion).catch(() => setAppVersion("unknown"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -536,6 +561,65 @@ export function Settings() {
       toast.success(`Deleted brand preset "${name}"`);
     } catch (e) {
       toast.error(`Delete failed: ${e}`);
+    }
+  };
+
+  const updateSpeakerField = (speakerId: string, patch: Partial<SpeakerProfile>) => {
+    setSpeakerProfiles(prev =>
+      prev.map(p => (p.speaker_id === speakerId ? { ...p, ...patch } : p))
+    );
+  };
+
+  const handleSaveSpeakerProfile = async (profile: SpeakerProfile) => {
+    if (savingSpeakerId) return;
+    setSavingSpeakerId(profile.speaker_id);
+    const cleanedName = profile.name.trim() || profile.speaker_id;
+    try {
+      const saved = await invoke<SpeakerProfile>("save_speaker_profile", {
+        speakerId: profile.speaker_id,
+        name: cleanedName,
+        color: profile.color,
+      });
+      setSpeakerProfiles(prev =>
+        prev.map(p => (p.speaker_id === profile.speaker_id ? saved : p))
+      );
+      toast.success(`Saved voice profile "${saved.name}"`);
+    } catch (e) {
+      toast.error(`Save voice profile failed: ${e}`);
+    } finally {
+      setSavingSpeakerId(null);
+    }
+  };
+
+  const handleDeleteSpeakerProfile = async (speakerId: string, name: string) => {
+    try {
+      await invoke("delete_speaker_profile", { speakerId });
+      setSpeakerProfiles(prev => prev.filter(p => p.speaker_id !== speakerId));
+      toast.success(`Deleted voice profile "${name}"`);
+    } catch (e) {
+      toast.error(`Delete voice profile failed: ${e}`);
+    }
+  };
+
+  const handleAddSpeakerProfile = async () => {
+    const nextIdx = speakerProfiles.length;
+    const palette = ["#22d3ee", "#facc15", "#34d399", "#fb7185", "#a78bfa", "#fb923c"];
+    const nextId = `speaker_${nextIdx}`;
+    const nextProfile: SpeakerProfile = {
+      speaker_id: nextId,
+      name: `Squadmate ${nextIdx}`,
+      color: palette[nextIdx % palette.length],
+    };
+    setSpeakerProfiles(prev => [...prev, nextProfile]);
+    try {
+      await invoke<SpeakerProfile>("save_speaker_profile", {
+        speakerId: nextProfile.speaker_id,
+        name: nextProfile.name,
+        color: nextProfile.color,
+      });
+      toast.success(`Added voice profile "${nextProfile.name}"`);
+    } catch {
+      /* keep local draft so user can edit and save */
     }
   };
 
@@ -1359,6 +1443,70 @@ export function Settings() {
                 </Button>
               </div>
             </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Voice Profiles & Caption Colors */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0">
+          <CardTitle>Voice Profiles &amp; Caption Colors</CardTitle>
+          <Button variant="outline" size="sm" className="text-xs" onClick={handleAddSpeakerProfile}>
+            + Add Speaker
+          </Button>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-muted-foreground">
+            Customize display names and caption colors for you and your squadmates. Color-coded speakers appear in the Clip Editor and burned-in captions.
+          </p>
+          <div className="space-y-2">
+            {speakerProfiles.map((profile, idx) => (
+              <div
+                key={profile.speaker_id}
+                className="flex items-center gap-2 rounded-md border border-border/60 bg-muted/40 px-2.5 py-1.5 flex-wrap"
+              >
+                <input
+                  type="color"
+                  aria-label={`Speaker color ${profile.speaker_id}`}
+                  value={profile.color}
+                  onChange={e => updateSpeakerField(profile.speaker_id, { color: e.target.value })}
+                  className="h-7 w-9 cursor-pointer rounded border border-border bg-transparent p-0.5 shrink-0"
+                />
+                <input
+                  type="text"
+                  aria-label={`Speaker name ${profile.speaker_id}`}
+                  className="flex-1 min-w-[140px] text-xs bg-background border border-border rounded px-2.5 py-1.5"
+                  placeholder={idx === 0 ? "You" : "Squadmate name (e.g. Alex, Jordan)"}
+                  value={profile.name}
+                  onChange={e => updateSpeakerField(profile.speaker_id, { name: e.target.value })}
+                />
+                <span
+                  className="text-[11px] font-semibold px-2 py-0.5 rounded-full border bg-background/80 shrink-0"
+                  style={{ borderColor: profile.color, color: profile.color }}
+                >
+                  ● {profile.name || profile.speaker_id}
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-xs h-7 px-2.5"
+                  disabled={savingSpeakerId === profile.speaker_id}
+                  onClick={() => handleSaveSpeakerProfile(profile)}
+                >
+                  {savingSpeakerId === profile.speaker_id ? "Saving..." : "Save"}
+                </Button>
+                {idx >= 4 && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="text-xs h-7 px-2 text-destructive"
+                    onClick={() => handleDeleteSpeakerProfile(profile.speaker_id, profile.name)}
+                  >
+                    Delete
+                  </Button>
+                )}
+              </div>
+            ))}
           </div>
         </CardContent>
       </Card>

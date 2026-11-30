@@ -66,6 +66,7 @@ class DetectRequest(BaseModel):
     auto_stickers_sfx: bool = False
     giphy_api_key: Optional[str] = None
     brand_preset: Optional[dict] = None
+    speaker_profiles: Optional[list[dict]] = None
 
 
 class DetectResponse(BaseModel):
@@ -111,6 +112,7 @@ class ProcessRequest(BaseModel):
     watermark_pos: str = "bottom_right"
     meme_text: Optional[str] = None
     meme_text_start_s: Optional[float] = None
+    speaker_profiles: Optional[list[dict]] = None
 
 
 class ProcessResponse(BaseModel):
@@ -197,6 +199,7 @@ def _detect_kwargs(req: DetectRequest, **extra) -> dict:
         "auto_stickers_sfx": req.auto_stickers_sfx,
         "giphy_api_key": req.giphy_api_key,
         "brand_preset": req.brand_preset,
+        "speaker_profiles": req.speaker_profiles,
     }
     payload.update(extra)
     return payload
@@ -384,6 +387,7 @@ async def process_clip(req: ProcessRequest):
         watermark_pos=req.watermark_pos,
         meme_text=req.meme_text,
         meme_text_start_s=req.meme_text_start_s,
+        speaker_profiles=req.speaker_profiles,
     )
     return ProcessResponse(**result)
 
@@ -472,6 +476,7 @@ async def render_preview_endpoint(req: ProcessRequest):
         watermark_pos=req.watermark_pos,
         meme_text=req.meme_text,
         meme_text_start_s=req.meme_text_start_s,
+        speaker_profiles=req.speaker_profiles,
     )
     return {"preview_path": result["output_path"], "duration_ms": result["duration_ms"]}
 
@@ -771,6 +776,10 @@ class CompileRequest(BaseModel):
     transition_duration: float = 0.4
     title_card: Optional[str] = None
     normalize_lufs: bool = True
+    music_path: Optional[str] = None
+    beat_sync: bool = False
+    speed_ramp: bool = False
+    clip_impacts_ms: Optional[list[int]] = None
 
 
 class PeakThumbnailRequest(BaseModel):
@@ -778,6 +787,19 @@ class PeakThumbnailRequest(BaseModel):
     start_ms: int
     end_ms: int
     output_path: str
+
+
+class ViralThumbnailRequest(BaseModel):
+    video_path: str
+    start_ms: int
+    end_ms: int
+    output_dir: str
+    hook_text: Optional[str] = None
+    game_label: Optional[str] = None
+    ollama_url: Optional[str] = None
+    ollama_model: str = "qwen3:8b"
+    clip_title: Optional[str] = None
+    transcript: Optional[str] = None
 
 
 @app.post("/skills/generate", dependencies=[Depends(verify_token)])
@@ -841,6 +863,10 @@ async def compile_montage_endpoint(req: CompileRequest):
             transition_duration=req.transition_duration,
             title_card=req.title_card,
             normalize_lufs=req.normalize_lufs,
+            music_path=req.music_path,
+            beat_sync=req.beat_sync,
+            speed_ramp=req.speed_ramp,
+            clip_impacts_ms=req.clip_impacts_ms,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -857,6 +883,26 @@ async def peak_thumbnail_endpoint(req: PeakThumbnailRequest):
         start_ms=req.start_ms,
         end_ms=req.end_ms,
         output_path=req.output_path,
+    )
+
+
+@app.post("/thumbnail/viral", dependencies=[Depends(verify_token)])
+async def viral_thumbnail_endpoint(req: ViralThumbnailRequest):
+    import asyncio
+    from processing.thumbnail import generate_viral_thumbnails
+
+    return await asyncio.to_thread(
+        generate_viral_thumbnails,
+        video_path=req.video_path,
+        start_ms=req.start_ms,
+        end_ms=req.end_ms,
+        output_dir=req.output_dir,
+        hook_text=req.hook_text,
+        game_label=req.game_label,
+        ollama_url=req.ollama_url,
+        ollama_model=req.ollama_model,
+        clip_title=req.clip_title,
+        transcript=req.transcript,
     )
 
 

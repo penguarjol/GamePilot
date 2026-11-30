@@ -272,22 +272,14 @@ mod tests {
     fn gql_error_deserializes_strings_and_objects() {
         let str_resp: GqlResponse<AmmoRoot> =
             serde_json::from_str(r#"{"errors":["GraphQL server unavailable"]}"#).unwrap();
-        let str_msgs: Vec<&str> = str_resp
-            .errors
-            .unwrap()
-            .iter()
-            .map(GqlError::message)
-            .collect();
+        let str_errors = str_resp.errors.unwrap();
+        let str_msgs: Vec<&str> = str_errors.iter().map(GqlError::message).collect();
         assert_eq!(str_msgs, vec!["GraphQL server unavailable"]);
 
         let obj_resp: GqlResponse<AmmoRoot> =
             serde_json::from_str(r#"{"errors":[{"message":"Syntax error"}]}"#).unwrap();
-        let obj_msgs: Vec<&str> = obj_resp
-            .errors
-            .unwrap()
-            .iter()
-            .map(GqlError::message)
-            .collect();
+        let obj_errors = obj_resp.errors.unwrap();
+        let obj_msgs: Vec<&str> = obj_errors.iter().map(GqlError::message).collect();
         assert_eq!(obj_msgs, vec!["Syntax error"]);
     }
 }

@@ -6,6 +6,7 @@ Authentication via per-launch token passed as a CLI argument.
 """
 
 import argparse
+import inspect
 import json
 import os
 import signal
@@ -58,6 +59,13 @@ class DetectRequest(BaseModel):
     skill_prompt: Optional[str] = None
     checkpoint_dir: Optional[str] = None
     smart_whisper: bool = True
+    game_skill_md: Optional[str] = None
+    telemetry_events: Optional[list[dict]] = None
+    viral_benchmark: Optional[dict] = None
+    vision_model: Optional[str] = None
+    auto_stickers_sfx: bool = False
+    giphy_api_key: Optional[str] = None
+    brand_preset: Optional[dict] = None
 
 
 class DetectResponse(BaseModel):
@@ -91,6 +99,18 @@ class ProcessRequest(BaseModel):
     quality: str = "original"
     zoom_timestamps: Optional[list[dict]] = None
     speed_segments: Optional[list[dict]] = None
+    vertical_layout: str = "center"
+    trim_start_ms: Optional[int] = None
+    trim_end_ms: Optional[int] = None
+    music_path: Optional[str] = None
+    music_volume: float = 0.25
+    auto_duck_music: bool = True
+    normalize_lufs: bool = False
+    discord_fit: bool = False
+    watermark_text: Optional[str] = None
+    watermark_pos: str = "bottom_right"
+    meme_text: Optional[str] = None
+    meme_text_start_s: Optional[float] = None
 
 
 class ProcessResponse(BaseModel):
@@ -148,25 +168,47 @@ async def health():
     )
 
 
+def _filter_kwargs_for_callable(fn, kwargs: dict) -> dict:
+    """Pass only keyword arguments accepted by fn unless fn accepts **kwargs."""
+    params = inspect.signature(fn).parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(kwargs)
+    return {k: v for k, v in kwargs.items() if k in params}
+
+
+def _detect_kwargs(req: DetectRequest, **extra) -> dict:
+    payload = {
+        "video_path": req.video_path,
+        "game_id": req.game_id,
+        "signals": req.signals,
+        "frame_skip": req.frame_skip,
+        "ollama_url": req.ollama_url,
+        "ollama_model": req.ollama_model,
+        "clip_output_dir": req.clip_output_dir,
+        "feedback_context": req.feedback_context,
+        "skill_name": req.skill_name,
+        "skill_prompt": req.skill_prompt,
+        "checkpoint_dir": req.checkpoint_dir,
+        "smart_whisper": req.smart_whisper,
+        "game_skill_md": req.game_skill_md,
+        "telemetry_events": req.telemetry_events,
+        "viral_benchmark": req.viral_benchmark,
+        "vision_model": req.vision_model,
+        "auto_stickers_sfx": req.auto_stickers_sfx,
+        "giphy_api_key": req.giphy_api_key,
+        "brand_preset": req.brand_preset,
+    }
+    payload.update(extra)
+    return payload
+
+
 @app.post("/detect", response_model=DetectResponse, dependencies=[Depends(verify_token)])
 async def detect(req: DetectRequest):
     t0 = time.time()
     from detection.composite import run_detection
 
-    result = await run_detection(
-        video_path=req.video_path,
-        game_id=req.game_id,
-        signals=req.signals,
-        frame_skip=req.frame_skip,
-        ollama_url=req.ollama_url,
-        ollama_model=req.ollama_model,
-        clip_output_dir=req.clip_output_dir,
-        feedback_context=req.feedback_context,
-        skill_name=req.skill_name,
-        skill_prompt=req.skill_prompt,
-        checkpoint_dir=req.checkpoint_dir,
-        smart_whisper=req.smart_whisper,
-    )
+    kwargs = _filter_kwargs_for_callable(run_detection, _detect_kwargs(req))
+    result = await run_detection(**kwargs)
     result["processing_time_s"] = round(time.time() - t0, 3)
     return DetectResponse(**result)
 
@@ -234,22 +276,11 @@ async def detect_start(req: DetectRequest):
 
     async def _runner() -> None:
         try:
-            result = await run_detection(
-                video_path=req.video_path,
-                game_id=req.game_id,
-                signals=req.signals,
-                frame_skip=req.frame_skip,
-                ollama_url=req.ollama_url,
-                ollama_model=req.ollama_model,
-                clip_output_dir=req.clip_output_dir,
-                feedback_context=req.feedback_context,
-                skill_name=req.skill_name,
-                skill_prompt=req.skill_prompt,
-                progress_cb=_progress_cb,
-                cancel_event=cancel_event,
-                checkpoint_dir=req.checkpoint_dir,
-                smart_whisper=req.smart_whisper,
+            kwargs = _filter_kwargs_for_callable(
+                run_detection,
+                _detect_kwargs(req, progress_cb=_progress_cb, cancel_event=cancel_event),
             )
+            result = await run_detection(**kwargs)
             result["processing_time_s"] = round(time.time() - started_at, 3)
             with _DETECT_TASKS_LOCK:
                 task = _DETECT_TASKS.get(task_id)
@@ -338,8 +369,21 @@ async def process_clip(req: ProcessRequest):
         playback_speed=req.playback_speed,
         track_volumes=req.track_volumes,
         overlays=req.overlays,
+        normalize_audio=req.normalize_audio,
         codec=req.codec,
         quality=req.quality,
+        vertical_layout=req.vertical_layout,
+        trim_start_ms=req.trim_start_ms,
+        trim_end_ms=req.trim_end_ms,
+        music_path=req.music_path,
+        music_volume=req.music_volume,
+        auto_duck_music=req.auto_duck_music,
+        normalize_lufs=req.normalize_lufs,
+        discord_fit=req.discord_fit,
+        watermark_text=req.watermark_text,
+        watermark_pos=req.watermark_pos,
+        meme_text=req.meme_text,
+        meme_text_start_s=req.meme_text_start_s,
     )
     return ProcessResponse(**result)
 
@@ -389,6 +433,7 @@ async def audio_tracks_endpoint(req: AudioTracksRequest):
 
 
 @app.post("/render-preview", dependencies=[Depends(verify_token)])
+@app.post("/preview", dependencies=[Depends(verify_token)])
 async def render_preview_endpoint(req: ProcessRequest):
     import asyncio
     import tempfile
@@ -415,6 +460,18 @@ async def render_preview_endpoint(req: ProcessRequest):
         normalize_audio=req.normalize_audio,
         codec="h264",
         quality=req.quality,
+        vertical_layout=req.vertical_layout,
+        trim_start_ms=req.trim_start_ms,
+        trim_end_ms=req.trim_end_ms,
+        music_path=req.music_path,
+        music_volume=req.music_volume,
+        auto_duck_music=req.auto_duck_music,
+        normalize_lufs=req.normalize_lufs,
+        discord_fit=req.discord_fit,
+        watermark_text=req.watermark_text,
+        watermark_pos=req.watermark_pos,
+        meme_text=req.meme_text,
+        meme_text_start_s=req.meme_text_start_s,
     )
     return {"preview_path": result["output_path"], "duration_ms": result["duration_ms"]}
 
@@ -683,6 +740,139 @@ async def list_sfx():
             "size_kb": round(f.stat().st_size / 1024, 1),
         })
     return {"sounds": sounds}
+
+
+# ── Game Skills, Montage Compilation, Peak Thumbnail & Zero-Key Assets ───────
+
+class SkillGenerateRequest(BaseModel):
+    game_id: str
+    game_name: Optional[str] = None
+    ollama_url: Optional[str] = None
+    ollama_model: str = "qwen3:8b"
+    viral_benchmark: Optional[dict] = None
+
+
+class SkillEvolveRequest(BaseModel):
+    game_id: str
+    current_markdown: Optional[str] = None
+    current_skill_md: Optional[str] = None
+    feedback_context: Optional[dict] = None
+    feedback_summary: Optional[dict] = None
+    approved_clips: Optional[list[dict]] = None
+    rejected_clips: Optional[list[dict]] = None
+    ollama_url: Optional[str] = None
+    ollama_model: str = "qwen3:8b"
+
+
+class CompileRequest(BaseModel):
+    clip_paths: list[str]
+    output_path: str
+    transition: str = "fade"
+    transition_duration: float = 0.4
+    title_card: Optional[str] = None
+    normalize_lufs: bool = True
+
+
+class PeakThumbnailRequest(BaseModel):
+    video_path: str
+    start_ms: int
+    end_ms: int
+    output_path: str
+
+
+@app.post("/skills/generate", dependencies=[Depends(verify_token)])
+async def generate_skill_endpoint(req: SkillGenerateRequest):
+    import asyncio
+    from detection.game_skills import generate_game_skill
+
+    kwargs = _filter_kwargs_for_callable(
+        generate_game_skill,
+        {
+            "game_id": req.game_id,
+            "game_name": req.game_name,
+            "ollama_url": req.ollama_url,
+            "ollama_model": req.ollama_model,
+            "viral_benchmark": req.viral_benchmark,
+        },
+    )
+    if inspect.iscoroutinefunction(generate_game_skill):
+        return await generate_game_skill(**kwargs)
+    return await asyncio.to_thread(generate_game_skill, **kwargs)
+
+
+@app.post("/skills/evolve", dependencies=[Depends(verify_token)])
+async def evolve_skill_endpoint(req: SkillEvolveRequest):
+    import asyncio
+    from detection.game_skills import evolve_game_skill
+
+    current_md = req.current_markdown if req.current_markdown is not None else (req.current_skill_md or "")
+    fb_ctx = dict(req.feedback_context or req.feedback_summary or {})
+    if req.approved_clips is not None and "approved_examples" not in fb_ctx:
+        fb_ctx["approved_examples"] = req.approved_clips
+    if req.rejected_clips is not None and "rejected_examples" not in fb_ctx:
+        fb_ctx["rejected_examples"] = req.rejected_clips
+
+    kwargs = _filter_kwargs_for_callable(
+        evolve_game_skill,
+        {
+            "game_id": req.game_id,
+            "current_markdown": current_md,
+            "feedback_context": fb_ctx or None,
+            "ollama_url": req.ollama_url,
+            "ollama_model": req.ollama_model,
+        },
+    )
+    if inspect.iscoroutinefunction(evolve_game_skill):
+        return await evolve_game_skill(**kwargs)
+    return await asyncio.to_thread(evolve_game_skill, **kwargs)
+
+
+@app.post("/compile", dependencies=[Depends(verify_token)])
+async def compile_montage_endpoint(req: CompileRequest):
+    import asyncio
+    from processing.compilation import build_themed_compilation
+
+    try:
+        return await asyncio.to_thread(
+            build_themed_compilation,
+            clip_paths=req.clip_paths,
+            output_path=req.output_path,
+            transition=req.transition,
+            transition_duration=req.transition_duration,
+            title_card=req.title_card,
+            normalize_lufs=req.normalize_lufs,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/thumbnail/peak", dependencies=[Depends(verify_token)])
+async def peak_thumbnail_endpoint(req: PeakThumbnailRequest):
+    import asyncio
+    from processing.clip import extract_peak_thumbnail
+
+    return await asyncio.to_thread(
+        extract_peak_thumbnail,
+        video_path=req.video_path,
+        start_ms=req.start_ms,
+        end_ms=req.end_ms,
+        output_path=req.output_path,
+    )
+
+
+@app.get("/assets/native", dependencies=[Depends(verify_token)])
+async def native_assets_endpoint(
+    stickers_dir: Optional[str] = None,
+    sfx_dir: Optional[str] = None,
+    music_dir: Optional[str] = None,
+):
+    from processing.native_assets import list_native_assets
+
+    return list_native_assets(
+        stickers_dir=stickers_dir,
+        sfx_dir=sfx_dir,
+        music_dir=music_dir,
+    )
 
 
 # ── Self-Test ────────────────────────────────────────────────────────────────

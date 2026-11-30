@@ -40,7 +40,7 @@ function ClipProcessingStatus() {
   );
 }
 import { getVersion } from "@tauri-apps/api/app";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open as openDialog, save } from "@tauri-apps/plugin-dialog";
 import { writeTextFile } from "@tauri-apps/plugin-fs";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { toast } from "sonner";
@@ -69,6 +69,48 @@ import {
 } from "@/components/ui/table";
 import type { IgnoreRule, OptimizationAction } from "@/types";
 
+interface GameSkillInfo {
+  game_id: string;
+  game_name: string;
+  genre: string;
+  version: number;
+  path: string;
+  content: string;
+  history_count: number;
+  feedback_since_evolution: number;
+  updated_at: string;
+}
+
+interface ViralBenchmarkResult {
+  game_id: string;
+  source: string;
+  median_duration_s: number;
+  top_hooks: string[];
+  hashtags: string[];
+  trending_topics: string[];
+  sample_count: number;
+  fetched_at: string;
+}
+
+interface TelemetryStatus {
+  active_collectors: string[];
+  recent_events_count: number;
+  league_live: boolean;
+  cs2_gsi_installed: boolean;
+}
+
+interface BrandPreset {
+  id: string;
+  name: string;
+  watermark_text: string;
+  watermark_pos: string;
+  caption_style: string;
+  vertical_layout: string;
+  normalize_lufs: boolean;
+  auto_duck_music: boolean;
+  discord_fit: boolean;
+}
+
 export function Settings() {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [appVersion, setAppVersion] = useState<string>("...");
@@ -85,6 +127,34 @@ export function Settings() {
   const [parallelWorkers, setParallelWorkers] = useState<number>(2);
   const [smartWhisper, setSmartWhisper] = useState<boolean>(true);
   const [autoPauseWhileGaming, setAutoPauseWhileGaming] = useState<boolean>(false);
+  const [autoEvolveSkills, setAutoEvolveSkills] = useState<boolean>(true);
+  const [autoStickersSfx, setAutoStickersSfx] = useState<boolean>(true);
+  const [visionModel, setVisionModel] = useState<string>("");
+  const [localStickersDir, setLocalStickersDir] = useState<string>("");
+  const [localSfxDir, setLocalSfxDir] = useState<string>("");
+  const [localMusicDir, setLocalMusicDir] = useState<string>("");
+  const [gameSkills, setGameSkills] = useState<GameSkillInfo[]>([]);
+  const [selectedGameSkillId, setSelectedGameSkillId] = useState<string>("");
+  const [gameSkillDraft, setGameSkillDraft] = useState<string>("");
+  const [newGameSkillInput, setNewGameSkillInput] = useState<string>("");
+  const [generatingGameSkill, setGeneratingGameSkill] = useState<boolean>(false);
+  const [savingGameSkill, setSavingGameSkill] = useState<boolean>(false);
+  const [evolvingGameSkill, setEvolvingGameSkill] = useState<boolean>(false);
+  const [revertingGameSkill, setRevertingGameSkill] = useState<boolean>(false);
+  const [syncingViral, setSyncingViral] = useState<boolean>(false);
+  const [lastViralPulse, setLastViralPulse] = useState<ViralBenchmarkResult | null>(null);
+  const [brandPresets, setBrandPresets] = useState<BrandPreset[]>([]);
+  const [presetName, setPresetName] = useState<string>("");
+  const [presetWatermark, setPresetWatermark] = useState<string>("");
+  const [presetWatermarkPos, setPresetWatermarkPos] = useState<string>("bottom_right");
+  const [presetCaptionStyle, setPresetCaptionStyle] = useState<string>("bold_yellow");
+  const [presetVerticalLayout, setPresetVerticalLayout] = useState<string>("blur_canvas");
+  const [presetNormalizeLufs, setPresetNormalizeLufs] = useState<boolean>(true);
+  const [presetAutoDuck, setPresetAutoDuck] = useState<boolean>(true);
+  const [presetDiscordFit, setPresetDiscordFit] = useState<boolean>(false);
+  const [savingPreset, setSavingPreset] = useState<boolean>(false);
+  const [telemetryStatus, setTelemetryStatus] = useState<TelemetryStatus | null>(null);
+  const [generatingCs2Gsi, setGeneratingCs2Gsi] = useState<boolean>(false);
   const [postizUrl, setPostizUrl] = useState("https://api.postiz.com");
   const [postizApiKey, setPostizApiKey] = useState("");
   const [giphyApiKey, setGiphyApiKey] = useState("");
@@ -112,6 +182,37 @@ export function Settings() {
     } catch { /* ignore */ }
   }, [editingSkillId]);
 
+  const loadGameSkills = useCallback(async (preferredGameId?: string) => {
+    try {
+      const list = await invoke<GameSkillInfo[]>("list_game_skills");
+      setGameSkills(list);
+      setSelectedGameSkillId(prev => {
+        const target = preferredGameId || prev;
+        const found = list.find(s => s.game_id === target) || list[0];
+        if (found) {
+          setGameSkillDraft(found.content);
+          return found.game_id;
+        }
+        setGameSkillDraft("");
+        return "";
+      });
+    } catch { /* ignore */ }
+  }, []);
+
+  const loadBrandPresets = useCallback(async () => {
+    try {
+      const list = await invoke<BrandPreset[]>("list_brand_presets");
+      setBrandPresets(list);
+    } catch { /* ignore */ }
+  }, []);
+
+  const loadTelemetryStatus = useCallback(async () => {
+    try {
+      const st = await invoke<TelemetryStatus>("get_telemetry_status");
+      setTelemetryStatus(st);
+    } catch { /* ignore */ }
+  }, []);
+
   const initClipperConfig = useCallback(async () => {
     try {
       const cfg = await invoke<Record<string, unknown>>("get_clipper_config");
@@ -130,6 +231,12 @@ export function Settings() {
       if (typeof cfg.parallel_workers === "number") setParallelWorkers(cfg.parallel_workers);
       if (typeof cfg.smart_whisper === "boolean") setSmartWhisper(cfg.smart_whisper);
       if (typeof cfg.auto_pause_while_gaming === "boolean") setAutoPauseWhileGaming(cfg.auto_pause_while_gaming);
+      if (typeof cfg.auto_evolve_skills === "boolean") setAutoEvolveSkills(cfg.auto_evolve_skills);
+      if (typeof cfg.auto_stickers_sfx === "boolean") setAutoStickersSfx(cfg.auto_stickers_sfx);
+      if (typeof cfg.vision_model === "string") setVisionModel(cfg.vision_model);
+      if (typeof cfg.local_stickers_dir === "string") setLocalStickersDir(cfg.local_stickers_dir);
+      if (typeof cfg.local_sfx_dir === "string") setLocalSfxDir(cfg.local_sfx_dir);
+      if (typeof cfg.local_music_dir === "string") setLocalMusicDir(cfg.local_music_dir);
       if (Array.isArray(cfg.watch_folders)) {
         const normalized = (cfg.watch_folders as unknown[])
           .map(f => typeof f === "string" ? f : (typeof f === "object" && f !== null && "path" in f ? String((f as { path: unknown }).path) : ""))
@@ -148,6 +255,9 @@ export function Settings() {
     initDiscordWebhook();
     initPrivacyPrefs();
     initClipperConfig();
+    loadGameSkills();
+    loadBrandPresets();
+    loadTelemetryStatus();
     getVersion().then(setAppVersion).catch(() => setAppVersion("unknown"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -270,6 +380,176 @@ export function Settings() {
       });
     } catch {
       return iso;
+    }
+  };
+
+  const selectedGameSkill = gameSkills.find(s => s.game_id === selectedGameSkillId) ?? null;
+
+  const browseLocalAssetFolder = async (
+    configKey: "local_stickers_dir" | "local_sfx_dir" | "local_music_dir",
+    label: string,
+    setter: (v: string) => void
+  ) => {
+    try {
+      const folder = await openDialog({ directory: true });
+      if (typeof folder === "string" && folder.trim()) {
+        const cleaned = folder.trim();
+        setter(cleaned);
+        await invoke("set_clipper_config", { key: configKey, value: cleaned });
+        toast.success(`${label} folder saved`);
+      }
+    } catch (e) {
+      toast.error(`Failed to pick ${label} folder: ${e}`);
+    }
+  };
+
+  const handleGenerateGameSkill = async () => {
+    const raw = newGameSkillInput.trim();
+    if (!raw || generatingGameSkill) return;
+    const gameId = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+    if (!gameId) return;
+    setGeneratingGameSkill(true);
+    try {
+      const created = await invoke<GameSkillInfo>("generate_game_skill", {
+        gameId,
+        gameName: raw,
+      });
+      setNewGameSkillInput("");
+      await loadGameSkills(created.game_id);
+      setGameSkillDraft(created.content);
+      setSelectedGameSkillId(created.game_id);
+      toast.success(`Generated Game Skill for ${created.game_name} (v${created.version})`);
+    } catch (e) {
+      toast.error(`Generate Game Skill failed: ${e}`);
+    } finally {
+      setGeneratingGameSkill(false);
+    }
+  };
+
+  const handleSaveGameSkill = async () => {
+    if (!selectedGameSkillId || savingGameSkill) return;
+    setSavingGameSkill(true);
+    try {
+      const updated = await invoke<GameSkillInfo>("save_game_skill", {
+        gameId: selectedGameSkillId,
+        content: gameSkillDraft,
+      });
+      await loadGameSkills(updated.game_id);
+      toast.success(`Saved ${updated.game_name} Game Skill (v${updated.version})`);
+    } catch (e) {
+      toast.error(`Save Game Skill failed: ${e}`);
+    } finally {
+      setSavingGameSkill(false);
+    }
+  };
+
+  const handleEvolveGameSkill = async () => {
+    if (!selectedGameSkillId || evolvingGameSkill) return;
+    setEvolvingGameSkill(true);
+    try {
+      const res = await invoke<{ skill: GameSkillInfo; changes_summary: string }>("evolve_game_skill", {
+        gameId: selectedGameSkillId,
+      });
+      await loadGameSkills(res.skill.game_id);
+      setGameSkillDraft(res.skill.content);
+      toast.success(
+        `Evolved ${res.skill.game_name} to v${res.skill.version}${res.changes_summary ? ` — ${res.changes_summary}` : ""}`
+      );
+    } catch (e) {
+      toast.error(`Skill evolution failed: ${e}`);
+    } finally {
+      setEvolvingGameSkill(false);
+    }
+  };
+
+  const handleRevertGameSkill = async () => {
+    if (!selectedGameSkillId || revertingGameSkill) return;
+    setRevertingGameSkill(true);
+    try {
+      const reverted = await invoke<GameSkillInfo>("revert_game_skill", {
+        gameId: selectedGameSkillId,
+      });
+      await loadGameSkills(reverted.game_id);
+      setGameSkillDraft(reverted.content);
+      toast.success(`Reverted ${reverted.game_name} Game Skill to v${reverted.version}`);
+    } catch (e) {
+      toast.error(`Revert failed: ${e}`);
+    } finally {
+      setRevertingGameSkill(false);
+    }
+  };
+
+  const handleSyncViralPulse = async () => {
+    if (!selectedGameSkillId || syncingViral) return;
+    setSyncingViral(true);
+    try {
+      const res = await invoke<ViralBenchmarkResult>("sync_game_viral_benchmarks", {
+        gameId: selectedGameSkillId,
+        force: true,
+      });
+      setLastViralPulse(res);
+      await loadGameSkills(selectedGameSkillId);
+      const topTags = (res.hashtags ?? []).slice(0, 5).join(" ");
+      toast.success(
+        `Viral pulse synced (${res.source})${topTags ? `: ${topTags}` : ""}`
+      );
+    } catch (e) {
+      toast.error(`Viral pulse sync failed: ${e}`);
+    } finally {
+      setSyncingViral(false);
+    }
+  };
+
+  const handleSaveBrandPreset = async () => {
+    const trimmedName = presetName.trim();
+    if (!trimmedName || savingPreset) return;
+    setSavingPreset(true);
+    try {
+      const idSlug = trimmedName.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || crypto.randomUUID();
+      const preset: BrandPreset = {
+        id: idSlug,
+        name: trimmedName,
+        watermark_text: presetWatermark.trim(),
+        watermark_pos: presetWatermarkPos,
+        caption_style: presetCaptionStyle,
+        vertical_layout: presetVerticalLayout,
+        normalize_lufs: presetNormalizeLufs,
+        auto_duck_music: presetAutoDuck,
+        discord_fit: presetDiscordFit,
+      };
+      await invoke<BrandPreset>("save_brand_preset", { preset });
+      setPresetName("");
+      setPresetWatermark("");
+      await loadBrandPresets();
+      toast.success(`Saved brand preset "${trimmedName}"`);
+    } catch (e) {
+      toast.error(`Save brand preset failed: ${e}`);
+    } finally {
+      setSavingPreset(false);
+    }
+  };
+
+  const handleDeleteBrandPreset = async (id: string, name: string) => {
+    try {
+      await invoke("delete_brand_preset", { id });
+      await loadBrandPresets();
+      toast.success(`Deleted brand preset "${name}"`);
+    } catch (e) {
+      toast.error(`Delete failed: ${e}`);
+    }
+  };
+
+  const handleGenerateCs2Gsi = async () => {
+    if (generatingCs2Gsi) return;
+    setGeneratingCs2Gsi(true);
+    try {
+      const res = await invoke<{ path: string; port: number }>("generate_cs2_gsi_config");
+      toast.success(`CS2 GSI config written to ${res.path} (port ${res.port})`);
+      await loadTelemetryStatus();
+    } catch (e) {
+      toast.error(`CS2 GSI config failed: ${e}`);
+    } finally {
+      setGeneratingCs2Gsi(false);
     }
   };
 
@@ -462,6 +742,86 @@ export function Settings() {
                 }}
               />
             </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-medium">Auto-Evolve Game Skills from Review Feedback</p>
+                <p className="text-xs text-muted-foreground">
+                  Automatically refine each game&apos;s skill weights and rubric via local Qwen3 after every 5 graded clips (with full version history and 1-click revert).
+                </p>
+              </div>
+              <Switch
+                aria-label="Auto-Evolve Game Skills"
+                checked={autoEvolveSkills}
+                onCheckedChange={async (checked) => {
+                  setAutoEvolveSkills(checked);
+                  try {
+                    await invoke("set_clipper_config", { key: "auto_evolve_skills", value: String(checked) });
+                    toast.success(`Auto-evolve game skills ${checked ? "enabled" : "disabled"}`);
+                  } catch {}
+                }}
+              />
+            </div>
+
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <p className="text-sm font-medium">AI Auto-Stickers &amp; SFX in Pre-Rendered Edits</p>
+                <p className="text-xs text-muted-foreground">
+                  Let Qwen3 automatically place a timed reaction overlay (native meme badge or local/GIPHY sticker) and built-in SFX cue at the clip peak.
+                </p>
+              </div>
+              <Switch
+                aria-label="AI Auto-Stickers and SFX"
+                checked={autoStickersSfx}
+                onCheckedChange={async (checked) => {
+                  setAutoStickersSfx(checked);
+                  try {
+                    await invoke("set_clipper_config", { key: "auto_stickers_sfx", value: String(checked) });
+                    toast.success(`AI Auto-Stickers & SFX ${checked ? "enabled" : "disabled"}`);
+                  } catch {}
+                }}
+              />
+            </div>
+
+            <div className="space-y-1.5 pt-1">
+              <p className="text-sm font-medium">Local Vision Model (Optional Keyframe Check)</p>
+              <p className="text-xs text-muted-foreground">
+                Optional local Ollama vision model (e.g. qwen2.5vl:7b) to inspect 3 keyframes per clip and catch muted gameplay vs death/lobby screens. Leave blank for auto-detect or text-only scoring.
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  aria-label="Ollama Vision Model"
+                  className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5"
+                  placeholder="e.g. qwen2.5vl:7b (blank = auto-detect / text-only)"
+                  value={visionModel}
+                  onChange={e => setVisionModel(e.target.value)}
+                  onBlur={async () => {
+                    try {
+                      await invoke("set_clipper_config", { key: "vision_model", value: visionModel.trim() });
+                    } catch {}
+                  }}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={async () => {
+                    try {
+                      await invoke("set_clipper_config", { key: "vision_model", value: visionModel.trim() });
+                      toast.success(
+                        visionModel.trim()
+                          ? `Vision model set to ${visionModel.trim()}`
+                          : "Vision model set to auto-detect / text-only"
+                      );
+                    } catch (e) {
+                      toast.error(`Save failed: ${e}`);
+                    }
+                  }}
+                >
+                  Save Vision Model
+                </Button>
+              </div>
+            </div>
           </div>
 
           <Separator />
@@ -649,6 +1009,410 @@ export function Settings() {
               </div>
             </div>
           </div>
+        </CardContent>
+      </Card>
+
+      {/* Per-Game Skills (Auto-Generated & Self-Improving) */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Per-Game Skills (Auto-Generated &amp; Self-Improving)</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <p className="text-xs text-muted-foreground">
+            Tailored YAML detection parameters and LLM scoring rubrics per game. Generated automatically on first encounter and continuously improved from your Review approvals and critiques.
+          </p>
+
+          <div className="flex gap-2 flex-wrap">
+            <input
+              type="text"
+              aria-label="Generate Game Skill Input"
+              className="flex-1 min-w-[200px] text-sm bg-muted border border-border rounded px-3 py-1.5"
+              placeholder="Game name or id (e.g. league, pubg, tft, cs2)"
+              value={newGameSkillInput}
+              onChange={e => setNewGameSkillInput(e.target.value)}
+            />
+            <Button
+              variant="outline"
+              size="sm"
+              disabled={generatingGameSkill || !newGameSkillInput.trim()}
+              onClick={handleGenerateGameSkill}
+            >
+              {generatingGameSkill ? "Generating..." : "Generate Game Skill"}
+            </Button>
+          </div>
+
+          {gameSkills.length > 0 ? (
+            <div className="space-y-3">
+              <div className="flex flex-wrap gap-1.5">
+                {gameSkills.map(skill => {
+                  const active = skill.game_id === selectedGameSkillId;
+                  return (
+                    <button
+                      key={skill.game_id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedGameSkillId(skill.game_id);
+                        setGameSkillDraft(skill.content);
+                      }}
+                      className={`flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs transition-colors ${
+                        active
+                          ? "border-primary bg-primary/10 text-foreground"
+                          : "border-border bg-muted/40 text-muted-foreground hover:bg-muted"
+                      }`}
+                    >
+                      <Badge variant="outline" className="text-[10px]">{skill.game_id}</Badge>
+                      <span className="font-medium text-foreground">{skill.game_name}</span>
+                      {skill.genre && <Badge variant="secondary" className="text-[10px]">{skill.genre}</Badge>}
+                      <Badge variant="default" className="text-[10px]">v{skill.version}</Badge>
+                      {skill.history_count > 0 && (
+                        <span className="text-[10px] text-muted-foreground">({skill.history_count} prev)</span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+
+              {selectedGameSkill && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs text-muted-foreground flex-wrap gap-2">
+                    <span>
+                      Editing <strong className="text-foreground">{selectedGameSkill.game_name}</strong> · v{selectedGameSkill.version} · {selectedGameSkill.history_count} archived revision{selectedGameSkill.history_count !== 1 ? "s" : ""} · {selectedGameSkill.feedback_since_evolution} new review{selectedGameSkill.feedback_since_evolution !== 1 ? "s" : ""}
+                    </span>
+                    <span className="font-mono text-[11px] truncate max-w-[280px]">{selectedGameSkill.path}</span>
+                  </div>
+                  <textarea
+                    aria-label="Game Skill Content"
+                    className="w-full font-mono text-xs bg-muted border border-border rounded p-2.5 h-44 resize-y"
+                    value={gameSkillDraft}
+                    onChange={e => setGameSkillDraft(e.target.value)}
+                  />
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="text-xs"
+                      disabled={savingGameSkill}
+                      onClick={handleSaveGameSkill}
+                    >
+                      {savingGameSkill ? "Saving..." : "Save Game Skill"}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="text-xs"
+                      disabled={evolvingGameSkill}
+                      onClick={handleEvolveGameSkill}
+                    >
+                      {evolvingGameSkill ? "Evolving..." : "Evolve from Feedback"}
+                    </Button>
+                    {selectedGameSkill.history_count > 0 && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="text-xs"
+                        disabled={revertingGameSkill}
+                        onClick={handleRevertGameSkill}
+                      >
+                        {revertingGameSkill ? "Reverting..." : "Revert Version"}
+                      </Button>
+                    )}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="text-xs ml-auto"
+                      disabled={syncingViral}
+                      onClick={handleSyncViralPulse}
+                    >
+                      {syncingViral ? "Syncing..." : "Sync Viral Pulse"}
+                    </Button>
+                  </div>
+                  {lastViralPulse && lastViralPulse.game_id.toLowerCase() === selectedGameSkill.game_id.toLowerCase() && (
+                    <div className="rounded-md bg-muted/50 border border-border px-3 py-2 text-xs space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <Badge variant="secondary" className="text-[10px]">Source: {lastViralPulse.source}</Badge>
+                        <span className="text-muted-foreground">
+                          Median length: {Math.round(lastViralPulse.median_duration_s)}s · {lastViralPulse.sample_count} samples
+                        </span>
+                      </div>
+                      {lastViralPulse.hashtags.length > 0 && (
+                        <div className="text-[11px] text-muted-foreground truncate">
+                          Top hashtags: <span className="text-foreground">{lastViralPulse.hashtags.slice(0, 8).join(" ")}</span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="text-xs text-muted-foreground italic">
+              No per-game skills generated yet. Process a game recording or enter a game name above to generate one now.
+            </p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Zero-Key Local Assets & Creator Brand Presets */}
+      <Card>
+        <CardHeader>
+          <CardTitle>Zero-Key Local Assets &amp; Creator Brand Presets</CardTitle>
+        </CardHeader>
+        <CardContent className="space-y-5">
+          <div className="space-y-3">
+            <div>
+              <p className="text-sm font-medium">Local Media Folders (No API Keys Required)</p>
+              <p className="text-xs text-muted-foreground">
+                Point GamePilot at local sticker/GIF, SFX, and background music folders to power native overlays and auto-ducked soundtracks completely offline.
+              </p>
+            </div>
+            <div className="space-y-2">
+              <div className="flex gap-2 items-center">
+                <span className="text-xs text-muted-foreground w-28 shrink-0">Local Stickers</span>
+                <input
+                  type="text"
+                  aria-label="Local Stickers Folder"
+                  className="flex-1 text-xs font-mono bg-muted border border-border rounded px-2.5 py-1.5"
+                  placeholder="Optional local stickers/GIFs folder"
+                  value={localStickersDir}
+                  onChange={e => setLocalStickersDir(e.target.value)}
+                  onBlur={async () => { try { await invoke("set_clipper_config", { key: "local_stickers_dir", value: localStickersDir.trim() }); } catch {} }}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-xs"
+                  onClick={() => browseLocalAssetFolder("local_stickers_dir", "Local Stickers", setLocalStickersDir)}
+                >
+                  Browse
+                </Button>
+              </div>
+              <div className="flex gap-2 items-center">
+                <span className="text-xs text-muted-foreground w-28 shrink-0">Local SFX</span>
+                <input
+                  type="text"
+                  aria-label="Local SFX Folder"
+                  className="flex-1 text-xs font-mono bg-muted border border-border rounded px-2.5 py-1.5"
+                  placeholder="Optional local sound effects folder (.wav/.mp3)"
+                  value={localSfxDir}
+                  onChange={e => setLocalSfxDir(e.target.value)}
+                  onBlur={async () => { try { await invoke("set_clipper_config", { key: "local_sfx_dir", value: localSfxDir.trim() }); } catch {} }}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-xs"
+                  onClick={() => browseLocalAssetFolder("local_sfx_dir", "Local SFX", setLocalSfxDir)}
+                >
+                  Browse
+                </Button>
+              </div>
+              <div className="flex gap-2 items-center">
+                <span className="text-xs text-muted-foreground w-28 shrink-0">Local Music</span>
+                <input
+                  type="text"
+                  aria-label="Local Music Folder"
+                  className="flex-1 text-xs font-mono bg-muted border border-border rounded px-2.5 py-1.5"
+                  placeholder="Optional background music folder for auto-ducking"
+                  value={localMusicDir}
+                  onChange={e => setLocalMusicDir(e.target.value)}
+                  onBlur={async () => { try { await invoke("set_clipper_config", { key: "local_music_dir", value: localMusicDir.trim() }); } catch {} }}
+                />
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-xs"
+                  onClick={() => browseLocalAssetFolder("local_music_dir", "Local Music", setLocalMusicDir)}
+                >
+                  Browse
+                </Button>
+              </div>
+            </div>
+          </div>
+
+          <Separator />
+
+          <div className="space-y-3">
+            <div>
+              <p className="text-sm font-medium">Creator Brand Presets</p>
+              <p className="text-xs text-muted-foreground">
+                Save reusable style kits (watermark handle, 9:16 vertical layout, captions, -14 LUFS loudness, and Discord &lt;9.5 MB auto-fit).
+              </p>
+            </div>
+
+            {brandPresets.length > 0 ? (
+              <div className="space-y-1.5">
+                {brandPresets.map(preset => (
+                  <div key={preset.id} className="flex items-center justify-between gap-2 bg-muted/50 rounded px-3 py-2 text-xs flex-wrap">
+                    <div className="flex items-center gap-2 flex-wrap min-w-0">
+                      <span className="font-medium">{preset.name}</span>
+                      {preset.watermark_text && (
+                        <Badge variant="outline" className="text-[10px]">{preset.watermark_text}</Badge>
+                      )}
+                      <Badge variant="secondary" className="text-[10px]">{preset.vertical_layout}</Badge>
+                      {preset.normalize_lufs && <Badge variant="secondary" className="text-[10px]">-14 LUFS</Badge>}
+                      {preset.auto_duck_music && <Badge variant="secondary" className="text-[10px]">Auto-Duck</Badge>}
+                      {preset.discord_fit && <Badge variant="secondary" className="text-[10px]">Discord Fit</Badge>}
+                    </div>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="text-xs h-6 px-2 text-destructive"
+                      onClick={() => handleDeleteBrandPreset(preset.id, preset.name)}
+                    >
+                      Delete
+                    </Button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground italic">No brand presets saved yet.</p>
+            )}
+
+            <div className="rounded-md border border-border bg-muted/30 p-3 space-y-2.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  type="text"
+                  aria-label="Brand Preset Name"
+                  className="text-xs bg-muted border border-border rounded px-2.5 py-1.5"
+                  placeholder="Preset name (e.g. Main TikTok)"
+                  value={presetName}
+                  onChange={e => setPresetName(e.target.value)}
+                />
+                <input
+                  type="text"
+                  aria-label="Brand Watermark Text"
+                  className="text-xs bg-muted border border-border rounded px-2.5 py-1.5"
+                  placeholder="Watermark text (e.g. @yourhandle)"
+                  value={presetWatermark}
+                  onChange={e => setPresetWatermark(e.target.value)}
+                />
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <select
+                  aria-label="Brand Vertical Layout"
+                  className="text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={presetVerticalLayout}
+                  onChange={e => setPresetVerticalLayout(e.target.value)}
+                >
+                  <option value="center">9:16 Center Crop</option>
+                  <option value="blur_canvas">9:16 Blur Canvas (Full HUD)</option>
+                  <option value="split_focus">9:16 Split Focus</option>
+                </select>
+                <select
+                  aria-label="Brand Watermark Position"
+                  className="text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={presetWatermarkPos}
+                  onChange={e => setPresetWatermarkPos(e.target.value)}
+                >
+                  <option value="bottom_right">Watermark: Bottom Right</option>
+                  <option value="bottom_left">Watermark: Bottom Left</option>
+                  <option value="top_right">Watermark: Top Right</option>
+                  <option value="top_left">Watermark: Top Left</option>
+                </select>
+                <select
+                  aria-label="Brand Caption Style"
+                  className="text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={presetCaptionStyle}
+                  onChange={e => setPresetCaptionStyle(e.target.value)}
+                >
+                  <option value="bold_yellow">Captions: Bold Yellow</option>
+                  <option value="clean_white">Captions: Clean White</option>
+                  <option value="neon_pop">Captions: Neon Pop</option>
+                  <option value="minimal">Captions: Minimal</option>
+                </select>
+              </div>
+              <div className="flex items-center justify-between gap-3 flex-wrap">
+                <div className="flex items-center gap-4 flex-wrap text-xs">
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={presetNormalizeLufs}
+                      onChange={e => setPresetNormalizeLufs(e.target.checked)}
+                    />
+                    <span>-14 LUFS Loudness</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={presetAutoDuck}
+                      onChange={e => setPresetAutoDuck(e.target.checked)}
+                    />
+                    <span>Auto-Duck Music</span>
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={presetDiscordFit}
+                      onChange={e => setPresetDiscordFit(e.target.checked)}
+                    />
+                    <span>Discord Auto-Fit (&lt;9.5 MB)</span>
+                  </label>
+                </div>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="text-xs"
+                  disabled={savingPreset || !presetName.trim()}
+                  onClick={handleSaveBrandPreset}
+                >
+                  {savingPreset ? "Saving..." : "Save Brand Preset"}
+                </Button>
+              </div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Anti-Cheat-Safe Game Telemetry */}
+      <Card>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0">
+          <CardTitle>Anti-Cheat-Safe Game Telemetry</CardTitle>
+          <div className="flex items-center gap-2">
+            <Badge variant="outline" className="text-[11px]">
+              {telemetryStatus?.recent_events_count ?? 0} recent events
+            </Badge>
+            <Button
+              variant="outline"
+              size="sm"
+              className="text-xs"
+              disabled={generatingCs2Gsi}
+              onClick={handleGenerateCs2Gsi}
+            >
+              {generatingCs2Gsi ? "Writing..." : "Generate CS2 GSI Config"}
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-muted-foreground">
+            Zero memory reading, zero DLL injection, zero process hooks. Uses only official studio local APIs and read-only log/replay files to anchor exact kill, boss, and round timestamps.
+          </p>
+          <div className="flex flex-wrap gap-2 text-xs">
+            <div className="flex items-center gap-1.5 rounded border border-border bg-muted/40 px-2.5 py-1.5">
+              <div className={`w-2 h-2 rounded-full ${telemetryStatus?.league_live ? "bg-green-500" : "bg-blue-400"}`} />
+              <span>League Live Client API</span>
+              {telemetryStatus?.league_live && <Badge variant="default" className="text-[10px]">Live</Badge>}
+            </div>
+            <div className="flex items-center gap-1.5 rounded border border-border bg-muted/40 px-2.5 py-1.5">
+              <div className="w-2 h-2 rounded-full bg-blue-400" />
+              <span>PUBG Replay Metadata</span>
+            </div>
+            <div className="flex items-center gap-1.5 rounded border border-border bg-muted/40 px-2.5 py-1.5">
+              <div className="w-2 h-2 rounded-full bg-blue-400" />
+              <span>Minecraft/PoE/Tarkov Read-Only Logs</span>
+            </div>
+            <div className="flex items-center gap-1.5 rounded border border-border bg-muted/40 px-2.5 py-1.5">
+              <div className={`w-2 h-2 rounded-full ${telemetryStatus?.cs2_gsi_installed ? "bg-green-500" : "bg-muted-foreground/50"}`} />
+              <span>CS2 Official GSI</span>
+              <Badge variant={telemetryStatus?.cs2_gsi_installed ? "default" : "secondary"} className="text-[10px]">
+                {telemetryStatus?.cs2_gsi_installed ? "Installed" : "Optional"}
+              </Badge>
+            </div>
+          </div>
+          {Array.isArray(telemetryStatus?.active_collectors) && telemetryStatus.active_collectors.length > 0 && (
+            <p className="text-[11px] text-muted-foreground">
+              Active collectors: <span className="text-foreground">{telemetryStatus.active_collectors.join(", ")}</span>
+            </p>
+          )}
         </CardContent>
       </Card>
 

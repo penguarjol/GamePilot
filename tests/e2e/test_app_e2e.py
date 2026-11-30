@@ -774,9 +774,146 @@ def main() -> None:
                 page.get_by_role("button", name="Save Draft", exact=True).click()
                 time.sleep(0.4)
 
-                # 9. Review LAST-CLIP approval test: verify approving/rejecting the final waiting clip exits cleanly!
+                # 8b. v3.5.0 Studio & Zero-Key Features E2E Verification!
+                # Verify 9:16 Vertical Layout selector, Trim handles, Native Meme Text, Auto-Duck Music, -14 LUFS, Discord Auto-Fit
+                page.get_by_role("tab", name="Effects").click()
+                time.sleep(0.3)
+                has_vlayout = page.locator("[aria-label='Vertical Layout']").count() > 0
+                has_trim = page.locator("[aria-label='Trim Start (s)']").count() > 0 and page.locator("[aria-label='Trim End (s)']").count() > 0
+                page.get_by_role("tab", name="GIFs").click()
+                time.sleep(0.3)
+                has_native_meme = "WAIT FOR IT" in page.locator("main").inner_text() or "CLUTCH" in page.locator("main").inner_text()
+                page.get_by_role("tab", name="Audio").click()
+                time.sleep(0.3)
+                has_audio_mastering = page.locator("[aria-label='Auto-Duck Music']").count() > 0 and page.locator("[aria-label='Normalize -14 LUFS']").count() > 0
+                page.get_by_role("tab", name="Export").click()
+                time.sleep(0.3)
+                has_discord_fit = page.locator("[aria-label='Discord Auto-Fit']").count() > 0
+                record(
+                    "Editor / v3.5.0 vertical layout, trim, native meme text, auto-duck, LUFS & Discord fit",
+                    has_vlayout and has_trim and has_native_meme and has_audio_mastering and has_discord_fit,
+                    f"vlayout={has_vlayout}, trim={has_trim}, native_meme={has_native_meme}, mastering={has_audio_mastering}, discord_fit={has_discord_fit}",
+                )
+
+                # Verify Zero-Key Native Assets, Brand Preset CRUD & Ready-to-Post Export Pack
+                native_assets = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_native_assets')") or {}
+                meme_cnt = len(native_assets.get("builtin_meme_texts") or native_assets.get("meme_texts") or [])
+                record("Zero-Key / Native meme texts & badges load without API keys", meme_cnt >= 5, f"meme_texts={meme_cnt}")
+
+                created_preset = page.evaluate(
+                    """() => window.__TAURI_INTERNALS__.invoke('save_brand_preset', {
+                        preset: { name: 'E2E Shorts Preset', watermark_text: '@e2egamer', watermark_pos: 'bottom_right', caption_style: 'hormozi', vertical_layout: 'blur_canvas', normalize_lufs: true, auto_duck_music: true, discord_fit: true }
+                    })"""
+                ) or {}
+                preset_id = created_preset.get("id")
+                all_presets = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_brand_presets')") or []
+                preset_ok = bool(preset_id and any(p.get("id") == preset_id for p in all_presets))
+                record("Brand Kit / Save & list Creator Brand Preset", preset_ok, f"id={preset_id}, count={len(all_presets)}")
+
+                # Export Ready-to-Post Pack (verifies 9:16 MP4 + peak cover.jpg + caption.txt on disk!)
+                pack_clip_id = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 10 }).then(cs => (cs.find(c => c.clip_path) || {}).id || null)")
+                if pack_clip_id:
+                    pack_dir_tmp = str(Path(tmp) / "ready_pack_out")
+                    pack_res = page.evaluate(
+                        "(args) => window.__TAURI_INTERNALS__.invoke('export_ready_pack', { clipId: args.cid, outputDir: args.out, presetId: args.pid })",
+                        {"cid": pack_clip_id, "out": pack_dir_tmp, "pid": preset_id},
+                    ) or {}
+                    pack_files = pack_res.get("files") or []
+                    has_cap = any(str(f).endswith("caption.txt") and Path(f).exists() for f in pack_files)
+                    has_v916 = any(str(f).endswith("clip_9x16.mp4") and Path(f).exists() for f in pack_files)
+                    has_cover = any(str(f).endswith("cover.jpg") and Path(f).exists() for f in pack_files)
+                    record("Zero-Key / Ready-to-Post Export Pack (9:16 + peak cover + caption)", has_cap and has_v916 and has_cover, f"files={len(pack_files)}, 9x16={has_v916}, cover={has_cover}, caption={has_cap}")
+                if preset_id:
+                    page.evaluate("(pid) => window.__TAURI_INTERNALS__.invoke('delete_brand_preset', { id: pid })", preset_id)
+
+                # Verify Per-Game Auto-Generated Skill + Evolution (v1 -> v2) + Revert (v2 -> v1) + Calibration
+                gen_sk = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('generate_game_skill', { gameId: 'tft', gameName: 'Teamfight Tactics', force: true })") or {}
+                v1 = int(gen_sk.get("version") or 0)
+                ev_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('evolve_game_skill', { gameId: 'tft' })") or {}
+                v2 = int((ev_res.get("skill") or ev_res).get("version") or 0)
+                rev_sk = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('revert_game_skill', { gameId: 'tft' })") or {}
+                v_rev = int(rev_sk.get("version") or 0)
+                cal_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_game_calibration', { gameId: 'league' })") or {}
+                sw = cal_res.get("signal_weights") or {}
+                record(
+                    "Game Skills / Auto-generate, evolve (v1->v2) & revert (v2->v1)",
+                    v1 == 1 and v2 == 2 and v_rev == 1 and "audio_scale" in sw,
+                    f"v1={v1}, v2={v2}, reverted={v_rev}, league_audio_scale={sw.get('audio_scale')}",
+                )
+                # Clean up synthetic tft skill file so user's skills folder stays clean
+                try:
+                    tft_skill_p = Path(gen_sk.get("path") or "")
+                    if tft_skill_p.exists():
+                        tft_skill_p.unlink(missing_ok=True)
+                    hist_dir = tft_skill_p.parent / "history"
+                    if hist_dir.exists():
+                        for hf in hist_dir.glob("tft_v*.md"):
+                            hf.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+                # Verify Anti-Cheat-Safe Game Telemetry status + CS2 GSI config generator
+                tel_st = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_telemetry_status')") or {}
+                gsi_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('generate_cs2_gsi_config')") or {}
+                gsi_path = Path(gsi_res.get("path") or "")
+                record("Telemetry / Anti-cheat-safe collectors & CS2 GSI config", bool(tel_st.get("active_collectors")) and gsi_path.exists(), f"collectors={len(tel_st.get('active_collectors') or [])}, gsi_exists={gsi_path.exists()}")
+
+                # Verify Zero-Key Viral Benchmark Sync (Reddit / Playbook)
+                viral_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('sync_game_viral_benchmarks', { gameId: 'league', force: false })") or {}
+                record("Viral Sync / Zero-key viral benchmark hooks & hashtags", bool(viral_res.get("hashtags")) and bool(viral_res.get("top_hooks")), f"source={viral_res.get('source')}, hashtags={len(viral_res.get('hashtags') or [])}")
+
+                # Verify Visible Queued Jobs in Processing tab (Pause Queue -> batch 2 videos -> both appear queued -> Cancel both!)
+                page.locator("nav a", has_text="Processing").first.click()
+                time.sleep(0.5)
+                page.get_by_role("button", name="Pause Queue", exact=True).click()
+                time.sleep(0.3)
+                q_vid1 = Path(tmp) / "queued_vis_1.mp4"
+                q_vid2 = Path(tmp) / "queued_vis_2.mp4"
+                make_synthetic_dual_track_video(ffmpeg_exe, q_vid1, duration_each=2)
+                make_synthetic_dual_track_video(ffmpeg_exe, q_vid2, duration_each=3)
+                page.evaluate(
+                    "(vps) => window.__TAURI_INTERNALS__.invoke('process_batch_videos', { videoPaths: vps, maxConcurrency: 1, skillId: 'default-gaming' })",
+                    [str(q_vid1), str(q_vid2)],
+                )
+                time.sleep(0.8)
+                q_jobs = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_processing_jobs')") or []
+                queued_matches = [j for j in q_jobs if j.get("source_video") in (str(q_vid1), str(q_vid2)) and j.get("status") == "queued"]
+                queued_ui_ok = "Queued" in page.locator("main").inner_text() and "queued_vis_1.mp4" in page.locator("main").inner_text()
+                record("Processing / All batch queued items appear visibly in Queued section", len(queued_matches) == 2 and queued_ui_ok, f"queued_db={len(queued_matches)}, ui_visible={queued_ui_ok}")
+                for qj in queued_matches:
+                    page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('cancel_processing_job', { jobId: jid })", qj.get("id"))
+                    page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('delete_processing_job', { jobId: jid })", qj.get("id"))
+                page.get_by_role("button", name="Resume Queue", exact=True).click()
+                time.sleep(0.3)
+
+                # Verify One-Click Themed Montage Compilation (stitches 2 real clips into a playable montage MP4!)
+                two_clips = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 20 }).then(cs => cs.filter(c => c.clip_path).slice(0, 2).map(c => c.id))") or []
+                if len(two_clips) >= 2:
+                    comp_res = page.evaluate(
+                        "(ids) => window.__TAURI_INTERNALS__.invoke('build_themed_compilation', { theme: 'E2E Test Montage', clipIds: ids, transition: 'fade', titleCard: 'E2E Montage' })",
+                        two_clips,
+                    ) or {}
+                    comp_path = Path(comp_res.get("output_path") or "")
+                    comp_ok = comp_path.exists() and comp_path.stat().st_size > 20_000
+                    record("Compilation / One-click themed montage stitches real MP4", comp_ok, f"clips_used={comp_res.get('clips_used')}, bytes={comp_path.stat().st_size if comp_path.exists() else 0}")
+                    # Clean up synthetic montage clip from DB + disk
+                    if comp_res.get("clip_id"):
+                        try:
+                            con = sqlite3.connect(str(db_path))
+                            con.execute("DELETE FROM clips WHERE id = ?", (comp_res.get("clip_id"),))
+                            con.commit()
+                            con.close()
+                        except Exception:
+                            pass
+                    if comp_path.exists():
+                        comp_path.unlink(missing_ok=True)
+
+                # 9. Review LAST-CLIP approval test + 1-click critique chips & Calibration card!
                 page.locator("nav a", has_text="Review").first.click()
                 time.sleep(0.8)
+                rev_txt = page.locator("main").inner_text()
+                has_cal_card = "Calibration" in rev_txt or "Evolve Skill Now" in rev_txt
+                record("Review / Game Skill & Calibration card rendered", has_cal_card, f"visible={has_cal_card}")
                 # Skip forward to the very last clip in the queue, then Reject/Approve it and verify queue shrinks / clears!
                 waiting_before = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 50 }).then(cs => cs.filter(c => c.status === 'detected' || c.status === 'scored').length)")
                 if waiting_before and waiting_before >= 1:
@@ -800,6 +937,14 @@ def main() -> None:
                 try:
                     page.locator("nav a", has_text="Posting").first.click()
                     time.sleep(0.8)
+
+                    # Verify v3.5.0 Viral Hooks button & Discord Auto-Fit switch
+                    has_viral_btn = page.get_by_role("button", name="Apply Viral Hooks & Hashtags", exact=True).count() > 0
+                    has_disc_autofit = page.locator("[aria-label='Discord Auto-Fit']").count() > 0
+                    if has_viral_btn:
+                        page.get_by_role("button", name="Apply Viral Hooks & Hashtags", exact=True).click()
+                        time.sleep(0.8)
+                    record("Posting / Viral Hooks & Hashtags + Discord Auto-Fit controls", has_viral_btn and has_disc_autofit, f"viral_btn={has_viral_btn}, discord_autofit={has_disc_autofit}")
 
                     # Generate self-hosted docker-compose.yml and verify file on disk
                     gen_btn = page.get_by_role("button", name="Generate Self-Hosted Config", exact=True)

@@ -40,6 +40,31 @@ interface ProgressPayload {
   error?: string | null;
 }
 
+interface GameSkillSummary {
+  game_id: string;
+  game_name: string;
+  genre: string;
+  version: number;
+}
+
+function isRawSignalStage(job: Job): boolean {
+  if (["scoring", "processing", "done"].includes(job.status)) {
+    return false;
+  }
+  if (job.status === "detecting") {
+    return true;
+  }
+  const detail = (job.stage_detail ?? "").toLowerCase();
+  return detail.includes("audio") || detail.includes("scene") || detail.includes("whisper");
+}
+
+function formatJobCountLabel(job: Job): string {
+  if (isRawSignalStage(job)) {
+    return `${job.clips_found} raw signal${job.clips_found !== 1 ? "s" : ""}`;
+  }
+  return `${job.clips_found} highlight clip${job.clips_found !== 1 ? "s" : ""}`;
+}
+
 function stageLabel(status: string, detail?: string | null): string {
   if (detail && detail.trim().length > 0) {
     return detail;
@@ -87,9 +112,23 @@ export function ProcessingQueue() {
   const [discovered, setDiscovered] = useState<Array<{ path: string; filename: string; game_id: string | null; size_bytes: number; already_processed: boolean }>>([]);
   const [selectedSkill, setSelectedSkill] = useState<string>("default-gaming");
   const [skills, setSkills] = useState<Array<{ id: string; name: string }>>([]);
+  const [gameSkillsById, setGameSkillsById] = useState<Record<string, GameSkillSummary>>({});
   const [parallelWorkers, setParallelWorkers] = useState<number>(2);
   const [queuePaused, setQueuePaused] = useState<boolean>(false);
   const [autoPausedByGame, setAutoPausedByGame] = useState<boolean>(false);
+
+  const loadGameSkills = useCallback(async () => {
+    try {
+      const list = await invoke<GameSkillSummary[]>("list_game_skills");
+      const next: Record<string, GameSkillSummary> = {};
+      for (const s of list) {
+        if (s.game_id) {
+          next[s.game_id.toLowerCase()] = s;
+        }
+      }
+      setGameSkillsById(next);
+    } catch { /* ignore */ }
+  }, []);
 
   const loadQueueControl = useCallback(async () => {
     try {
@@ -121,6 +160,7 @@ export function ProcessingQueue() {
 
   useEffect(() => {
     invoke<Array<{ id: string; name: string }>>("list_processing_skills").then(setSkills).catch(() => {});
+    loadGameSkills();
     invoke<Record<string, unknown>>("get_clipper_config").then(cfg => {
       if (typeof cfg?.active_skill === "string" && cfg.active_skill) setSelectedSkill(cfg.active_skill);
       if (typeof cfg?.parallel_workers === "number") setParallelWorkers(cfg.parallel_workers);
@@ -133,7 +173,7 @@ export function ProcessingQueue() {
       setAutoPausedByGame(Boolean(!ev.payload?.paused && ev.payload?.auto_pause_while_gaming && ev.payload?.game_running));
     }).then((fn) => { unlistenQueue = fn; });
     return () => { if (unlistenQueue) unlistenQueue(); };
-  }, [loadQueueControl]);
+  }, [loadQueueControl, loadGameSkills]);
 
   const scanWatchFolders = async () => {
     setScanningWatch(true);
@@ -224,23 +264,25 @@ export function ProcessingQueue() {
       });
       if (payload.status === "done" || payload.status === "failed") {
         loadJobs();
+        loadGameSkills();
       }
     }).then((fn) => { unlisten = fn; });
 
     return () => {
       if (unlisten) unlisten();
     };
-  }, [loadJobs]);
+  }, [loadJobs, loadGameSkills]);
 
-  const activeJobs = jobs.filter(j => !["done", "failed"].includes(j.status));
+  const runningJobs = jobs.filter(j => !["done", "failed", "queued"].includes(j.status));
+  const queuedJobs = jobs.filter(j => j.status === "queued");
   const completedJobs = jobs.filter(j => j.status === "done");
   const failedJobs = jobs.filter(j => j.status === "failed");
 
   useEffect(() => {
-    if (activeJobs.length === 0) return;
+    if (runningJobs.length === 0) return;
     const t = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [activeJobs.length]);
+  }, [runningJobs.length]);
 
   const processFile = async () => {
     if (pickingFile) return;
@@ -401,19 +443,25 @@ export function ProcessingQueue() {
         </Card>
       )}
 
-      {activeJobs.length > 0 && (
+      {runningJobs.length > 0 && (
         <div className="space-y-3">
           <h3 className="text-sm font-semibold text-muted-foreground">Active</h3>
-          {activeJobs.map(job => {
+          {runningJobs.map(job => {
             const pct = Math.min(100, Math.max(0, Math.round(job.progress * 100)));
             const elapsed = formatElapsed(computeElapsedSeconds(job, nowMs));
             const isGpu = (job.device || "").toUpperCase().includes("GPU") || (job.device || "").toUpperCase().includes("CUDA");
+            const gameSkill = job.game_id ? gameSkillsById[job.game_id.toLowerCase()] : undefined;
             return (
               <Card key={job.id}>
                 <CardContent className="py-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       {job.game_id && <Badge variant="outline">{job.game_id}</Badge>}
+                      {gameSkill && (
+                        <Badge variant="secondary" className="text-[10px] shrink-0">
+                          Game Skill v{gameSkill.version}
+                        </Badge>
+                      )}
                       <span className="font-medium text-sm truncate">{job.source_video.split(/[/\\]/).pop()}</span>
                       {job.device && (
                         <Badge variant={isGpu ? "default" : "secondary"} className="text-[11px] shrink-0">
@@ -423,7 +471,7 @@ export function ProcessingQueue() {
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
                       <span className="text-xs text-muted-foreground tabular-nums">
-                        {job.clips_found} candidate{job.clips_found !== 1 ? "s" : ""} · {elapsed}
+                        {formatJobCountLabel(job)} · {elapsed}
                       </span>
                       <Button variant="ghost" size="sm" onClick={() => cancelJob(job.id)}>Cancel</Button>
                     </div>
@@ -440,7 +488,39 @@ export function ProcessingQueue() {
         </div>
       )}
 
-      {activeJobs.length === 0 && completedJobs.length === 0 && failedJobs.length === 0 && (
+      {queuedJobs.length > 0 && (
+        <div className="space-y-3">
+          <h3 className="text-sm font-semibold text-muted-foreground">Queued ({queuedJobs.length})</h3>
+          {queuedJobs.map(job => {
+            const gameSkill = job.game_id ? gameSkillsById[job.game_id.toLowerCase()] : undefined;
+            return (
+              <Card key={job.id} className="bg-muted/20 border-dashed">
+                <CardContent className="py-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {job.game_id && <Badge variant="outline">{job.game_id}</Badge>}
+                      {gameSkill && (
+                        <Badge variant="secondary" className="text-[10px] shrink-0">
+                          Game Skill v{gameSkill.version}
+                        </Badge>
+                      )}
+                      <span className="font-medium text-sm truncate">{job.source_video.split(/[/\\]/).pop()}</span>
+                    </div>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="text-xs text-muted-foreground">
+                        Queued · waiting for worker slot
+                      </span>
+                      <Button variant="ghost" size="sm" onClick={() => cancelJob(job.id)}>Cancel</Button>
+                    </div>
+                  </div>
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {runningJobs.length === 0 && queuedJobs.length === 0 && completedJobs.length === 0 && failedJobs.length === 0 && (
         <Card>
           <CardContent className="py-12 text-center text-muted-foreground">
             No processing jobs. Start a gaming session or drop a recording to process.
@@ -454,24 +534,32 @@ export function ProcessingQueue() {
             <h3 className="text-sm font-semibold text-muted-foreground">Completed</h3>
             <Button variant="ghost" size="sm" onClick={clearCompleted}>Clear All</Button>
           </div>
-          {completedJobs.map(job => (
-            <Card key={job.id} className="bg-muted/30">
-              <CardContent className="py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    {job.game_id && <Badge variant="outline">{job.game_id}</Badge>}
-                    <span className="text-sm truncate">{job.source_video.split(/[/\\]/).pop()}</span>
-                    {job.device && <Badge variant="secondary" className="text-[11px] shrink-0">{job.device}</Badge>}
+          {completedJobs.map(job => {
+            const gameSkill = job.game_id ? gameSkillsById[job.game_id.toLowerCase()] : undefined;
+            return (
+              <Card key={job.id} className="bg-muted/30">
+                <CardContent className="py-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {job.game_id && <Badge variant="outline">{job.game_id}</Badge>}
+                      {gameSkill && (
+                        <Badge variant="secondary" className="text-[10px] shrink-0">
+                          Game Skill v{gameSkill.version}
+                        </Badge>
+                      )}
+                      <span className="text-sm truncate">{job.source_video.split(/[/\\]/).pop()}</span>
+                      {job.device && <Badge variant="secondary" className="text-[11px] shrink-0">{job.device}</Badge>}
+                    </div>
+                    <div className="flex items-center gap-2 text-xs shrink-0">
+                      <span className="text-green-400">{formatJobCountLabel(job)}</span>
+                      <Button variant="ghost" size="sm" onClick={() => navigate("/clips")}>View Clips</Button>
+                      <Button variant="ghost" size="sm" onClick={() => deleteJob(job.id)}>Remove</Button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-2 text-xs shrink-0">
-                    <span className="text-green-400">{job.clips_found} clips</span>
-                    <Button variant="ghost" size="sm" onClick={() => navigate("/clips")}>View Clips</Button>
-                    <Button variant="ghost" size="sm" onClick={() => deleteJob(job.id)}>Remove</Button>
-                  </div>
-                </div>
-              </CardContent>
-            </Card>
-          ))}
+                </CardContent>
+              </Card>
+            );
+          })}
         </div>
       )}
 

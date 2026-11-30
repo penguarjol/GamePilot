@@ -37,6 +37,107 @@ const TRANSITIONS = [
 
 const SPEEDS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
 
+const VERTICAL_LAYOUTS = [
+  { id: "center", name: "Center Crop" },
+  { id: "blur_canvas", name: "Blur Canvas (Full HUD)" },
+  { id: "split_focus", name: "Split Focus (HUD Inset)" },
+] as const;
+
+type VerticalLayout = (typeof VERTICAL_LAYOUTS)[number]["id"];
+
+function isVerticalLayout(value: string): value is VerticalLayout {
+  return value === "center" || value === "blur_canvas" || value === "split_focus";
+}
+
+const WATERMARK_POSITIONS = [
+  { id: "bottom_right", name: "Bottom Right" },
+  { id: "bottom_left", name: "Bottom Left" },
+  { id: "top_right", name: "Top Right" },
+  { id: "top_left", name: "Top Left" },
+] as const;
+
+const DEFAULT_MEME_TEXTS: Array<{ id: string; text: string; style: string }> = [
+  { id: "wait_for_it", text: "WAIT FOR IT", style: "impact" },
+  { id: "cooked", text: "COOKED", style: "impact" },
+  { id: "clutch", text: "CLUTCH", style: "impact" },
+  { id: "no_way", text: "NO WAY", style: "impact" },
+  { id: "rip", text: "RIP", style: "impact" },
+  { id: "diff", text: "DIFF", style: "impact" },
+  { id: "1000_iq", text: "1000 IQ", style: "impact" },
+];
+
+const FAVORITES_STORAGE_KEY = "gamepilot_giphy_favorites_v1";
+
+interface NativeAssetsResponse {
+  builtin_meme_texts?: Array<{ id: string; text: string; style: string; color?: string }>;
+  meme_texts?: Array<{ id: string; text: string; style: string }>;
+  badges?: Array<{ id: string; label: string }>;
+  local_stickers: Array<{ name: string; path: string }>;
+  local_sfx: Array<{ name: string; path: string }>;
+  local_music: Array<{ name: string; path: string }>;
+  stickers_dir: string;
+  sfx_dir: string;
+  music_dir: string;
+}
+
+interface BrandPreset {
+  id: string;
+  name: string;
+  watermark_text: string;
+  watermark_pos: string;
+  caption_style: string;
+  vertical_layout: string;
+  normalize_lufs: boolean;
+  auto_duck_music: boolean;
+  discord_fit: boolean;
+}
+
+interface ExportPackResult {
+  pack_dir?: string;
+  folder_path?: string;
+  files?: string[];
+  landscape_path?: string;
+  vertical_path?: string;
+  thumbnail_path?: string;
+  caption?: string;
+  caption_text?: string;
+  hashtags?: string[];
+}
+
+interface GiphyFavoriteItem {
+  id: string;
+  kind: "gifs" | "stickers" | "text";
+  title: string;
+  url: string;
+  preview: string;
+}
+
+function loadGiphyFavorites(): GiphyFavoriteItem[] {
+  try {
+    const raw = window.localStorage.getItem(FAVORITES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is GiphyFavoriteItem =>
+        typeof item === "object" &&
+        item !== null &&
+        typeof (item as GiphyFavoriteItem).id === "string" &&
+        typeof (item as GiphyFavoriteItem).url === "string"
+    );
+  } catch {
+    return [];
+  }
+}
+
+function saveGiphyFavorites(items: GiphyFavoriteItem[]): void {
+  try {
+    window.localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(items));
+  } catch {
+    /* ignore storage quota errors */
+  }
+}
+
 interface AudioTrackItem {
   index: number;
   label: string;
@@ -73,7 +174,15 @@ function parseTranscriptSegments(raw: string | null | undefined): CaptionSegment
   }
 }
 
-function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
+function AudioBrowser({
+  onAdd,
+  localSfx,
+  sfxDir,
+}: {
+  onAdd: (source: SegmentSource) => void;
+  localSfx: Array<{ name: string; path: string }>;
+  sfxDir: string;
+}) {
   const [tab, setTab] = useState<"sfx" | "trending" | "freesound">("sfx");
   const [sfxList, setSfxList] = useState<Array<{ id: string; name: string; path: string; size_kb: number }>>([]);
   const [trendingSounds, setTrendingSounds] = useState<Array<{ title: string; author?: string; artist?: string; rank?: number; user_count?: number; play_url: string }>>([]);
@@ -127,7 +236,7 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
       });
       if (typeof picked === "string" && picked) {
         const name = picked.split(/[/\\]/).pop() || "Local Audio";
-        onAdd({ type: "audio", url: picked, name, artist: "Local File" } as SegmentSource);
+        onAdd({ type: "audio", path: picked, url: picked, name, artist: "Local File" });
         toast.success(`Added local audio "${name}" — click Apply & Render Preview to mix`);
       }
     } catch (e) { toast.error(`Audio import failed: ${e}`); }
@@ -147,20 +256,56 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
       </Button>
 
       {tab === "sfx" && (
-        <div className="space-y-1 max-h-48 overflow-y-auto">
-          {sfxList.length === 0 && <p className="text-xs text-muted-foreground">No sound effects loaded. Check clip processing status.</p>}
-          {sfxList.map(s => (
-            <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
-              <span className="text-xs">{s.name}</span>
-              <div className="flex gap-1">
-                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
-                  const audio = new Audio(convertFileSrc(s.path));
-                  audio.play().catch(() => toast.error("Cannot play audio"));
-                }}>Play</Button>
-                <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} — click Apply & Render Preview`); }}>Add</Button>
+        <div className="space-y-2">
+          <div className="space-y-1 max-h-40 overflow-y-auto">
+            {sfxList.length === 0 && localSfx.length === 0 && (
+              <p className="text-xs text-muted-foreground">No sound effects loaded. Check clip processing status.</p>
+            )}
+            {sfxList.map(s => (
+              <div key={s.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1">
+                <span className="text-xs truncate">{s.name}</span>
+                <div className="flex gap-1 shrink-0">
+                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                    const audio = new Audio(convertFileSrc(s.path));
+                    audio.play().catch(() => toast.error("Cannot play audio"));
+                  }}>Play</Button>
+                  <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => { onAdd({ type: "sfx", preset_id: s.id, name: s.name }); toast.success(`Added ${s.name} — click Apply & Render Preview`); }}>Add</Button>
+                </div>
               </div>
+            ))}
+          </div>
+
+          <div className="space-y-1 pt-1 border-t border-border/60">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted-foreground">Local SFX ({localSfx.length})</span>
+              {sfxDir && (
+                <Button variant="ghost" size="sm" className="text-[11px] h-5 px-1.5" onClick={() => invoke("shell_open", { path: sfxDir }).catch(() => {})}>
+                  Open Folder
+                </Button>
+              )}
             </div>
-          ))}
+            {localSfx.length === 0 ? (
+              <p className="text-[11px] text-muted-foreground">Drop .wav or .mp3 files into your local SFX folder for instant zero-key sounds.</p>
+            ) : (
+              <div className="space-y-1 max-h-28 overflow-y-auto">
+                {localSfx.map(s => (
+                  <div key={s.path} className="flex items-center justify-between bg-muted/40 rounded px-2 py-1">
+                    <span className="text-xs truncate">{s.name}</span>
+                    <div className="flex gap-1 shrink-0">
+                      <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                        const audio = new Audio(convertFileSrc(s.path));
+                        audio.play().catch(() => toast.error("Cannot play audio"));
+                      }}>Play</Button>
+                      <Button variant="ghost" size="sm" className="text-xs h-5 px-1" onClick={() => {
+                        onAdd({ type: "audio", path: s.path, url: s.path, name: s.name, artist: "Local SFX" });
+                        toast.success(`Added local SFX "${s.name}"`);
+                      }}>Add</Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -228,69 +373,331 @@ function AudioBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
   );
 }
 
-function GiphyBrowser({ onAdd }: { onAdd: (source: SegmentSource) => void }) {
-  const [kind, setKind] = useState<"gifs" | "stickers">("gifs");
+function GiphyBrowser({
+  onAdd,
+  nativeAssets,
+  memeText,
+  memeTextStartS,
+  onMemeTextChange,
+  onMemeTextStartChange,
+}: {
+  onAdd: (source: SegmentSource) => void;
+  nativeAssets: NativeAssetsResponse | null;
+  memeText: string;
+  memeTextStartS: number;
+  onMemeTextChange: (text: string) => void;
+  onMemeTextStartChange: (sec: number) => void;
+}) {
+  const [kind, setKind] = useState<"gifs" | "stickers" | "text" | "favorites">("gifs");
   const [query, setQuery] = useState("");
   const [offset, setOffset] = useState(0);
   const [results, setResults] = useState<Array<{ id: string; title: string; url: string; preview: string }>>([]);
+  const [favorites, setFavorites] = useState<GiphyFavoriteItem[]>(loadGiphyFavorites);
+  const [hasGiphyKey, setHasGiphyKey] = useState<boolean | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const search = async (q: string, mediaKind: "gifs" | "stickers" = kind, nextOffset = 0, append = false) => {
+  const memePresets = nativeAssets?.builtin_meme_texts?.length
+    ? nativeAssets.builtin_meme_texts
+    : nativeAssets?.meme_texts?.length
+      ? nativeAssets.meme_texts
+      : DEFAULT_MEME_TEXTS;
+  const localStickers = nativeAssets?.local_stickers ?? [];
+  const badges = nativeAssets?.badges ?? [];
+
+  const toggleFavorite = (item: GiphyFavoriteItem) => {
+    setFavorites(prev => {
+      const exists = prev.some(f => f.id === item.id && f.url === item.url);
+      const next = exists
+        ? prev.filter(f => !(f.id === item.id && f.url === item.url))
+        : [item, ...prev];
+      saveGiphyFavorites(next);
+      return next;
+    });
+  };
+
+  const isFavorited = (id: string, url: string) => favorites.some(f => f.id === id && f.url === url);
+
+  const search = async (
+    q: string,
+    mediaKind: "gifs" | "stickers" | "text" = kind === "favorites" ? "gifs" : kind,
+    nextOffset = 0,
+    append = false,
+    silentIfNoKey = false
+  ) => {
     setLoading(true);
     try {
       const key = await invoke<string | null>("get_preference", { key: "giphy_api_key" }).catch(() => null);
-      if (!key) { toast.error("Set GIPHY API key in Settings first"); setLoading(false); return; }
-      const endpoint = q ? `${mediaKind}/search` : `${mediaKind}/trending`;
-      const result = await invoke<{ data: Array<{ id: string; title: string; images: { fixed_height: { url: string }; fixed_height_still: { url: string } } }> }>(
-        "proxy_giphy", { endpoint, query: q || "", apiKey: key, offset: nextOffset }
-      );
+      if (!key) {
+        setHasGiphyKey(false);
+        setResults([]);
+        if (!silentIfNoKey) {
+          toast.error("Set GIPHY API key in Settings for cloud search, or use Native Meme Text & Local Stickers above");
+        }
+        setLoading(false);
+        return;
+      }
+      setHasGiphyKey(true);
+      type GiphyApiRes = {
+        data?: Array<{
+          id: string;
+          title?: string;
+          images?: { fixed_height?: { url?: string }; fixed_height_still?: { url?: string } };
+        }>;
+      };
+      const result: GiphyApiRes =
+        mediaKind === "text"
+          ? await invoke<GiphyApiRes>("proxy_giphy_text", { apiKey: key, query: q || "gg" })
+          : await invoke<GiphyApiRes>("proxy_giphy", {
+              endpoint: q ? `${mediaKind}/search` : `${mediaKind}/trending`,
+              query: q || "",
+              apiKey: key,
+              offset: nextOffset,
+            });
       const mapped = (result.data || []).map(g => ({
         id: g.id,
-        title: g.title || "GIF",
+        title: g.title || (mediaKind === "text" ? "Animated Text" : "GIF"),
         url: g.images?.fixed_height?.url || "",
         preview: g.images?.fixed_height_still?.url || g.images?.fixed_height?.url || "",
       })).filter(g => Boolean(g.url));
       setResults(prev => append ? [...prev, ...mapped] : mapped);
       setOffset(nextOffset);
-    } catch (e) { toast.error(`GIPHY error: ${e}`); }
+    } catch (e) {
+      if (!silentIfNoKey) toast.error(`GIPHY error: ${e}`);
+    }
     setLoading(false);
   };
 
-  useEffect(() => { search("", kind, 0, false); }, [kind]);
+  useEffect(() => {
+    if (kind !== "favorites") {
+      search(query, kind, 0, false, true);
+    }
+  }, [kind]);
+
+  const addGiphyItem = (
+    item: { id: string; title: string; url: string },
+    itemKind: "gifs" | "stickers" | "text"
+  ) => {
+    onAdd(
+      itemKind === "stickers" || itemKind === "text"
+        ? { type: "sticker", giphy_id: item.id, url: item.url }
+        : { type: "gif", giphy_id: item.id, url: item.url, width: 320, height: 320 }
+    );
+    toast.success(`Added ${itemKind === "stickers" ? "Sticker" : itemKind === "text" ? "Animated Text" : "GIF"} "${item.title}" — click Apply & Render Preview`);
+  };
 
   return (
-    <div className="space-y-2">
-      <div className="flex gap-1">
-        <Button variant={kind === "gifs" ? "default" : "outline"} size="sm" className="text-xs flex-1 h-7" onClick={() => setKind("gifs")}>GIFs</Button>
-        <Button variant={kind === "stickers" ? "default" : "outline"} size="sm" className="text-xs flex-1 h-7" onClick={() => setKind("stickers")}>Stickers</Button>
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <span className="text-xs font-semibold">Stickers &amp; GIFs</span>
+        <Badge variant="secondary" className="text-[10px]">Zero-Key Native</Badge>
       </div>
-      <div className="flex gap-1">
-        <input type="text" aria-label="Search GIPHY" className="flex-1 text-xs bg-muted border border-border rounded px-2 py-1" placeholder={kind === "stickers" ? "Search Stickers..." : "Search GIFs..."}
-          value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === "Enter") search(query, kind, 0, false); }} />
-        <Button variant="outline" size="sm" className="text-xs" onClick={() => search(query, kind, 0, false)}>Search</Button>
-      </div>
-      <div className="grid grid-cols-3 gap-1 max-h-48 overflow-y-auto">
-        {loading && results.length === 0 && <p className="col-span-3 text-xs text-muted-foreground">Loading...</p>}
-        {results.map(g => (
-          <div key={`${g.id}-${g.url}`} className="relative group cursor-pointer rounded overflow-hidden bg-muted/40" onClick={() => {
-            onAdd(kind === "stickers"
-              ? { type: "sticker", giphy_id: g.id, url: g.url }
-              : { type: "gif", giphy_id: g.id, url: g.url, width: 320, height: 320 }
+
+      {/* Zero-Key Native Animated Meme Text */}
+      <div className="space-y-1.5 rounded-md bg-muted/40 border border-border/60 p-2">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-medium">Native Animated Meme Text</span>
+          {memeText && (
+            <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={() => onMemeTextChange("")}>
+              Clear
+            </Button>
+          )}
+        </div>
+        <div className="flex flex-wrap gap-1">
+          {memePresets.map(m => {
+            const active = memeText === m.text;
+            return (
+              <Button
+                key={m.id}
+                variant={active ? "default" : "outline"}
+                size="sm"
+                className="h-6 px-2 text-[11px] font-bold tracking-wide"
+                onClick={() => {
+                  const next = active ? "" : m.text;
+                  onMemeTextChange(next);
+                  if (next) toast.success(`Meme text "${next}" armed — click Apply & Render Preview`);
+                }}
+              >
+                {m.text}
+              </Button>
             );
-            toast.success(`Added ${kind === "stickers" ? "Sticker" : "GIF"} "${g.title}" — click Apply & Render Preview`);
-          }}>
-            <img src={g.preview || g.url} alt={g.title} className="w-full h-16 object-cover" loading="lazy" />
-            <div className="pointer-events-none absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
-              <span className="text-white text-xs">Add</span>
-            </div>
+          })}
+        </div>
+        <div className="flex gap-1.5 items-center pt-0.5">
+          <input
+            type="text"
+            aria-label="Meme Text"
+            className="flex-1 text-xs bg-background border border-border rounded px-2 py-1"
+            placeholder="Custom impact text..."
+            value={memeText}
+            onChange={e => onMemeTextChange(e.target.value)}
+          />
+          <input
+            type="number"
+            aria-label="Meme Text Start (s)"
+            min={0}
+            step={0.5}
+            className="w-16 text-xs bg-background border border-border rounded px-1.5 py-1 tabular-nums"
+            title="Start time (seconds)"
+            value={memeTextStartS}
+            onChange={e => onMemeTextStartChange(Math.max(0, Number(e.target.value) || 0))}
+          />
+        </div>
+        {badges.length > 0 && (
+          <div className="flex flex-wrap gap-1 pt-1">
+            {badges.map(b => (
+              <Badge
+                key={b.id}
+                variant="outline"
+                className="text-[10px] cursor-pointer hover:bg-muted"
+                onClick={() => {
+                  onAdd({ type: "text", content: b.label, style: "badge" });
+                  toast.success(`Added badge "${b.label}"`);
+                }}
+              >
+                + {b.label}
+              </Badge>
+            ))}
           </div>
-        ))}
+        )}
       </div>
-      {results.length > 0 && (
-        <Button variant="ghost" size="sm" className="w-full text-xs h-6" disabled={loading} onClick={() => search(query, kind, offset + 20, true)}>
-          {loading ? "Loading..." : "Load More"}
-        </Button>
-      )}
+
+      {/* Zero-Key Local Stickers */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between">
+          <span className="text-[11px] font-medium text-muted-foreground">Local Stickers ({localStickers.length})</span>
+          {nativeAssets?.stickers_dir && (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-5 px-1.5 text-[11px]"
+              onClick={() => invoke("shell_open", { path: nativeAssets.stickers_dir }).catch(() => {})}
+            >
+              Open Folder
+            </Button>
+          )}
+        </div>
+        {localStickers.length === 0 ? (
+          <p className="text-[11px] text-muted-foreground">
+            Drop PNG/GIF stickers into your local stickers folder for 0-key overlays.
+          </p>
+        ) : (
+          <div className="grid grid-cols-3 gap-1 max-h-28 overflow-y-auto">
+            {localStickers.map(st => (
+              <div
+                key={st.path}
+                className="relative group cursor-pointer rounded overflow-hidden bg-muted/40 border border-border/50"
+                title={st.name}
+                onClick={() => {
+                  onAdd({ type: "image", path: st.path });
+                  toast.success(`Added local sticker "${st.name}"`);
+                }}
+              >
+                <img src={convertFileSrc(st.path)} alt={st.name} className="w-full h-14 object-contain p-0.5" />
+                <div className="pointer-events-none absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                  <span className="text-white text-[10px]">Add</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <Separator />
+
+      {/* Optional GIPHY Cloud Browser (GIFs / Stickers / Text / Favorites) */}
+      <div className="space-y-2">
+        <div className="flex gap-1">
+          <Button variant={kind === "gifs" ? "default" : "outline"} size="sm" className="text-xs flex-1 h-7 px-1.5" onClick={() => setKind("gifs")}>GIFs</Button>
+          <Button variant={kind === "stickers" ? "default" : "outline"} size="sm" className="text-xs flex-1 h-7 px-1.5" onClick={() => setKind("stickers")}>Stickers</Button>
+          <Button variant={kind === "text" ? "default" : "outline"} size="sm" className="text-xs flex-1 h-7 px-1.5" onClick={() => setKind("text")}>Text</Button>
+          <Button variant={kind === "favorites" ? "default" : "outline"} size="sm" className="text-xs h-7 px-2" onClick={() => setKind("favorites")}>
+            ★ {favorites.length}
+          </Button>
+        </div>
+
+        {kind !== "favorites" && (
+          <div className="flex gap-1">
+            <input
+              type="text"
+              aria-label="Search GIPHY"
+              className="flex-1 text-xs bg-muted border border-border rounded px-2 py-1"
+              placeholder={kind === "stickers" ? "Search Stickers..." : kind === "text" ? "Search Animated Text..." : "Search GIFs..."}
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              onKeyDown={e => { if (e.key === "Enter") search(query, kind, 0, false, false); }}
+            />
+            <Button variant="outline" size="sm" className="text-xs" onClick={() => search(query, kind, 0, false, false)}>Search</Button>
+          </div>
+        )}
+
+        {kind === "favorites" ? (
+          <div className="grid grid-cols-3 gap-1 max-h-44 overflow-y-auto">
+            {favorites.length === 0 ? (
+              <p className="col-span-3 text-xs text-muted-foreground">Click ★ on any GIPHY item to save it to local Favorites.</p>
+            ) : (
+              favorites.map(f => (
+                <div
+                  key={`fav-${f.id}-${f.url}`}
+                  className="relative group cursor-pointer rounded overflow-hidden bg-muted/40"
+                  onClick={() => addGiphyItem(f, f.kind)}
+                >
+                  <img src={f.preview || f.url} alt={f.title} className="w-full h-16 object-cover" />
+                  <button
+                    type="button"
+                    aria-label={`Unfavorite ${f.title}`}
+                    className="absolute top-0.5 right-0.5 bg-black/70 text-yellow-400 rounded px-1 text-[10px] leading-tight"
+                    onClick={e => { e.stopPropagation(); toggleFavorite(f); }}
+                  >
+                    ★
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        ) : (
+          <>
+            <div className="grid grid-cols-3 gap-1 max-h-44 overflow-y-auto">
+              {loading && results.length === 0 && <p className="col-span-3 text-xs text-muted-foreground">Loading...</p>}
+              {!loading && hasGiphyKey === false && (
+                <p className="col-span-3 text-[11px] text-muted-foreground">
+                  Optional: add a free GIPHY key in Settings for cloud GIFs, Stickers &amp; Text. Native Meme Text &amp; Local Stickers above work without a key.
+                </p>
+              )}
+              {results.map(g => {
+                const fav = isFavorited(g.id, g.url);
+                return (
+                  <div
+                    key={`${g.id}-${g.url}`}
+                    className="relative group cursor-pointer rounded overflow-hidden bg-muted/40"
+                    onClick={() => addGiphyItem(g, kind)}
+                  >
+                    <img src={g.preview || g.url} alt={g.title} className="w-full h-16 object-cover" loading="lazy" />
+                    <button
+                      type="button"
+                      aria-label={fav ? `Remove ${g.title} from favorites` : `Save ${g.title} to favorites`}
+                      className={`absolute top-0.5 right-0.5 z-10 bg-black/70 rounded px-1 text-[10px] leading-tight ${fav ? "text-yellow-400" : "text-white/70 opacity-0 group-hover:opacity-100"}`}
+                      onClick={e => {
+                        e.stopPropagation();
+                        toggleFavorite({ id: g.id, kind, title: g.title, url: g.url, preview: g.preview });
+                      }}
+                    >
+                      {fav ? "★" : "☆"}
+                    </button>
+                    <div className="pointer-events-none absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
+                      <span className="text-white text-xs">Add</span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+            {results.length > 0 && kind !== "text" && (
+              <Button variant="ghost" size="sm" className="w-full text-xs h-6" disabled={loading} onClick={() => search(query, kind, offset + 20, true, false)}>
+                {loading ? "Loading..." : "Load More"}
+              </Button>
+            )}
+          </>
+        )}
+      </div>
     </div>
   );
 }
@@ -312,6 +719,7 @@ export function ClipEditor() {
   const [generatingAiEdit, setGeneratingAiEdit] = useState(false);
 
   const [format, setFormat] = useState<"16:9" | "9:16">("16:9");
+  const [verticalLayout, setVerticalLayout] = useState<VerticalLayout>("center");
   const [cropX, setCropX] = useState(0.5);
   const [captionsOn, setCaptionsOn] = useState(true);
   const [trackSubject, setTrackSubject] = useState(true);
@@ -323,6 +731,27 @@ export function ClipEditor() {
   const [trimEndOffset, setTrimEndOffset] = useState(0);
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
+
+  const [editedCaptions, setEditedCaptions] = useState<CaptionSegment[]>([]);
+  const [captionsModified, setCaptionsModified] = useState(false);
+
+  const [nativeAssets, setNativeAssets] = useState<NativeAssetsResponse | null>(null);
+  const [brandPresets, setBrandPresets] = useState<BrandPreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState("");
+
+  const [memeText, setMemeText] = useState("");
+  const [memeTextStartS, setMemeTextStartS] = useState(0.5);
+
+  const [musicPath, setMusicPath] = useState("");
+  const [musicVolume, setMusicVolume] = useState(0.25);
+  const [autoDuckMusic, setAutoDuckMusic] = useState(true);
+  const [normalizeLufs, setNormalizeLufs] = useState(true);
+
+  const [watermarkText, setWatermarkText] = useState("");
+  const [watermarkPos, setWatermarkPos] = useState("bottom_right");
+  const [discordFit, setDiscordFit] = useState(false);
+  const [exportingPack, setExportingPack] = useState(false);
+  const [lastExportPack, setLastExportPack] = useState<ExportPackResult | null>(null);
 
   const [exportCodec, setExportCodec] = useState<"h264" | "hevc">("h264");
   const [exportQuality, setExportQuality] = useState<"original" | "1080p" | "4k">("original");
@@ -339,16 +768,28 @@ export function ClipEditor() {
   };
 
   useEffect(() => {
+    invoke<NativeAssetsResponse>("list_native_assets")
+      .then(res => setNativeAssets(res))
+      .catch(() => {});
+    invoke<BrandPreset[]>("list_brand_presets")
+      .then(res => setBrandPresets(Array.isArray(res) ? res : []))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     if (!clipId) return;
     setCustomPreviewPath(null);
     setViewMode("original");
     setTrimStartOffset(0);
     setTrimEndOffset(0);
+    setLastExportPack(null);
+    setCaptionsModified(false);
 
     invoke<Clip>("get_clip", { clipId }).then((c) => {
       setClip(c);
       const dur = Math.max(1, ((c.duration_ms ?? (c.end_time_ms - c.start_time_ms)) / 1000));
       setTrimEndOffset(Math.round(dur * 10) / 10);
+      setEditedCaptions(parseTranscriptSegments(c.transcript_segments));
       if (c.edited_clip_path) {
         setViewMode("ai");
       }
@@ -466,12 +907,15 @@ export function ClipEditor() {
     return Math.max(1, ((clip.duration_ms ?? (clip.end_time_ms - clip.start_time_ms)) / 1000));
   }, [clip]);
 
-  const captionSegments = useMemo(() => parseTranscriptSegments(clip?.transcript_segments), [clip?.transcript_segments]);
+  const originalCaptionSegments = useMemo(
+    () => parseTranscriptSegments(clip?.transcript_segments),
+    [clip?.transcript_segments]
+  );
 
   const activeCaptionText = useMemo(() => {
     if (!captionsOn || !clip || viewMode === "ai" || viewMode === "custom") return "";
     const absSec = (clip.start_time_ms / 1000) + currentTime;
-    const hit = captionSegments.find(s => absSec >= s.start - 0.1 && absSec <= s.end + 0.15);
+    const hit = editedCaptions.find(s => absSec >= s.start - 0.1 && absSec <= s.end + 0.15);
     if (!hit) return "";
     if (captionStyle === "hormozi") {
       const words = hit.text.trim().split(/\s+/);
@@ -481,7 +925,7 @@ export function ClipEditor() {
       return words[Math.floor(frac * words.length)].toUpperCase();
     }
     return hit.text;
-  }, [captionsOn, clip, viewMode, currentTime, captionSegments, captionStyle]);
+  }, [captionsOn, clip, viewMode, currentTime, editedCaptions, captionStyle]);
 
   const activePath =
     viewMode === "custom" && customPreviewPath ? customPreviewPath :
@@ -511,30 +955,101 @@ export function ClipEditor() {
       ? audioTracks.map(t => ({ index: t.index, volume: t.volume, muted: t.muted }))
       : undefined;
 
+  const isTrimmed = trimStartOffset > 0 || (trimEndOffset > 0 && trimEndOffset < clipDurationSec - 0.1);
+
+  const buildStudioOptions = (overrideVoice?: string) => {
+    const { startMs, endMs } = effectiveTrimRangeMs();
+    return {
+      vertical_layout: verticalLayout,
+      crop_x: cropX,
+      caption_style: captionStyle,
+      caption_segments: editedCaptions,
+      voice_mod: overrideVoice ?? voicePreset,
+      transition,
+      playback_speed: playbackSpeed,
+      track_volumes: trackVolumesPayload(),
+      overlays: compSegments.map(s => s.source),
+      trim_start_ms: isTrimmed ? startMs : undefined,
+      trim_end_ms: isTrimmed ? endMs : undefined,
+      music_path: musicPath.trim() || undefined,
+      music_volume: musicPath.trim() ? musicVolume : undefined,
+      auto_duck_music: autoDuckMusic,
+      normalize_lufs: normalizeLufs,
+      discord_fit: discordFit,
+      watermark_text: watermarkText.trim() || undefined,
+      watermark_pos: watermarkPos,
+      meme_text: memeText.trim() || undefined,
+      meme_text_start_s: memeText.trim() ? memeTextStartS : undefined,
+    };
+  };
+
+  const updateCaptionText = (index: number, nextText: string) => {
+    setEditedCaptions(prev => prev.map((seg, i) => (i === index ? { ...seg, text: nextText } : seg)));
+    setCaptionsModified(true);
+  };
+
+  const addManualCaption = () => {
+    if (!clip) return;
+    const baseSec = Math.round(((clip.start_time_ms / 1000) + currentTime) * 10) / 10;
+    setEditedCaptions(prev => [...prev, { start: baseSec, end: baseSec + 2.0, text: "" }]);
+    setCaptionsModified(true);
+  };
+
+  const resetCaptions = () => {
+    setEditedCaptions(originalCaptionSegments);
+    setCaptionsModified(false);
+    toast.info("Restored original Whisper captions");
+  };
+
+  const pickBackgroundMusic = async () => {
+    try {
+      const picked = await (await import("@tauri-apps/plugin-dialog")).open({
+        multiple: false,
+        filters: [{ name: "Music", extensions: ["mp3", "wav", "m4a", "ogg", "flac"] }],
+      });
+      if (typeof picked === "string" && picked) {
+        setMusicPath(picked);
+        const name = picked.split(/[/\\]/).pop() || "Music Track";
+        toast.success(`Selected background music "${name}"`);
+      }
+    } catch (e) {
+      toast.error(`Music selection failed: ${e}`);
+    }
+  };
+
+  const applyBrandPreset = (presetId: string) => {
+    setSelectedPresetId(presetId);
+    const preset = brandPresets.find(p => p.id === presetId);
+    if (!preset) return;
+    setWatermarkText(preset.watermark_text || "");
+    if (preset.watermark_pos) setWatermarkPos(preset.watermark_pos);
+    if (preset.caption_style) setCaptionStyle(preset.caption_style);
+    if (isVerticalLayout(preset.vertical_layout)) {
+      setVerticalLayout(preset.vertical_layout);
+      if (preset.vertical_layout !== "center") setFormat("9:16");
+    }
+    setNormalizeLufs(Boolean(preset.normalize_lufs));
+    setAutoDuckMusic(Boolean(preset.auto_duck_music));
+    setDiscordFit(Boolean(preset.discord_fit));
+    toast.success(`Applied brand preset "${preset.name}"`);
+  };
+
   const handleRenderPreview = async (overrideVoice?: string) => {
     if (!clip) return;
     setRenderingPreview(true);
     toast.info("Rendering real-time H.264 preview with your effects...");
     try {
       const { startMs, endMs } = effectiveTrimRangeMs();
-      const vMod = overrideVoice ?? voicePreset;
       const result = await invoke<{ preview_path: string }>("render_clip_preview", {
         options: {
           video_path: clip.source_video,
           start_ms: startMs,
           end_ms: endMs,
           vertical_crop: format === "9:16",
-          crop_x: cropX,
           burn_captions: captionsOn,
-          caption_style: captionStyle,
-          caption_segments: captionSegments,
-          voice_mod: vMod,
-          transition,
-          playback_speed: playbackSpeed,
-          track_volumes: trackVolumesPayload(),
-          overlays: compSegments.map(s => s.source),
           codec: "h264",
           quality: "original",
+          ...buildStudioOptions(overrideVoice),
         },
       });
       if (result?.preview_path) {
@@ -587,14 +1102,7 @@ export function ClipEditor() {
         verticalCrop: format === "9:16",
         burnCaptions: captionsOn,
         extraOptions: {
-          crop_x: cropX,
-          caption_style: captionStyle,
-          caption_segments: captionSegments,
-          voice_mod: voicePreset,
-          transition,
-          playback_speed: playbackSpeed,
-          track_volumes: trackVolumesPayload(),
-          overlays: compSegments.map(s => s.source),
+          ...buildStudioOptions(),
           codec: exportCodec,
           quality: exportQuality,
         },
@@ -607,13 +1115,40 @@ export function ClipEditor() {
     }
   };
 
+  const handleExportReadyPack = async () => {
+    if (!clip || exportingPack) return;
+    setExportingPack(true);
+    toast.info("Exporting Ready-to-Post Pack (16:9 + 9:16 + peak thumbnail)...");
+    try {
+      const res = await invoke<ExportPackResult>("export_ready_pack", {
+        clipId: clip.id,
+        outputDir: null,
+        presetId: selectedPresetId || null,
+      });
+      setLastExportPack(res);
+      const packDir = res.pack_dir || res.folder_path || "";
+      const captionStr = res.caption || res.caption_text || "";
+      const copyBlob = captionStr || (res.hashtags || []).join(" ");
+      if (copyBlob && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(copyBlob).catch(() => {});
+      }
+      toast.success(`Ready-to-Post Pack saved to ${packDir || "exports folder"} (caption copied)`);
+    } catch (e) {
+      toast.error(`Export Pack failed: ${e}`);
+    } finally {
+      setExportingPack(false);
+    }
+  };
+
   const handleSaveDraft = async () => {
     if (!clipId) return;
     try {
       const composition = JSON.stringify({
         format,
+        verticalLayout,
         cropX,
         captionsOn,
+        editedCaptions,
         trackSubject,
         voicePreset,
         captionStyle,
@@ -621,6 +1156,16 @@ export function ClipEditor() {
         playbackSpeed,
         trimStartOffset,
         trimEndOffset,
+        memeText,
+        memeTextStartS,
+        musicPath,
+        musicVolume,
+        autoDuckMusic,
+        normalizeLufs,
+        watermarkText,
+        watermarkPos,
+        discordFit,
+        selectedPresetId,
         audioTracks: trackVolumesPayload(),
         moments,
         segments: compSegments,
@@ -747,12 +1292,17 @@ export function ClipEditor() {
                       style={{
                         maxHeight: format === "16:9" ? 320 : 400,
                         aspectRatio: format === "16:9" ? "16/9" : "9/16",
-                        objectFit: format === "9:16" ? "cover" : "contain",
+                        objectFit: format === "9:16" && verticalLayout !== "blur_canvas" ? "cover" : "contain",
                         objectPosition: `${Math.round(cropX * 100)}% 50%`,
                         background: "#000",
                         width: format === "9:16" ? 225 : "100%",
                       }}
                     />
+                    {memeText.trim() && viewMode === "original" && (
+                      <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-black/75 border border-yellow-400/70 text-yellow-300 font-black text-sm tracking-wider uppercase shadow-lg">
+                        {memeText}
+                      </div>
+                    )}
                     {activeCaptionText && (
                       <div
                         data-testid="live-caption-overlay"
@@ -777,7 +1327,7 @@ export function ClipEditor() {
                   </div>
                 )}
 
-                {/* Real-Time Playback & Trim Controls */}
+                {/* Real-Time Playback Controls */}
                 <div className="flex items-center justify-between gap-3 flex-wrap text-xs">
                   <div className="flex items-center gap-2">
                     <Button size="sm" variant="outline" className="h-7 text-xs" onClick={togglePlay}>
@@ -786,6 +1336,11 @@ export function ClipEditor() {
                     <span className="text-muted-foreground tabular-nums">
                       {currentTime.toFixed(1)}s / {clipDurationSec.toFixed(1)}s
                     </span>
+                    {format === "9:16" && (
+                      <Badge variant="secondary" className="text-[10px]">
+                        {VERTICAL_LAYOUTS.find(l => l.id === verticalLayout)?.name}
+                      </Badge>
+                    )}
                   </div>
                   <div className="flex items-center gap-1.5">
                     <span className="text-muted-foreground">Speed:</span>
@@ -803,7 +1358,7 @@ export function ClipEditor() {
                   </div>
                 </div>
 
-                {format === "9:16" && (
+                {format === "9:16" && verticalLayout !== "blur_canvas" && (
                   <div className="flex items-center gap-2 text-xs">
                     <span className="text-muted-foreground w-24">Crop Pan:</span>
                     <input
@@ -817,41 +1372,6 @@ export function ClipEditor() {
                     <span className="w-10 text-right tabular-nums">{Math.round(cropX * 100)}%</span>
                   </div>
                 )}
-
-                <div className="grid grid-cols-2 gap-3 text-xs">
-                  <label className="flex items-center gap-2">
-                    <span className="text-muted-foreground w-16">Trim In</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(0.5, clipDurationSec - 1)}
-                      step={0.5}
-                      value={trimStartOffset}
-                      onChange={e => {
-                        const val = Number(e.target.value);
-                        setTrimStartOffset(Math.min(val, Math.max(0, trimEndOffset - 1)));
-                      }}
-                      className="flex-1"
-                    />
-                    <span className="w-10 text-right tabular-nums">{trimStartOffset.toFixed(1)}s</span>
-                  </label>
-                  <label className="flex items-center gap-2">
-                    <span className="text-muted-foreground w-16">Trim Out</span>
-                    <input
-                      type="range"
-                      min={1}
-                      max={clipDurationSec}
-                      step={0.5}
-                      value={trimEndOffset}
-                      onChange={e => {
-                        const val = Number(e.target.value);
-                        setTrimEndOffset(Math.max(val, trimStartOffset + 1));
-                      }}
-                      className="flex-1"
-                    />
-                    <span className="w-10 text-right tabular-nums">{trimEndOffset.toFixed(1)}s</span>
-                  </label>
-                </div>
               </CardContent>
             </Card>
 
@@ -905,19 +1425,44 @@ export function ClipEditor() {
               </CardContent>
             </Card>
 
-            {/* Timeline with Multi-Color Semantic Key Moments */}
+            {/* Timeline with Multi-Color Semantic Key Moments & Trim Handles */}
             <Card>
-              <CardHeader className="py-2"><CardTitle className="text-sm">Timeline</CardTitle></CardHeader>
+              <CardHeader className="py-2 flex flex-row items-center justify-between">
+                <CardTitle className="text-sm">Timeline</CardTitle>
+                {isTrimmed && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => {
+                      setTrimStartOffset(0);
+                      setTrimEndOffset(Math.round(clipDurationSec * 10) / 10);
+                    }}
+                  >
+                    Reset Trim
+                  </Button>
+                )}
+              </CardHeader>
               <CardContent>
-                <div className="space-y-1.5">
+                <div className="space-y-2">
                   {clip && (
                     <div className="flex justify-between text-xs text-muted-foreground">
                       <span>{(clip.start_time_ms / 1000).toFixed(1)}s</span>
-                      <span>{clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(1)}s duration` : ""}</span>
+                      <span>
+                        Kept: {Math.max(0.5, (trimEndOffset > trimStartOffset ? trimEndOffset : clipDurationSec) - trimStartOffset).toFixed(1)}s / {clipDurationSec.toFixed(1)}s
+                      </span>
                       <span>{(clip.end_time_ms / 1000).toFixed(1)}s</span>
                     </div>
                   )}
                   <div className="relative h-8 bg-muted rounded overflow-hidden">
+                    {/* Active kept trim window */}
+                    <div
+                      className="absolute inset-y-0 bg-primary/15 border-x-2 border-primary/70 pointer-events-none"
+                      style={{
+                        left: `${Math.min(100, Math.max(0, (trimStartOffset / clipDurationSec) * 100))}%`,
+                        right: `${Math.min(100, Math.max(0, 100 - ((trimEndOffset > trimStartOffset ? trimEndOffset : clipDurationSec) / clipDurationSec) * 100))}%`,
+                      }}
+                    />
                     {moments.map((m, i) => {
                       const clipDur = clip ? Math.max(1, clip.end_time_ms - clip.start_time_ms) : 1;
                       const pos = clip ? ((m.timestamp_ms - clip.start_time_ms) / clipDur) * 100 : 0;
@@ -938,6 +1483,67 @@ export function ClipEditor() {
                       );
                     })}
                   </div>
+
+                  {/* Start/End Trim Controls */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="text-muted-foreground shrink-0">Trim Start</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={Math.max(0.5, clipDurationSec - 1)}
+                        step={0.5}
+                        value={trimStartOffset}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTrimStartOffset(Math.min(val, Math.max(0, trimEndOffset - 1)));
+                        }}
+                        className="flex-1"
+                      />
+                      <input
+                        type="number"
+                        aria-label="Trim Start (s)"
+                        min={0}
+                        max={Math.max(0, trimEndOffset - 0.5)}
+                        step={0.5}
+                        value={trimStartOffset}
+                        onChange={e => {
+                          const val = Math.max(0, Number(e.target.value) || 0);
+                          setTrimStartOffset(Math.min(val, Math.max(0, trimEndOffset - 0.5)));
+                        }}
+                        className="w-16 text-xs bg-muted border border-border rounded px-1.5 py-0.5 text-right tabular-nums"
+                      />
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-muted-foreground shrink-0">Trim End</span>
+                      <input
+                        type="range"
+                        min={1}
+                        max={clipDurationSec}
+                        step={0.5}
+                        value={trimEndOffset}
+                        onChange={e => {
+                          const val = Number(e.target.value);
+                          setTrimEndOffset(Math.max(val, trimStartOffset + 1));
+                        }}
+                        className="flex-1"
+                      />
+                      <input
+                        type="number"
+                        aria-label="Trim End (s)"
+                        min={Math.min(clipDurationSec, trimStartOffset + 0.5)}
+                        max={clipDurationSec}
+                        step={0.5}
+                        value={trimEndOffset}
+                        onChange={e => {
+                          const val = Math.min(clipDurationSec, Number(e.target.value) || clipDurationSec);
+                          setTrimEndOffset(Math.max(val, trimStartOffset + 0.5));
+                        }}
+                        className="w-16 text-xs bg-muted border border-border rounded px-1.5 py-0.5 text-right tabular-nums"
+                      />
+                    </div>
+                  </div>
+
                   {moments.length === 0 ? (
                     <p className="text-xs text-muted-foreground">No key moments detected for this clip.</p>
                   ) : (
@@ -962,6 +1568,26 @@ export function ClipEditor() {
 
               <TabsContent value="effects" className="space-y-3 mt-3">
                 <div>
+                  <label className="text-xs font-medium">9:16 Vertical Layout</label>
+                  <select
+                    aria-label="Vertical Layout"
+                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                    value={verticalLayout}
+                    onChange={e => {
+                      const next = e.target.value;
+                      if (isVerticalLayout(next)) {
+                        setVerticalLayout(next);
+                        if (next !== "center") setFormat("9:16");
+                      }
+                    }}
+                  >
+                    {VERTICAL_LAYOUTS.map(l => (
+                      <option key={l.id} value={l.id}>{l.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
                   <label className="text-xs font-medium">Voice Mod</label>
                   <select
                     aria-label="Voice Mod"
@@ -983,23 +1609,91 @@ export function ClipEditor() {
                     </Button>
                   )}
                 </div>
-                <div>
+
+                <div className="space-y-1.5">
                   <label className="text-xs font-medium">Captions</label>
                   <div className="flex items-center justify-between mt-1">
                     <span className="text-xs text-muted-foreground">Burn-in captions</span>
                     <Switch checked={captionsOn} onCheckedChange={setCaptionsOn} />
                   </div>
                   {captionsOn && (
-                    <select
-                      aria-label="Caption Style"
-                      className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                      value={captionStyle}
-                      onChange={e => setCaptionStyle(e.target.value)}
-                    >
-                      {CAPTION_STYLES.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                    </select>
+                    <>
+                      <select
+                        aria-label="Caption Style"
+                        className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                        value={captionStyle}
+                        onChange={e => setCaptionStyle(e.target.value)}
+                      >
+                        {CAPTION_STYLES.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                      </select>
+
+                      {/* Click-to-Fix Inline Captions Editor */}
+                      <div className="rounded-md bg-muted/40 border border-border/60 p-2 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium">
+                            Click-to-Fix Captions ({editedCaptions.length})
+                          </span>
+                          <div className="flex gap-1">
+                            {captionsModified && (
+                              <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={resetCaptions}>
+                                Reset
+                              </Button>
+                            )}
+                            <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={addManualCaption}>
+                              + Line
+                            </Button>
+                          </div>
+                        </div>
+                        {editedCaptions.length === 0 ? (
+                          <p className="text-[11px] text-muted-foreground">
+                            No Whisper transcript segments detected. Click &quot;+ Line&quot; to add manual captions.
+                          </p>
+                        ) : (
+                          <div className="space-y-1 max-h-36 overflow-y-auto pr-0.5">
+                            {editedCaptions.map((seg, idx) => {
+                              const relStart = clip ? Math.max(0, seg.start - clip.start_time_ms / 1000) : seg.start;
+                              return (
+                                <div key={`${idx}-${seg.start}`} className="flex items-center gap-1">
+                                  <button
+                                    type="button"
+                                    className="text-[10px] font-mono text-muted-foreground hover:text-foreground shrink-0 px-1 py-0.5 rounded bg-background/70 border border-border/50"
+                                    title="Seek video to caption"
+                                    onClick={() => {
+                                      if (videoRef.current) {
+                                        videoRef.current.currentTime = hasExtractedClip ? relStart : seg.start;
+                                      }
+                                    }}
+                                  >
+                                    {relStart.toFixed(1)}s
+                                  </button>
+                                  <input
+                                    type="text"
+                                    aria-label={`Caption segment ${idx + 1}`}
+                                    className="flex-1 min-w-0 text-[11px] bg-background border border-border rounded px-1.5 py-0.5"
+                                    value={seg.text}
+                                    onChange={e => updateCaptionText(idx, e.target.value)}
+                                  />
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                        {editedCaptions.length > 0 && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            className="w-full h-6 text-[11px]"
+                            disabled={renderingPreview || !clip}
+                            onClick={() => handleRenderPreview()}
+                          >
+                            {renderingPreview ? "Re-rendering..." : "Re-render Captions"}
+                          </Button>
+                        )}
+                      </div>
+                    </>
                   )}
                 </div>
+
                 <div>
                   <label className="text-xs font-medium">Transitions</label>
                   <select
@@ -1027,7 +1721,92 @@ export function ClipEditor() {
               </TabsContent>
 
               <TabsContent value="audio" className="space-y-3 mt-3">
-                <AudioBrowser onAdd={addToComposition} />
+                <AudioBrowser
+                  onAdd={addToComposition}
+                  localSfx={nativeAssets?.local_sfx ?? []}
+                  sfxDir={nativeAssets?.sfx_dir ?? ""}
+                />
+
+                <Separator />
+
+                {/* Background Music Auto-Ducking & -14 LUFS Mastering */}
+                <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium">Background Music &amp; Mastering</span>
+                    {nativeAssets?.music_dir && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-5 px-1.5 text-[10px]"
+                        onClick={() => invoke("shell_open", { path: nativeAssets.music_dir }).catch(() => {})}
+                      >
+                        Music Folder
+                      </Button>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <select
+                      aria-label="Background Music Track"
+                      className="w-full text-xs bg-background border border-border rounded px-2 py-1"
+                      value={musicPath}
+                      onChange={e => setMusicPath(e.target.value)}
+                    >
+                      <option value="">No background music</option>
+                      {(nativeAssets?.local_music ?? []).map(m => (
+                        <option key={m.path} value={m.path}>{m.name}</option>
+                      ))}
+                      {musicPath && !(nativeAssets?.local_music ?? []).some(m => m.path === musicPath) && (
+                        <option value={musicPath}>{musicPath.split(/[/\\]/).pop() || "Custom Music"}</option>
+                      )}
+                    </select>
+                    <div className="flex gap-1">
+                      <Button variant="outline" size="sm" className="flex-1 text-xs h-7" onClick={pickBackgroundMusic}>
+                        Browse Music...
+                      </Button>
+                      {musicPath && (
+                        <Button variant="ghost" size="sm" className="text-xs h-7 px-2" onClick={() => setMusicPath("")}>
+                          Clear
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="text-muted-foreground">Music Volume</span>
+                      <span className="tabular-nums">{Math.round(musicVolume * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Music Level (%)"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={Math.round(musicVolume * 100)}
+                      onChange={e => setMusicVolume(Number(e.target.value) / 100)}
+                      className="w-full"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[11px] text-muted-foreground">Auto-Duck Music (-12 dB on speech)</span>
+                    <Switch
+                      aria-label="Auto-Duck Music"
+                      checked={autoDuckMusic}
+                      onCheckedChange={setAutoDuckMusic}
+                    />
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">Normalize to -14 LUFS</span>
+                    <Switch
+                      aria-label="Normalize -14 LUFS"
+                      checked={normalizeLufs}
+                      onCheckedChange={setNormalizeLufs}
+                    />
+                  </div>
+                </div>
+
                 {compSegments.length > 0 && (
                   <div className="space-y-1.5 pt-2 border-t border-border">
                     <div className="flex items-center justify-between">
@@ -1038,7 +1817,7 @@ export function ClipEditor() {
                     </div>
                     {compSegments.map(seg => (
                       <div key={seg.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1 text-[11px]">
-                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : seg.id)}</span>
+                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : ("content" in seg.source ? seg.source.content : seg.id))}</span>
                         <Button variant="ghost" size="sm" className="h-5 px-1 text-[11px]" onClick={() => setCompSegments(prev => prev.filter(x => x.id !== seg.id))}>Remove</Button>
                       </div>
                     ))}
@@ -1047,7 +1826,14 @@ export function ClipEditor() {
               </TabsContent>
 
               <TabsContent value="gifs" className="space-y-3 mt-3">
-                <GiphyBrowser onAdd={addToComposition} />
+                <GiphyBrowser
+                  onAdd={addToComposition}
+                  nativeAssets={nativeAssets}
+                  memeText={memeText}
+                  memeTextStartS={memeTextStartS}
+                  onMemeTextChange={setMemeText}
+                  onMemeTextStartChange={setMemeTextStartS}
+                />
                 {compSegments.length > 0 && (
                   <div className="space-y-1.5 pt-2 border-t border-border">
                     <div className="flex items-center justify-between">
@@ -1058,7 +1844,7 @@ export function ClipEditor() {
                     </div>
                     {compSegments.map(seg => (
                       <div key={seg.id} className="flex items-center justify-between bg-muted/50 rounded px-2 py-1 text-[11px]">
-                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : seg.id)}</span>
+                        <span className="truncate">{seg.source.type}: {"name" in seg.source ? seg.source.name : ("giphy_id" in seg.source ? seg.source.giphy_id : ("content" in seg.source ? seg.source.content : seg.id))}</span>
                         <Button variant="ghost" size="sm" className="h-5 px-1 text-[11px]" onClick={() => setCompSegments(prev => prev.filter(x => x.id !== seg.id))}>Remove</Button>
                       </div>
                     ))}
@@ -1067,6 +1853,57 @@ export function ClipEditor() {
               </TabsContent>
 
               <TabsContent value="export" className="space-y-3 mt-3">
+                {/* Creator Brand Kit Preset */}
+                <div>
+                  <label className="text-xs font-medium">Apply Brand Preset</label>
+                  <select
+                    aria-label="Brand Preset"
+                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                    value={selectedPresetId}
+                    onChange={e => applyBrandPreset(e.target.value)}
+                  >
+                    <option value="">Custom Settings</option>
+                    {brandPresets.map(p => (
+                      <option key={p.id} value={p.id}>{p.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Watermark Text & Position */}
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium">Creator Watermark</label>
+                  <input
+                    type="text"
+                    aria-label="Watermark Text"
+                    className="w-full text-xs bg-muted border border-border rounded px-2 py-1.5"
+                    placeholder="@YourHandle"
+                    value={watermarkText}
+                    onChange={e => setWatermarkText(e.target.value)}
+                  />
+                  <select
+                    aria-label="Watermark Position"
+                    className="w-full text-xs bg-muted border border-border rounded px-2 py-1"
+                    value={watermarkPos}
+                    onChange={e => setWatermarkPos(e.target.value)}
+                  >
+                    {WATERMARK_POSITIONS.map(pos => (
+                      <option key={pos.id} value={pos.id}>{pos.name}</option>
+                    ))}
+                  </select>
+                </div>
+
+                {/* Discord Auto-Fit Toggle */}
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-muted-foreground">Fit for Discord (&lt; 9.5 MB)</span>
+                  <Switch
+                    aria-label="Discord Auto-Fit"
+                    checked={discordFit}
+                    onCheckedChange={setDiscordFit}
+                  />
+                </div>
+
+                <Separator />
+
                 <div>
                   <label className="text-xs font-medium">Format</label>
                   <select
@@ -1102,6 +1939,59 @@ export function ClipEditor() {
                       toast.info(`Format set for ${p}`);
                     }}>{p}</Badge>
                   ))}
+                </div>
+
+                <Separator />
+
+                {/* Ready-to-Post Native Export Pack (Zero-Key) */}
+                <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
+                  <div className="text-xs font-medium">Ready-to-Post Pack (Zero-Key)</div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Exports 16:9 + 9:16 MP4 + peak-frame thumbnail .jpg and copies caption &amp; hashtags.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="w-full text-xs"
+                    disabled={exportingPack || !clip}
+                    onClick={handleExportReadyPack}
+                  >
+                    {exportingPack ? "Packaging..." : "Export Ready-to-Post Pack"}
+                  </Button>
+                  {lastExportPack && (
+                    <div className="space-y-1 pt-1 text-[11px]">
+                      <p
+                        className="font-mono text-[10px] text-muted-foreground truncate"
+                        title={lastExportPack.pack_dir || lastExportPack.folder_path || ""}
+                      >
+                        {lastExportPack.pack_dir || lastExportPack.folder_path || "Pack exported"}
+                      </p>
+                      <div className="flex gap-1">
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="flex-1 h-6 text-[11px]"
+                          onClick={() => {
+                            const dir = lastExportPack.pack_dir || lastExportPack.folder_path;
+                            if (dir) invoke("shell_open", { path: dir }).catch(() => {});
+                          }}
+                        >
+                          Open Folder
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="flex-1 h-6 text-[11px]"
+                          onClick={() => {
+                            const txt = lastExportPack.caption || [lastExportPack.caption_text, (lastExportPack.hashtags || []).join(" ")].filter(Boolean).join("\n\n");
+                            navigator.clipboard?.writeText(txt).then(() => toast.success("Copied caption & hashtags")).catch(() => {});
+                          }}
+                        >
+                          Copy Caption
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </TabsContent>
             </Tabs>

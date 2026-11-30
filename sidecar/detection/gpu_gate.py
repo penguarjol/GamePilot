@@ -19,6 +19,7 @@ from typing import Callable, Iterator, Optional
 _COND = threading.Condition()
 _ACTIVE_JOBS = 0
 _GPU_BUSY = False
+_ENCODE_BUSY = False
 _LAST_GPU_OWNER: Optional[str] = None  # "whisper" | "ollama" | None
 _CONSECUTIVE_GRANTS = 0
 _MAX_CONSECUTIVE_WAVE = 8
@@ -39,7 +40,7 @@ def exit_detection_job(ollama_url: Optional[str] = None) -> int:
     with _COND:
         _ACTIVE_JOBS = max(0, _ACTIVE_JOBS - 1)
         if _ACTIVE_JOBS == 0:
-            while _GPU_BUSY:
+            while _GPU_BUSY or _ENCODE_BUSY:
                 _COND.wait(timeout=0.25)
             # Re-check after waiting in case a new job entered while GPU was busy
             if _ACTIVE_JOBS == 0:
@@ -64,7 +65,7 @@ def exit_detection_job(ollama_url: Optional[str] = None) -> int:
 
 
 def _can_acquire_locked(owner: str) -> bool:
-    if _GPU_BUSY:
+    if _GPU_BUSY or _ENCODE_BUSY:
         return False
     if _LAST_GPU_OWNER is None or _LAST_GPU_OWNER == owner:
         return True
@@ -133,4 +134,36 @@ def acquire_gpu_stage(
     finally:
         with _COND:
             _GPU_BUSY = False
+            _COND.notify_all()
+
+
+@contextmanager
+def acquire_encode_slot(
+    cancel_event: Optional[threading.Event] = None,
+    wait_cb: Optional[Callable[[str], None]] = None,
+) -> Iterator[None]:
+    """Ensure at most 1 concurrent FFmpeg NVENC render runs globally and never collides
+    with active Whisper/Ollama GPU inference VRAM."""
+    global _ENCODE_BUSY
+
+    notified_wait = False
+    with _COND:
+        while True:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Cancelled by user")
+            if not _GPU_BUSY and not _ENCODE_BUSY:
+                _ENCODE_BUSY = True
+                break
+            if not notified_wait and wait_cb:
+                wait_cb("Waiting for GPU encode slot...")
+                notified_wait = True
+            _COND.wait(timeout=0.25)
+
+    try:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled by user")
+        yield
+    finally:
+        with _COND:
+            _ENCODE_BUSY = False
             _COND.notify_all()

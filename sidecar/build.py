@@ -67,6 +67,7 @@ def build():
         "detection.checkpoints",
         "detection.clustering",
         "detection.cuda_runtime",
+        "detection.game_skills",
         "detection.gpu_gate",
         "detection.llm_scorer",
         "detection.scene",
@@ -77,6 +78,7 @@ def build():
         "processing",
         "processing.clip",
         "processing.effects",
+        "processing.native_assets",
         "processing.recipes",
         "processing.compilation",
     ]

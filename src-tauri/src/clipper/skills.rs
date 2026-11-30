@@ -187,3 +187,317 @@ pub fn delete_skill(app_data_dir: &Path, id: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+// ── Per-Game Auto-Generated Skills (Layer 1) ─────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GameSkillInfo {
+    pub game_id: String,
+    pub game_name: String,
+    pub genre: String,
+    pub version: u32,
+    pub path: String,
+    pub content: String,
+    pub history_count: usize,
+    pub feedback_since_evolution: usize,
+    pub updated_at: String,
+}
+
+pub fn game_skills_dir(app_data_dir: &Path) -> PathBuf {
+    skills_dir(app_data_dir).join("games")
+}
+
+pub fn game_skills_history_dir(app_data_dir: &Path) -> PathBuf {
+    game_skills_dir(app_data_dir).join("history")
+}
+
+pub fn sanitize_game_id(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    let trimmed = cleaned.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "generic".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn parse_frontmatter_field(md: &str, key: &str) -> Option<String> {
+    let mut lines = md.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let prefix = format!("{}:", key);
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix(&prefix) {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+pub fn extract_game_skill_version(md: &str) -> u32 {
+    parse_frontmatter_field(md, "version")
+        .and_then(|v| v.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1)
+}
+
+fn history_files_for_game(app_data_dir: &Path, safe_id: &str) -> Vec<(u32, u64, PathBuf)> {
+    let hist_dir = game_skills_history_dir(app_data_dir);
+    let Ok(entries) = std::fs::read_dir(&hist_dir) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}_v", safe_id);
+    let mut found: Vec<(u32, u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("md")) != Some(true) {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(rest) = stem.strip_prefix(&prefix) else {
+            continue;
+        };
+        // rest may be "1" or "1_1730000000"
+        let ver_part = rest.split('_').next().unwrap_or("0");
+        let ver = ver_part.parse::<u32>().unwrap_or(0);
+        let mtime = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        found.push((ver, mtime, p));
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    found
+}
+
+fn build_game_skill_info(app_data_dir: &Path, safe_id: &str, path: &Path, content: String) -> GameSkillInfo {
+    let version = extract_game_skill_version(&content);
+    let game_name = parse_frontmatter_field(&content, "game_name")
+        .unwrap_or_else(|| extract_heading(&content, safe_id));
+    let genre = parse_frontmatter_field(&content, "genre").unwrap_or_else(|| "gaming".to_string());
+    let updated_at = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .map(|t| {
+            let dt: chrono::DateTime<chrono::Utc> = t.into();
+            dt.to_rfc3339()
+        })
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let history_count = history_files_for_game(app_data_dir, safe_id).len();
+
+    GameSkillInfo {
+        game_id: safe_id.to_string(),
+        game_name,
+        genre,
+        version,
+        path: path.to_string_lossy().to_string(),
+        content,
+        history_count,
+        feedback_since_evolution: 0,
+        updated_at,
+    }
+}
+
+pub fn list_game_skills(app_data_dir: &Path) -> Vec<GameSkillInfo> {
+    let dir = game_skills_dir(app_data_dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("md")) != Some(true) {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(content) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        out.push(build_game_skill_info(app_data_dir, stem, &p, content));
+    }
+    out.sort_by(|a, b| a.game_name.to_lowercase().cmp(&b.game_name.to_lowercase()));
+    out
+}
+
+pub fn load_game_skill(app_data_dir: &Path, game_id: &str) -> Option<GameSkillInfo> {
+    let safe_id = sanitize_game_id(game_id);
+    let path = game_skills_dir(app_data_dir).join(format!("{}.md", safe_id));
+    let content = std::fs::read_to_string(&path).ok()?;
+    Some(build_game_skill_info(app_data_dir, &safe_id, &path, content))
+}
+
+pub fn save_game_skill(
+    app_data_dir: &Path,
+    game_id: &str,
+    content: &str,
+) -> Result<GameSkillInfo, String> {
+    let safe_id = sanitize_game_id(game_id);
+    let dir = game_skills_dir(app_data_dir);
+    let hist_dir = game_skills_history_dir(app_data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create game skills dir: {}", e))?;
+    std::fs::create_dir_all(&hist_dir).map_err(|e| format!("Failed to create history dir: {}", e))?;
+
+    let path = dir.join(format!("{}.md", safe_id));
+    if path.exists() {
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            if existing != content {
+                let old_ver = extract_game_skill_version(&existing);
+                let mut archive_path = hist_dir.join(format!("{}_v{}.md", safe_id, old_ver));
+                if archive_path.exists() {
+                    let ts = chrono::Utc::now().timestamp_millis();
+                    archive_path = hist_dir.join(format!("{}_v{}_{}.md", safe_id, old_ver, ts));
+                }
+                std::fs::write(&archive_path, existing)
+                    .map_err(|e| format!("Failed to archive previous skill version: {}", e))?;
+            }
+        }
+    }
+
+    std::fs::write(&path, content).map_err(|e| format!("Failed to save game skill: {}", e))?;
+    load_game_skill(app_data_dir, &safe_id)
+        .ok_or_else(|| "Failed to reload saved game skill".to_string())
+}
+
+pub fn revert_game_skill(app_data_dir: &Path, game_id: &str) -> Result<GameSkillInfo, String> {
+    let safe_id = sanitize_game_id(game_id);
+    let mut history = history_files_for_game(app_data_dir, &safe_id);
+    let Some((_, _, latest_hist)) = history.pop() else {
+        return Err(format!("No previous revision found in history for '{}'.", safe_id));
+    };
+    let restored_content = std::fs::read_to_string(&latest_hist)
+        .map_err(|e| format!("Failed to read history file: {}", e))?;
+
+    let dir = game_skills_dir(app_data_dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create game skills dir: {}", e))?;
+    let path = dir.join(format!("{}.md", safe_id));
+    std::fs::write(&path, &restored_content)
+        .map_err(|e| format!("Failed to write reverted game skill: {}", e))?;
+    let _ = std::fs::remove_file(&latest_hist);
+
+    load_game_skill(app_data_dir, &safe_id)
+        .ok_or_else(|| "Failed to reload reverted game skill".to_string())
+}
+
+/// Insert or replace the `## Live Viral Pulse` section inside a Game Skill Markdown document.
+pub fn inject_viral_pulse_into_skill(
+    md: &str,
+    benchmark: &crate::clipper::viral::ViralBenchmark,
+) -> String {
+    let hooks_md = if benchmark.top_hooks.is_empty() {
+        "- Strong 2-second opening hook".to_string()
+    } else {
+        benchmark
+            .top_hooks
+            .iter()
+            .take(5)
+            .map(|h| format!("- {}", h))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let topics_md = benchmark.trending_topics.join(", ");
+    let hashtags_md = benchmark.hashtags.join(" ");
+
+    let section = format!(
+        "## Live Viral Pulse\n\
+         - Source: `{source}` ({samples} samples, synced {synced})\n\
+         - Median Winning Clip Duration: **{dur:.1}s**\n\
+         - Trending Topics: {topics}\n\
+         - Top Hashtags: {tags}\n\
+         - Breakout Hooks:\n{hooks}\n",
+        source = benchmark.source,
+        samples = benchmark.sample_count,
+        synced = benchmark.fetched_at,
+        dur = benchmark.median_duration_s,
+        topics = topics_md,
+        tags = hashtags_md,
+        hooks = hooks_md,
+    );
+
+    let marker = "## Live Viral Pulse";
+    if let Some(start_idx) = md.find(marker) {
+        let after = &md[start_idx + marker.len()..];
+        let next_heading_offset = after.find("\n## ").map(|i| start_idx + marker.len() + i + 1);
+        match next_heading_offset {
+            Some(end_idx) => format!("{}{}\n{}", &md[..start_idx], section.trim_end(), &md[end_idx..]),
+            None => format!("{}{}", &md[..start_idx], section),
+        }
+    } else if md.ends_with('\n') {
+        format!("{}\n{}", md, section)
+    } else {
+        format!("{}\n\n{}", md, section)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_archives_and_reverts_game_skill_versions() {
+        let tmp = std::env::temp_dir().join(format!("gp_skills_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let v1 = "---\ngame_id: league\ngame_name: League of Legends\ngenre: moba\nversion: 1\n---\n# League Skill v1\n";
+        let v2 = "---\ngame_id: league\ngame_name: League of Legends\ngenre: moba\nversion: 2\n---\n# League Skill v2\n";
+
+        let saved1 = save_game_skill(&tmp, "league", v1).unwrap();
+        assert_eq!(saved1.version, 1);
+        assert_eq!(saved1.history_count, 0);
+        assert_eq!(saved1.game_name, "League of Legends");
+        assert_eq!(saved1.genre, "moba");
+
+        let saved2 = save_game_skill(&tmp, "league", v2).unwrap();
+        assert_eq!(saved2.version, 2);
+        assert_eq!(saved2.history_count, 1);
+
+        let all = list_game_skills(&tmp);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].version, 2);
+
+        let reverted = revert_game_skill(&tmp, "league").unwrap();
+        assert_eq!(reverted.version, 1);
+        assert_eq!(reverted.history_count, 0);
+        assert!(reverted.content.contains("League Skill v1"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn injects_and_replaces_viral_pulse_section() {
+        let base = "---\ngame_id: pubg\nversion: 1\n---\n# PUBG\n\n## Rules\n- Focus on clutches\n";
+        let bm1 = crate::clipper::viral::builtin_viral_benchmark("pubg");
+        let with_pulse = inject_viral_pulse_into_skill(base, &bm1);
+        assert!(with_pulse.contains("## Live Viral Pulse"));
+        assert!(with_pulse.contains("24.0s"));
+
+        let mut bm2 = bm1;
+        bm2.median_duration_s = 19.5;
+        let replaced = inject_viral_pulse_into_skill(&with_pulse, &bm2);
+        assert_eq!(replaced.matches("## Live Viral Pulse").count(), 1);
+        assert!(replaced.contains("19.5s"));
+    }
+}

@@ -69,6 +69,191 @@ fn read_bool_pref(db: &Database, key: &str, default_val: bool) -> bool {
         .unwrap_or(default_val)
 }
 
+fn read_string_pref(db: &Database, key: &str, default_val: &str) -> String {
+    db.conn()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT value FROM user_preferences WHERE key = ?1",
+                rusqlite::params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .unwrap_or_else(|| default_val.to_string())
+}
+
+fn recommended_workers_for_vram(vram_mb: u64) -> usize {
+    if vram_mb <= 12_500 {
+        1
+    } else {
+        2
+    }
+}
+
+fn default_parallel_workers(db: &Database) -> usize {
+    if let Ok(conn) = db.conn() {
+        if let Ok(saved) = conn.query_row(
+            "SELECT value FROM user_preferences WHERE key = 'parallel_workers'",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            if let Ok(n) = saved.trim().parse::<usize>() {
+                return n.clamp(1, 4);
+            }
+        }
+        if let Ok(vram) = conn.query_row(
+            "SELECT gpu_vram_mb FROM devices WHERE gpu_vram_mb IS NOT NULL ORDER BY updated_at DESC LIMIT 1",
+            [],
+            |row| row.get::<_, i64>(0),
+        ) {
+            if vram > 0 {
+                return recommended_workers_for_vram(vram as u64);
+            }
+        }
+    }
+    1
+}
+
+fn is_job_cancelled(db: &Database, job_id: &str) -> bool {
+    let in_mem = cancelled_detect_jobs()
+        .lock()
+        .ok()
+        .is_some_and(|map| map.contains_key(job_id));
+    if in_mem {
+        return true;
+    }
+    db.conn()
+        .ok()
+        .and_then(|conn| {
+            conn.query_row(
+                "SELECT status FROM processing_jobs WHERE id = ?1",
+                rusqlite::params![job_id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        })
+        .is_some_and(|st| st == "failed")
+}
+
+fn ensure_native_asset_dirs(app_data_dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    let stickers = app_data_dir.join("stickers");
+    let sfx = app_data_dir.join("sfx");
+    let music = app_data_dir.join("music");
+    let _ = std::fs::create_dir_all(&stickers);
+    let _ = std::fs::create_dir_all(&sfx);
+    let _ = std::fs::create_dir_all(&music);
+    (stickers, sfx, music)
+}
+
+fn load_active_brand_preset(db: &Database) -> Option<serde_json::Value> {
+    let preferred_id = read_string_pref(db, "active_brand_preset", "");
+    let conn = db.conn().ok()?;
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<serde_json::Value> {
+        Ok(serde_json::json!({
+            "id": row.get::<_, String>(0)?,
+            "name": row.get::<_, String>(1)?,
+            "watermark_text": row.get::<_, String>(2)?,
+            "watermark_pos": row.get::<_, String>(3)?,
+            "caption_style": row.get::<_, String>(4)?,
+            "vertical_layout": row.get::<_, String>(5)?,
+            "normalize_lufs": row.get::<_, i64>(6)? != 0,
+            "auto_duck_music": row.get::<_, i64>(7)? != 0,
+            "discord_fit": row.get::<_, i64>(8)? != 0,
+            "updated_at": row.get::<_, Option<String>>(9)?,
+        }))
+    };
+
+    if !preferred_id.trim().is_empty() {
+        if let Ok(v) = conn.query_row(
+            "SELECT id, name, watermark_text, watermark_pos, caption_style, vertical_layout, normalize_lufs, auto_duck_music, discord_fit, updated_at \
+             FROM brand_presets WHERE id = ?1",
+            rusqlite::params![preferred_id.trim()],
+            map_row,
+        ) {
+            return Some(v);
+        }
+    }
+    conn.query_row(
+        "SELECT id, name, watermark_text, watermark_pos, caption_style, vertical_layout, normalize_lufs, auto_duck_music, discord_fit, updated_at \
+         FROM brand_presets ORDER BY updated_at DESC LIMIT 1",
+        [],
+        map_row,
+    )
+    .ok()
+}
+
+fn probe_video_duration_ms(video_path: &str) -> i64 {
+    let mut cmd = std::process::Command::new("ffprobe");
+    cmd.args([
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        video_path,
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    if let Ok(out) = cmd.output() {
+        if out.status.success() {
+            if let Ok(secs) = String::from_utf8_lossy(&out.stdout).trim().parse::<f64>() {
+                if secs > 0.5 && secs < 43_200.0 {
+                    return (secs * 1000.0).round() as i64;
+                }
+            }
+        }
+    }
+    600_000
+}
+
+fn default_game_skill_template(game_id: &str) -> String {
+    let safe = clipper::skills::sanitize_game_id(game_id);
+    let title: String = safe
+        .split(['-', '_'])
+        .filter(|s| !s.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    format!(
+        "---\n\
+         game_id: {safe}\n\
+         game_name: {title}\n\
+         genre: gaming\n\
+         version: 1\n\
+         audio_threshold_db: -18.0\n\
+         audio_min_gap_s: 5.0\n\
+         max_raw_peaks_per_10m: 18\n\
+         audio_weight: 0.25\n\
+         motion_weight: 0.30\n\
+         scene_weight: 0.15\n\
+         reaction_weight: 0.30\n\
+         clip_pre_pad_s: 6.0\n\
+         clip_post_pad_s: 4.0\n\
+         max_clips_per_30m: 12\n\
+         kill_keywords: [\"kill\", \"clutch\", \"ace\", \"wipe\", \"outplay\", \"win\"]\n\
+         fail_keywords: [\"dead\", \"rip\", \"threw\", \"sold\", \"cooked\", \"unlucky\"]\n\
+         hype_keywords: [\"no way\", \"insane\", \"clipped\", \"let's go\", \"holy\"]\n\
+         ---\n\
+         # {title} Clip Skill\n\n\
+         ## Highlight Rubric\n\
+         - Prioritize converging gameplay action, visual bursts, telemetry events, and genuine voice reactions.\n\
+         - Separate complete standalone plays from short montage/compilation moments.\n",
+        safe = safe,
+        title = if title.is_empty() { "Gaming".to_string() } else { title },
+    )
+}
+
 fn cleanup_stale_processing_jobs(db: &Database) -> usize {
     if let Ok(conn) = db.conn() {
         return conn
@@ -174,7 +359,7 @@ fn reload_file_watcher(app_handle: tauri::AppHandle) {
         let vp = event.path.clone();
         let gid = event.game_id.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = execute_video_processing(h, vp, gid, None).await;
+            let _ = execute_video_processing(h, vp, gid, None, None).await;
         });
     }) {
         Ok(new_watcher) => {
@@ -2234,7 +2419,38 @@ fn submit_clip_feedback(
 ) -> Result<(), String> {
     let feedback: clipper::teaching::ClipFeedback =
         serde_json::from_str(&feedback_json).map_err(|e| e.to_string())?;
-    clipper::teaching::store_feedback(&state.db, &feedback)
+    clipper::teaching::store_feedback(&state.db, &feedback)?;
+
+    // Auto-evolve Game Skill every 5 new feedback items for that game when enabled
+    if read_bool_pref(&state.db, "auto_evolve_skills", true) {
+        if let Ok(clip) = clipper::clips::get_clip(&state.db, &feedback.clip_id) {
+            if let Some(gid) = clip.game_id.filter(|s| !s.trim().is_empty()) {
+                let app_data_dir = state
+                    .app_handle
+                    .path()
+                    .app_data_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."));
+                let since = clipper::skills::load_game_skill(&app_data_dir, &gid)
+                    .map(|sk| sk.updated_at);
+                let new_fb = clipper::teaching::count_feedback_since(
+                    &state.db,
+                    &gid,
+                    since.as_deref(),
+                );
+                if new_fb >= 5 {
+                    let h = state.app_handle.clone();
+                    let gid_clone = gid.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Err(e) = evolve_game_skill_internal(h, gid_clone.clone()).await {
+                            log::warn!("Auto-evolve skill skipped for {}: {}", gid_clone, e);
+                        }
+                    });
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -2267,7 +2483,7 @@ async fn process_video_file(
     skill_id: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    execute_video_processing(state.app_handle.clone(), video_path, game_id, skill_id).await
+    execute_video_processing(state.app_handle.clone(), video_path, game_id, skill_id, None).await
 }
 
 async fn execute_video_processing(
@@ -2275,9 +2491,17 @@ async fn execute_video_processing(
     video_path: String,
     game_id: Option<String>,
     skill_id: Option<String>,
+    existing_job_id: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let state = app_handle.state::<AppState>();
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing is starting up. Try again in a moment, or check Settings if the issue persists.")?;
+
+    if let Some(ref jid) = existing_job_id {
+        if is_job_cancelled(&state.db, jid) {
+            mark_job_cancelled_in_db(&state.db, jid);
+            return Err("Cancelled by user".to_string());
+        }
+    }
 
     // Prevent duplicate concurrent jobs for the exact same video file
     {
@@ -2292,25 +2516,24 @@ async fn execute_video_processing(
         .filter(|g| !g.trim().is_empty())
         .or_else(|| clipper::clips::infer_game_from_path(&video_path));
 
-    let (ollama_url, preferred_skill) = {
-        let conn = state.db.conn()?;
-        let url = conn.query_row(
-            "SELECT value FROM user_preferences WHERE key = 'ollama_url'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "http://localhost:11434".to_string());
-        let saved_skill = conn.query_row(
-            "SELECT value FROM user_preferences WHERE key = 'active_skill'",
-            [],
-            |row| row.get::<_, String>(0),
-        )
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-        (url, saved_skill)
+    let ollama_url = {
+        let v = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+        if v.trim().is_empty() { "http://localhost:11434".to_string() } else { v }
     };
+    let preferred_skill = {
+        let v = read_string_pref(&state.db, "active_skill", "");
+        if v.trim().is_empty() { None } else { Some(v) }
+    };
+    let vision_model = {
+        let v = read_string_pref(&state.db, "vision_model", "");
+        if v.trim().is_empty() { None } else { Some(v) }
+    };
+    let giphy_api_key = {
+        let v = read_string_pref(&state.db, "giphy_api_key", "");
+        if v.trim().is_empty() { None } else { Some(v) }
+    };
+    let auto_stickers_sfx = read_bool_pref(&state.db, "auto_stickers_sfx", true);
+    let brand_preset = load_active_brand_preset(&state.db);
 
     let app_data_dir = app_handle
         .path()
@@ -2327,15 +2550,40 @@ async fn execute_video_processing(
         .or(preferred_skill);
     let loaded_skill = clipper::skills::load_skill(&app_data_dir, chosen_skill_id.as_deref());
 
-    let job_id = uuid::Uuid::new_v4().to_string();
+    // Register job row & active duplicate-guard IMMEDIATELY before any slow skill generation or HTTP calls
+    let job_id = match existing_job_id {
+        Some(existing_id) => {
+            let conn = state.db.conn()?;
+            let updated = conn.execute(
+                "UPDATE processing_jobs \
+                 SET status = 'detecting', progress = 0.0, game_id = COALESCE(?1, game_id), \
+                     stage_detail = 'Starting highlight detection...', started_at = datetime('now') \
+                 WHERE id = ?2",
+                rusqlite::params![resolved_game_id, &existing_id],
+            ).map_err(|e| format!("DB error: {}", e))?;
+            if updated == 0 {
+                conn.execute(
+                    "INSERT INTO processing_jobs (id, source_video, game_id, status, progress, stage_detail, started_at) \
+                     VALUES (?1, ?2, ?3, 'detecting', 0.0, 'Starting highlight detection...', datetime('now'))",
+                    rusqlite::params![&existing_id, video_path, resolved_game_id],
+                ).map_err(|e| format!("DB error: {}", e))?;
+            }
+            existing_id
+        }
+        None => {
+            let new_id = uuid::Uuid::new_v4().to_string();
+            let conn = state.db.conn()?;
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, game_id, status, progress, stage_detail, started_at) \
+                 VALUES (?1, ?2, ?3, 'detecting', 0.0, 'Starting highlight detection...', datetime('now'))",
+                rusqlite::params![new_id, video_path, resolved_game_id],
+            ).map_err(|e| format!("DB error: {}", e))?;
+            new_id
+        }
+    };
 
-    {
-        let conn = state.db.conn()?;
-        conn.execute(
-            "INSERT INTO processing_jobs (id, source_video, game_id, status, progress, stage_detail, started_at) \
-             VALUES (?1, ?2, ?3, 'detecting', 0.0, 'Starting highlight detection...', datetime('now'))",
-            rusqlite::params![job_id, video_path, resolved_game_id],
-        ).map_err(|e| format!("DB error: {}", e))?;
+    if let Ok(mut map) = active_detect_tasks().lock() {
+        map.insert(job_id.clone(), (String::new(), video_path.clone()));
     }
 
     let _ = app_handle.emit(
@@ -2355,11 +2603,104 @@ async fn execute_video_processing(
         }),
     );
 
+    // Auto-generate per-game Skill on first encounter (job is already visible & cancellable!)
+    let game_skill = if let Some(ref gid) = resolved_game_id {
+        if let Some(existing) = clipper::skills::load_game_skill(&app_data_dir, gid) {
+            Some(existing)
+        } else {
+            let detail = format!("Generating {} game skill...", gid);
+            if let Ok(conn) = state.db.conn() {
+                let _ = conn.execute(
+                    "UPDATE processing_jobs SET stage_detail = ?1 WHERE id = ?2",
+                    rusqlite::params![&detail, &job_id],
+                );
+            }
+            let _ = app_handle.emit(
+                "processing-progress",
+                serde_json::json!({
+                    "id": &job_id,
+                    "source_video": &video_path,
+                    "game_id": &resolved_game_id,
+                    "status": "detecting",
+                    "stage": "starting",
+                    "progress": 0.01,
+                    "stage_detail": &detail,
+                }),
+            );
+            let gen_body = serde_json::json!({
+                "game_id": gid,
+                "ollama_url": &ollama_url,
+                "ollama_model": "qwen3:8b",
+            });
+            match clipper::sidecar::sidecar_request(sidecar, "POST", "/skills/generate", Some(gen_body)).await {
+                Ok(val) => {
+                    let md = val
+                        .get("markdown")
+                        .or_else(|| val.get("content"))
+                        .or_else(|| val.get("skill_md"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| default_game_skill_template(gid));
+                    clipper::skills::save_game_skill(&app_data_dir, gid, &md).ok()
+                }
+                Err(e) => {
+                    log::info!("Sidecar skill auto-gen fallback for {}: {}", gid, e);
+                    clipper::skills::save_game_skill(&app_data_dir, gid, &default_game_skill_template(gid)).ok()
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    // Honor cancellation if user clicked Cancel while game skill was being generated
+    let cancelled_early = cancelled_detect_jobs()
+        .lock()
+        .ok()
+        .map(|m| m.contains_key(&job_id))
+        .unwrap_or(false);
+    if cancelled_early {
+        if let Ok(mut map) = active_detect_tasks().lock() {
+            map.remove(&job_id);
+        }
+        if let Ok(mut cmap) = cancelled_detect_jobs().lock() {
+            cmap.remove(&job_id);
+        }
+        mark_job_cancelled_in_db(&state.db, &job_id);
+        let _ = state.app_handle.emit(
+            "processing-progress",
+            serde_json::json!({
+                "id": &job_id,
+                "status": "failed",
+                "stage": "failed",
+                "stage_detail": "Cancelled by user",
+                "error": "Cancelled by user",
+            }),
+        );
+        return Err("Cancelled by user".to_string());
+    }
+
     let feedback_context = clipper::teaching::get_feedback_summary(
         &state.db,
         resolved_game_id.as_deref(),
         15,
     );
+
+    let vp_for_probe = video_path.clone();
+    let est_duration_ms = tokio::task::spawn_blocking(move || probe_video_duration_ms(&vp_for_probe))
+        .await
+        .unwrap_or(600_000);
+    let telemetry_events = clipper::telemetry::match_events_for_video(
+        &state.db,
+        resolved_game_id.as_deref(),
+        &video_path,
+        est_duration_ms,
+    );
+
+    let viral_benchmark = resolved_game_id.as_deref().map(|gid| {
+        clipper::viral::load_cached_viral_benchmark(&state.db, gid)
+            .unwrap_or_else(|| clipper::viral::builtin_viral_benchmark(gid))
+    });
 
     let body = serde_json::json!({
         "video_path": video_path,
@@ -2373,6 +2714,13 @@ async fn execute_video_processing(
         "feedback_context": feedback_context,
         "skill_name": loaded_skill.as_ref().map(|s| s.name.clone()),
         "skill_prompt": loaded_skill.as_ref().map(|s| s.content.clone()),
+        "game_skill_md": game_skill.as_ref().map(|s| s.content.clone()),
+        "telemetry_events": telemetry_events,
+        "viral_benchmark": viral_benchmark,
+        "vision_model": vision_model,
+        "auto_stickers_sfx": auto_stickers_sfx,
+        "giphy_api_key": giphy_api_key,
+        "brand_preset": brand_preset,
     });
 
     let start_res = clipper::sidecar::sidecar_request(sidecar, "POST", "/detect/start", Some(body)).await;
@@ -2384,6 +2732,9 @@ async fn execute_video_processing(
     }) {
         Ok(tid) => tid,
         Err(e) => {
+            if let Ok(mut map) = active_detect_tasks().lock() {
+                map.remove(&job_id);
+            }
             if let Ok(conn) = state.db.conn() {
                 let _ = conn.execute(
                     "UPDATE processing_jobs SET status = 'failed', error = ?1, stage_detail = ?1, completed_at = datetime('now') WHERE id = ?2",
@@ -2682,7 +3033,8 @@ async fn cancel_processing_job(
     let task_id = active_detect_tasks()
         .lock()
         .ok()
-        .and_then(|map| map.get(&job_id).map(|(tid, _)| tid.clone()));
+        .and_then(|map| map.get(&job_id).map(|(tid, _)| tid.clone()))
+        .filter(|tid| !tid.is_empty());
 
     let mut sidecar_signalled = false;
     if let (Some(tid), Some(sidecar)) = (task_id, SIDECAR_STATE.get()) {
@@ -2711,12 +3063,10 @@ async fn cancel_processing_job(
             }),
         );
     } else {
-        // Job is not running on the sidecar (orphaned/restarted/already gone) — finalize immediately.
+        // Job is not running on the sidecar (queued / orphaned / restarted) — finalize immediately.
+        // Keep `job_id` in `cancelled_detect_jobs` so any queued batch task waiting on the semaphore skips it!
         if let Ok(mut map) = active_detect_tasks().lock() {
             map.remove(&job_id);
-        }
-        if let Ok(mut cmap) = cancelled_detect_jobs().lock() {
-            cmap.remove(&job_id);
         }
         mark_job_cancelled_in_db(&state.db, &job_id);
         let _ = state.app_handle.emit(
@@ -2740,7 +3090,7 @@ async fn get_processing_jobs(
     let conn = state.db.conn()?;
     let mut stmt = conn.prepare(
         "SELECT id, source_video, game_id, status, progress, clips_found, clips_approved, error, stage_detail, device, started_at, completed_at, created_at \
-         FROM processing_jobs ORDER BY created_at DESC LIMIT 50"
+         FROM processing_jobs ORDER BY created_at DESC LIMIT 200"
     ).map_err(|e| format!("DB error: {}", e))?;
 
     let jobs = stmt.query_map([], |row| {
@@ -2770,44 +3120,33 @@ async fn get_processing_jobs(
 fn get_clipper_config(
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let (
-        ollama_url,
-        postiz_url,
-        postiz_api_key,
-        giphy_api_key,
-        scrapebadger_api_key,
-        freesound_api_key,
-        active_skill,
-        parallel_workers,
-    ) = {
-        let conn = state.db.conn()?;
-        let read_pref = |key: &str, default_val: &str| -> String {
-            conn.query_row(
-                "SELECT value FROM user_preferences WHERE key = ?1",
-                rusqlite::params![key],
-                |row| row.get(0),
-            )
-            .unwrap_or_else(|_| default_val.to_string())
-        };
-
-        (
-            read_pref("ollama_url", "http://localhost:11434"),
-            read_pref("postiz_url", "https://api.postiz.com"),
-            read_pref("postiz_api_key", ""),
-            read_pref("giphy_api_key", ""),
-            read_pref("scrapebadger_api_key", ""),
-            read_pref("freesound_api_key", ""),
-            read_pref("active_skill", "default-gaming"),
-            read_pref("parallel_workers", "2")
-                .parse::<usize>()
-                .unwrap_or(2)
-                .clamp(1, 4),
-        )
+    let ollama_url = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+    let postiz_url = read_string_pref(&state.db, "postiz_url", "https://api.postiz.com");
+    let postiz_api_key = read_string_pref(&state.db, "postiz_api_key", "");
+    let giphy_api_key = read_string_pref(&state.db, "giphy_api_key", "");
+    let scrapebadger_api_key = read_string_pref(&state.db, "scrapebadger_api_key", "");
+    let scrapebadger_base_url = {
+        let v = read_string_pref(&state.db, "scrapebadger_base_url", "https://scrapebadger.com");
+        if v.trim().is_empty() { "https://scrapebadger.com".to_string() } else { v }
     };
+    let freesound_api_key = read_string_pref(&state.db, "freesound_api_key", "");
+    let active_skill = read_string_pref(&state.db, "active_skill", "default-gaming");
+    let vision_model = read_string_pref(&state.db, "vision_model", "");
+    let parallel_workers = default_parallel_workers(&state.db);
     let watch_folders = load_watch_folders(&state.db);
     let smart_whisper = read_bool_pref(&state.db, "smart_whisper", true);
     let auto_pause_while_gaming = read_bool_pref(&state.db, "auto_pause_while_gaming", false);
+    let auto_evolve_skills = read_bool_pref(&state.db, "auto_evolve_skills", true);
+    let auto_stickers_sfx = read_bool_pref(&state.db, "auto_stickers_sfx", true);
     let queue_paused = QUEUE_PAUSED.load(std::sync::atomic::Ordering::SeqCst);
+
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let (local_stickers_dir, local_sfx_dir, local_music_dir) =
+        ensure_native_asset_dirs(&app_data_dir);
 
     Ok(serde_json::json!({
         "ollama_url": ollama_url,
@@ -2815,11 +3154,18 @@ fn get_clipper_config(
         "postiz_api_key": postiz_api_key,
         "giphy_api_key": giphy_api_key,
         "scrapebadger_api_key": scrapebadger_api_key,
+        "scrapebadger_base_url": scrapebadger_base_url,
         "freesound_api_key": freesound_api_key,
         "active_skill": active_skill,
         "parallel_workers": parallel_workers,
         "smart_whisper": smart_whisper,
         "auto_pause_while_gaming": auto_pause_while_gaming,
+        "auto_evolve_skills": auto_evolve_skills,
+        "auto_stickers_sfx": auto_stickers_sfx,
+        "vision_model": vision_model,
+        "local_stickers_dir": local_stickers_dir.to_string_lossy().to_string(),
+        "local_sfx_dir": local_sfx_dir.to_string_lossy().to_string(),
+        "local_music_dir": local_music_dir.to_string_lossy().to_string(),
         "queue_paused": queue_paused,
         "watch_folders": watch_folders,
     }))
@@ -2889,20 +3235,7 @@ async fn process_batch_videos(
     skill_id: Option<String>,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
-    let default_workers: usize = state
-        .db
-        .conn()
-        .ok()
-        .and_then(|conn| {
-            conn.query_row(
-                "SELECT value FROM user_preferences WHERE key = 'parallel_workers'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .ok()
-        })
-        .and_then(|s| s.parse::<usize>().ok())
-        .unwrap_or(2);
+    let default_workers = default_parallel_workers(&state.db);
     let concurrency = max_concurrency.unwrap_or(default_workers).clamp(1, 4);
 
     let mut unique_paths: Vec<String> = Vec::new();
@@ -2916,11 +3249,49 @@ async fn process_batch_videos(
 
     sort_video_paths_shortest_first(&mut unique_paths);
 
-    let queued = unique_paths.len();
+    // Immediately insert EVERY video into `processing_jobs` as `queued` in SJF order so the Processing UI
+    // displays the entire queue right away instead of hiding videos waiting for a worker slot.
+    let mut queued_entries: Vec<(String, String, Option<String>)> = Vec::with_capacity(unique_paths.len());
+    {
+        let conn = state.db.conn()?;
+        for vp in &unique_paths {
+            let jid = uuid::Uuid::new_v4().to_string();
+            let resolved_gid = clipper::clips::infer_game_from_path(vp);
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, game_id, status, progress, stage_detail) \
+                 VALUES (?1, ?2, ?3, 'queued', 0.0, 'Queued (waiting for worker slot)')",
+                rusqlite::params![&jid, vp, &resolved_gid],
+            )
+            .map_err(|e| format!("DB error: {}", e))?;
+            queued_entries.push((jid, vp.clone(), resolved_gid));
+        }
+    }
+
+    for (jid, vp, gid) in &queued_entries {
+        let _ = state.app_handle.emit(
+            "processing-progress",
+            serde_json::json!({
+                "id": jid,
+                "source_video": vp,
+                "game_id": gid,
+                "status": "queued",
+                "stage": "queued",
+                "progress": 0.0,
+                "clips_found": 0,
+                "stage_detail": "Queued (waiting for worker slot)",
+                "device": serde_json::Value::Null,
+                "elapsed_s": 0.0,
+                "error": serde_json::Value::Null,
+            }),
+        );
+    }
+
+    let queued = queued_entries.len();
+    let job_ids: Vec<String> = queued_entries.iter().map(|(id, _, _)| id.clone()).collect();
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
     let app_handle = state.app_handle.clone();
 
-    for vp in unique_paths {
+    for (job_id, vp, gid) in queued_entries {
         let permit_sem = sem.clone();
         let h = app_handle.clone();
         let sk = skill_id.clone();
@@ -2928,8 +3299,29 @@ async fn process_batch_videos(
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return;
             };
+            // Check cancellation before pause loop
+            {
+                let st = h.state::<AppState>();
+                if is_job_cancelled(&st.db, &job_id) {
+                    if let Ok(mut cmap) = cancelled_detect_jobs().lock() {
+                        cmap.remove(&job_id);
+                    }
+                    mark_job_cancelled_in_db(&st.db, &job_id);
+                    return;
+                }
+            }
             // Respect manual Queue Pause and optional Auto-Pause While Gaming before starting each video
             loop {
+                {
+                    let st = h.state::<AppState>();
+                    if is_job_cancelled(&st.db, &job_id) {
+                        if let Ok(mut cmap) = cancelled_detect_jobs().lock() {
+                            cmap.remove(&job_id);
+                        }
+                        mark_job_cancelled_in_db(&st.db, &job_id);
+                        return;
+                    }
+                }
                 let manual_paused = QUEUE_PAUSED.load(std::sync::atomic::Ordering::SeqCst);
                 let auto_pause_enabled = {
                     let st = h.state::<AppState>();
@@ -2947,7 +3339,7 @@ async fn process_batch_videos(
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-            if let Err(e) = execute_video_processing(h, vp.clone(), None, sk).await {
+            if let Err(e) = execute_video_processing(h, vp.clone(), gid, sk, Some(job_id)).await {
                 log::warn!("Batch processing skipped/failed for {}: {}", vp, e);
             }
         });
@@ -2955,6 +3347,7 @@ async fn process_batch_videos(
 
     Ok(serde_json::json!({
         "queued": queued,
+        "job_ids": job_ids,
         "concurrency": concurrency,
         "ordered": "shortest_first",
     }))
@@ -3012,7 +3405,7 @@ async fn scan_and_process_watch_folders(
     if to_process.is_empty() {
         return Ok(serde_json::json!({
             "queued": 0,
-            "concurrency": max_concurrency.unwrap_or(2).clamp(1, 4),
+            "concurrency": max_concurrency.unwrap_or_else(|| default_parallel_workers(&state.db)).clamp(1, 4),
         }));
     }
     process_batch_videos(to_process, max_concurrency, skill_id, state).await
@@ -3710,6 +4103,7 @@ async fn share_clip_to_discord(
     use_ai_edit: bool,
     webhook_url: String,
     caption: String,
+    auto_fit_discord: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let clip = clipper::clips::get_clip(&state.db, &clip_id)?;
@@ -3723,15 +4117,74 @@ async fn share_clip_to_discord(
             .as_deref()
             .filter(|p| std::path::Path::new(p).exists())
             .or_else(|| clip.edited_clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+    }
+    .map(PathBuf::from);
+
+    // Optional Discord Auto-Fit (< 9.5 MB) re-encode via sidecar `/process`
+    let mut temp_compressed: Option<PathBuf> = None;
+    let upload_path = if auto_fit_discord.unwrap_or(true) {
+        if let Some(ref p) = chosen_path {
+            let size_bytes = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            if size_bytes > 9_500_000 {
+                if let Some(sidecar) = SIDECAR_STATE.get() {
+                    let tmp_out = std::env::temp_dir().join(format!(
+                        "gamepilot_discord_fit_{}.mp4",
+                        uuid::Uuid::new_v4()
+                    ));
+                    let dur_ms = clip.duration_ms.unwrap_or((clip.end_time_ms - clip.start_time_ms).max(5_000));
+                    let body = serde_json::json!({
+                        "video_path": p.to_string_lossy().to_string(),
+                        "start_ms": 0,
+                        "end_ms": dur_ms,
+                        "output_path": tmp_out.to_string_lossy().to_string(),
+                        "vertical_crop": false,
+                        "burn_captions": false,
+                        "discord_fit": true,
+                        "normalize_audio": true,
+                    });
+                    if clipper::sidecar::sidecar_request(sidecar, "POST", "/process", Some(body))
+                        .await
+                        .is_ok()
+                        && tmp_out.exists()
+                    {
+                        temp_compressed = Some(tmp_out.clone());
+                        Some(tmp_out)
+                    } else {
+                        chosen_path.clone()
+                    }
+                } else {
+                    chosen_path.clone()
+                }
+            } else {
+                chosen_path.clone()
+            }
+        } else {
+            None
+        }
+    } else {
+        chosen_path.clone()
     };
+
     let title = clip.title.clone().unwrap_or_else(|| "Gaming Highlight".to_string());
     let res = clipper::distribution::share_clip_via_discord_webhook(
         &webhook_url,
-        chosen_path.map(std::path::Path::new),
+        upload_path.as_deref(),
         &title,
         &caption,
     )
-    .await?;
+    .await;
+
+    if let Some(tmp) = temp_compressed {
+        let _ = std::fs::remove_file(tmp);
+    }
+
+    let mut res_val = res?;
+    if let Some(obj) = res_val.as_object_mut() {
+        obj.insert(
+            "auto_fit_applied".to_string(),
+            serde_json::json!(upload_path != chosen_path),
+        );
+    }
 
     if let Ok(conn) = state.db.conn() {
         let entry_id = uuid::Uuid::new_v4().to_string();
@@ -3740,7 +4193,7 @@ async fn share_clip_to_discord(
             rusqlite::params![entry_id, &clip.id, chrono::Utc::now().to_rfc3339()],
         );
     }
-    Ok(res)
+    Ok(res_val)
 }
 
 #[tauri::command]
@@ -3828,6 +4281,1002 @@ async fn proxy_giphy(
         return Err(format!("GIPHY returned {}: {}", status, text));
     }
     resp.json::<serde_json::Value>().await.map_err(|e| format!("Parse error: {}", e))
+}
+
+#[tauri::command]
+async fn proxy_giphy_text(
+    query: String,
+    api_key: String,
+    offset: Option<u32>,
+) -> Result<serde_json::Value, String> {
+    let off = offset.unwrap_or(0);
+    let q = query.trim();
+    let url = if q.is_empty() {
+        format!(
+            "https://api.giphy.com/v1/text/trending?api_key={}&limit=20&offset={}&rating=pg-13",
+            urlencoding::encode(&api_key),
+            off
+        )
+    } else {
+        format!(
+            "https://api.giphy.com/v1/text/search?api_key={}&q={}&limit=20&offset={}&rating=pg-13",
+            urlencoding::encode(&api_key),
+            urlencoding::encode(q),
+            off
+        )
+    };
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let resp = client.get(&url).send().await.map_err(|e| format!("GIPHY Text error: {}", e))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("GIPHY Text returned {}: {}", status, text));
+    }
+    resp.json::<serde_json::Value>().await.map_err(|e| format!("Parse error: {}", e))
+}
+
+// ── Per-Game Skills & Self-Improving Calibration ─────────────────────────────
+
+#[tauri::command]
+fn list_game_skills(state: tauri::State<'_, AppState>) -> Result<Vec<clipper::skills::GameSkillInfo>, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let mut skills = clipper::skills::list_game_skills(&app_data_dir);
+    for sk in &mut skills {
+        sk.feedback_since_evolution = clipper::teaching::count_feedback_since(
+            &state.db,
+            &sk.game_id,
+            Some(&sk.updated_at),
+        );
+    }
+    Ok(skills)
+}
+
+#[tauri::command]
+async fn generate_game_skill(
+    game_id: String,
+    game_name: Option<String>,
+    force: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::skills::GameSkillInfo, String> {
+    let safe_id = clipper::skills::sanitize_game_id(&game_id);
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    if !force.unwrap_or(false) {
+        if let Some(mut existing) = clipper::skills::load_game_skill(&app_data_dir, &safe_id) {
+            existing.feedback_since_evolution = clipper::teaching::count_feedback_since(
+                &state.db,
+                &safe_id,
+                Some(&existing.updated_at),
+            );
+            return Ok(existing);
+        }
+    }
+
+    let ollama_url = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+    let generated_md = if let Some(sidecar) = SIDECAR_STATE.get() {
+        let body = serde_json::json!({
+            "game_id": &safe_id,
+            "game_name": game_name.as_deref().unwrap_or(&safe_id),
+            "ollama_url": ollama_url,
+            "ollama_model": "qwen3:8b",
+        });
+        match clipper::sidecar::sidecar_request(sidecar, "POST", "/skills/generate", Some(body)).await {
+            Ok(val) => val
+                .get("markdown")
+                .or_else(|| val.get("content"))
+                .or_else(|| val.get("skill_md"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| default_game_skill_template(&safe_id)),
+            Err(_) => default_game_skill_template(&safe_id),
+        }
+    } else {
+        default_game_skill_template(&safe_id)
+    };
+
+    let mut saved = clipper::skills::save_game_skill(&app_data_dir, &safe_id, &generated_md)?;
+    saved.feedback_since_evolution = 0;
+    Ok(saved)
+}
+
+#[tauri::command]
+fn save_game_skill(
+    game_id: String,
+    content: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::skills::GameSkillInfo, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    clipper::skills::save_game_skill(&app_data_dir, &game_id, &content)
+}
+
+async fn evolve_game_skill_internal(
+    app_handle: tauri::AppHandle,
+    game_id: String,
+) -> Result<serde_json::Value, String> {
+    let safe_id = clipper::skills::sanitize_game_id(&game_id);
+    let app_data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let state = app_handle.state::<AppState>();
+
+    let current_md = clipper::skills::load_game_skill(&app_data_dir, &safe_id)
+        .map(|s| s.content)
+        .unwrap_or_else(|| default_game_skill_template(&safe_id));
+    let feedback_summary = clipper::teaching::get_feedback_summary(&state.db, Some(&safe_id), 25);
+    let ollama_url = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+
+    let mut changes_summary = String::new();
+    let evolved_md = if let Some(sidecar) = SIDECAR_STATE.get() {
+        let body = serde_json::json!({
+            "game_id": &safe_id,
+            "current_markdown": &current_md,
+            "current_skill_md": &current_md,
+            "feedback_context": &feedback_summary,
+            "feedback_summary": &feedback_summary,
+            "ollama_url": &ollama_url,
+            "ollama_model": "qwen3:8b",
+        });
+        match clipper::sidecar::sidecar_request(sidecar, "POST", "/skills/evolve", Some(body)).await {
+            Ok(val) => {
+                if let Some(cs) = val.get("changes_summary").and_then(|v| v.as_str()) {
+                    changes_summary = cs.to_string();
+                }
+                val.get("markdown")
+                    .or_else(|| val.get("content"))
+                    .or_else(|| val.get("skill_md"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            }
+            Err(e) => {
+                log::warn!("Sidecar /skills/evolve unavailable ({}); applying local fallback evolution", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let final_md = evolved_md.unwrap_or_else(|| {
+        let cur_ver = clipper::skills::extract_game_skill_version(&current_md);
+        let next_ver = cur_ver + 1;
+        let bumped = current_md.replacen(
+            &format!("version: {}", cur_ver),
+            &format!("version: {}", next_ver),
+            1,
+        );
+        let sw = &feedback_summary["signal_weights"];
+        let note = format!(
+            "\n## Learned Creator Preferences (v{})\n\
+             - Audio multiplier: {:.2}x, Motion multiplier: {:.2}x, Scene multiplier: {:.2}x, Reaction multiplier: {:.2}x\n\
+             - Score bias: {:+.1}, Standalone threshold shift: {:+.1}\n",
+            next_ver,
+            sw["audio_scale"].as_f64().unwrap_or(1.0),
+            sw["motion_scale"].as_f64().unwrap_or(1.0),
+            sw["scene_scale"].as_f64().unwrap_or(1.0),
+            sw["reaction_scale"].as_f64().unwrap_or(1.0),
+            sw["score_bias"].as_f64().unwrap_or(0.0),
+            sw["standalone_bar_shift"].as_f64().unwrap_or(0.0),
+        );
+        changes_summary = format!("Updated weights and preferences to v{}", next_ver);
+        format!("{}{}", bumped.trim_end(), note)
+    });
+
+    let mut saved = clipper::skills::save_game_skill(&app_data_dir, &safe_id, &final_md)?;
+    saved.feedback_since_evolution = 0;
+    if changes_summary.is_empty() {
+        changes_summary = format!("Evolved {} skill to v{}", saved.game_name, saved.version);
+    }
+    Ok(serde_json::json!({
+        "skill": saved,
+        "changes_summary": changes_summary,
+        "game_id": saved.game_id,
+        "game_name": saved.game_name,
+        "version": saved.version,
+        "content": saved.content,
+        "history_count": saved.history_count,
+    }))
+}
+
+#[tauri::command]
+async fn evolve_game_skill(
+    game_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    evolve_game_skill_internal(state.app_handle.clone(), game_id).await
+}
+
+#[tauri::command]
+fn revert_game_skill(
+    game_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::skills::GameSkillInfo, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let mut reverted = clipper::skills::revert_game_skill(&app_data_dir, &game_id)?;
+    reverted.feedback_since_evolution = clipper::teaching::count_feedback_since(
+        &state.db,
+        &reverted.game_id,
+        Some(&reverted.updated_at),
+    );
+    Ok(reverted)
+}
+
+#[tauri::command]
+fn get_game_calibration(
+    game_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let safe_id = clipper::skills::sanitize_game_id(&game_id);
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let mut skill = clipper::skills::load_game_skill(&app_data_dir, &safe_id);
+    let since = skill.as_ref().map(|s| s.updated_at.clone());
+    let fb_since = clipper::teaching::count_feedback_since(&state.db, &safe_id, since.as_deref());
+    if let Some(ref mut sk) = skill {
+        sk.feedback_since_evolution = fb_since;
+    }
+    let summary = clipper::teaching::get_feedback_summary(&state.db, Some(&safe_id), 25);
+    let viral = clipper::viral::load_cached_viral_benchmark(&state.db, &safe_id)
+        .unwrap_or_else(|| clipper::viral::builtin_viral_benchmark(&safe_id));
+
+    Ok(serde_json::json!({
+        "game_id": safe_id,
+        "skill": skill,
+        "signal_weights": summary.get("signal_weights").cloned().unwrap_or_else(|| serde_json::json!({})),
+        "stats": summary.get("stats").cloned().unwrap_or_else(|| serde_json::json!({})),
+        "feedback_since_evolution": fb_since,
+        "evolve_threshold": 5,
+        "viral_benchmark": viral,
+    }))
+}
+
+// ── Viral Benchmark Sync (Zero-Key Reddit + Optional ScrapeBadger) ───────────
+
+#[tauri::command]
+async fn sync_game_viral_benchmarks(
+    game_id: String,
+    force: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::viral::ViralBenchmark, String> {
+    let api_key = read_string_pref(&state.db, "scrapebadger_api_key", "");
+    let base_url = read_string_pref(&state.db, "scrapebadger_base_url", "");
+    let key_opt = if api_key.trim().is_empty() { None } else { Some(api_key.as_str()) };
+    let base_opt = if base_url.trim().is_empty() { None } else { Some(base_url.as_str()) };
+
+    let bm = clipper::viral::sync_viral_benchmark(
+        &state.db,
+        &game_id,
+        key_opt,
+        base_opt,
+        force.unwrap_or(false),
+    )
+    .await?;
+
+    // Sync into `skills/games/<game_id>.md` if a Game Skill exists
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    if let Some(existing) = clipper::skills::load_game_skill(&app_data_dir, &bm.game_id) {
+        let updated_md = clipper::skills::inject_viral_pulse_into_skill(&existing.content, &bm);
+        let _ = clipper::skills::save_game_skill(&app_data_dir, &bm.game_id, &updated_md);
+    }
+
+    Ok(bm)
+}
+
+// ── Anti-Cheat-Safe Game Telemetry Commands ──────────────────────────────────
+
+#[tauri::command]
+fn get_telemetry_status(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    Ok(clipper::telemetry::get_telemetry_status(&state.db, &app_data_dir))
+}
+
+#[tauri::command]
+fn get_telemetry_events(
+    game_id: Option<String>,
+    limit: Option<usize>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<clipper::telemetry::GameTelemetryEvent>, String> {
+    Ok(clipper::telemetry::list_telemetry_events(
+        &state.db,
+        game_id.as_deref(),
+        limit.unwrap_or(50),
+    ))
+}
+
+#[tauri::command]
+fn generate_cs2_gsi_config(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let (path, port) = clipper::telemetry::generate_cs2_gsi_config(&app_data_dir)?;
+    Ok(serde_json::json!({
+        "path": path.to_string_lossy().to_string(),
+        "port": port,
+    }))
+}
+
+// ── One-Click Themed Montage / Compilation Builder ───────────────────────────
+
+#[tauri::command]
+async fn build_themed_compilation(
+    theme: Option<String>,
+    clip_ids: Option<Vec<String>>,
+    title: Option<String>,
+    title_card: Option<String>,
+    transition: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
+    let mut selected_clips: Vec<clipper::clips::Clip> = Vec::new();
+
+    if let Some(ids) = clip_ids {
+        for cid in ids {
+            if let Ok(c) = clipper::clips::get_clip(&state.db, &cid) {
+                selected_clips.push(c);
+            }
+        }
+    } else if let Some(ref th) = theme {
+        let all = clipper::clips::list_clips(&state.db, None, None, 200)?;
+        let th_low = th.trim().to_lowercase();
+        for c in all {
+            if c.collection_theme
+                .as_deref()
+                .is_some_and(|t| t.trim().to_lowercase() == th_low)
+                && matches!(c.status.as_str(), "approved" | "scored" | "favorite")
+            {
+                selected_clips.push(c);
+            }
+        }
+    }
+
+    // Order by composite_score descending (highest energy first)
+    selected_clips.sort_by(|a, b| {
+        b.composite_score
+            .unwrap_or(0.0)
+            .partial_cmp(&a.composite_score.unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let clip_paths: Vec<String> = selected_clips
+        .iter()
+        .filter_map(|c| {
+            c.edited_clip_path
+                .as_deref()
+                .filter(|p| std::path::Path::new(p).exists())
+                .or_else(|| c.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+                .map(|s| s.to_string())
+        })
+        .collect();
+
+    if clip_paths.len() < 2 {
+        return Err("At least 2 rendered clips are required to build a montage compilation.".to_string());
+    }
+
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let comp_dir = app_data_dir.join("clips").join("compilations");
+    let _ = std::fs::create_dir_all(&comp_dir);
+
+    let comp_id = uuid::Uuid::new_v4().to_string();
+    let comp_title = title
+        .or(title_card)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| theme.as_ref().map(|t| format!("{} Montage", t)))
+        .unwrap_or_else(|| "Highlight Montage".to_string());
+    let output_path = comp_dir.join(format!("montage_{}.mp4", &comp_id[..8]));
+
+    let body = serde_json::json!({
+        "clip_paths": clip_paths,
+        "output_path": output_path.to_string_lossy().to_string(),
+        "transition": transition.unwrap_or_else(|| "fade".to_string()),
+        "transition_duration": 0.35,
+        "title_card": &comp_title,
+        "normalize_lufs": true,
+    });
+
+    let sidecar_clone = sidecar.clone();
+    let res = tokio::task::spawn(async move {
+        clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/compile", Some(body)).await
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))??;
+
+    let final_path = res
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| output_path.to_string_lossy().to_string());
+
+    let total_dur_ms: i64 = selected_clips
+        .iter()
+        .map(|c| c.duration_ms.unwrap_or((c.end_time_ms - c.start_time_ms).max(1000)))
+        .sum();
+    let game_id = selected_clips.first().and_then(|c| c.game_id.clone());
+
+    let new_clip = clipper::clips::Clip {
+        id: comp_id.clone(),
+        session_id: None,
+        game_id,
+        source_video: final_path.clone(),
+        clip_path: Some(final_path.clone()),
+        edited_clip_path: Some(final_path.clone()),
+        start_time_ms: 0,
+        end_time_ms: total_dur_ms,
+        duration_ms: Some(total_dur_ms),
+        status: "approved".to_string(),
+        composite_score: Some(88.0),
+        decima_confidence: Some(0.92),
+        thumbnail_path: None,
+        title: Some(comp_title.clone()),
+        transcript: None,
+        transcript_segments: None,
+        rationale: Some(
+            serde_json::json!({
+                "summary": format!("Compiled montage of {} clips", clip_paths.len()),
+                "source_clip_count": clip_paths.len(),
+            })
+            .to_string(),
+        ),
+        mood_scores: Some(serde_json::json!({"montage": 92, "viral": 86}).to_string()),
+        format_recommendation: Some("compilation".to_string()),
+        collection_theme: theme.clone(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let _ = clipper::clips::create_clip(&state.db, &new_clip);
+
+    Ok(serde_json::json!({
+        "clip_id": comp_id,
+        "output_path": final_path,
+        "clip_count": clip_paths.len(),
+        "title": comp_title,
+        "theme": theme,
+    }))
+}
+
+// ── Zero-Key Native Assets, Brand Kit Presets & Ready-to-Post Pack ───────────
+
+fn list_files_with_exts(dir: &std::path::Path, exts: &[&str]) -> Vec<serde_json::Value> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<serde_json::Value> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() {
+                return None;
+            }
+            let ext = p.extension()?.to_str()?.to_lowercase();
+            if !exts.iter().any(|allowed| *allowed == ext) {
+                return None;
+            }
+            let name = p.file_stem()?.to_str()?.replace(['_', '-'], " ");
+            let size_kb = e.metadata().ok().map(|m| (m.len() as f64) / 1024.0).unwrap_or(0.0);
+            Some(serde_json::json!({
+                "name": name,
+                "filename": p.file_name()?.to_string_lossy().to_string(),
+                "path": p.to_string_lossy().to_string(),
+                "ext": ext,
+                "size_kb": (size_kb * 10.0).round() / 10.0,
+            }))
+        })
+        .collect();
+    items.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+    items
+}
+
+#[tauri::command]
+fn list_native_assets(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let (stickers_dir, sfx_dir, music_dir) = ensure_native_asset_dirs(&app_data_dir);
+
+    let local_stickers = list_files_with_exts(&stickers_dir, &["png", "gif", "webp", "jpg", "jpeg"]);
+    let local_sfx = list_files_with_exts(&sfx_dir, &["wav", "mp3", "ogg", "flac"]);
+    let local_music = list_files_with_exts(&music_dir, &["mp3", "wav", "ogg", "m4a", "flac"]);
+
+    let builtin_meme_texts = serde_json::json!([
+        { "id": "wait_for_it", "text": "WAIT FOR IT", "color": "#FFD700", "style": "pop" },
+        { "id": "cooked", "text": "COOKED", "color": "#FF4757", "style": "shake" },
+        { "id": "clutch", "text": "CLUTCH!", "color": "#2ED573", "style": "pop" },
+        { "id": "no_way", "text": "NO WAY", "color": "#00D2D3", "style": "bounce" },
+        { "id": "rip", "text": "RIP", "color": "#FF6B81", "style": "fade" },
+        { "id": "insane", "text": "INSANE", "color": "#FFA502", "style": "pop" },
+        { "id": "skill_issue", "text": "SKILL ISSUE", "color": "#A29BFE", "style": "shake" },
+        { "id": "gg", "text": "GG EZ", "color": "#7BED9F", "style": "bounce" },
+    ]);
+
+    Ok(serde_json::json!({
+        "stickers_dir": stickers_dir.to_string_lossy().to_string(),
+        "sfx_dir": sfx_dir.to_string_lossy().to_string(),
+        "music_dir": music_dir.to_string_lossy().to_string(),
+        "local_stickers": local_stickers,
+        "local_sfx": local_sfx,
+        "local_music": local_music,
+        "builtin_meme_texts": builtin_meme_texts,
+    }))
+}
+
+#[tauri::command]
+fn list_brand_presets(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
+    let conn = state.db.conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, name, watermark_text, watermark_pos, caption_style, vertical_layout, normalize_lufs, auto_duck_music, discord_fit, updated_at \
+             FROM brand_presets ORDER BY updated_at DESC",
+        )
+        .map_err(|e| format!("DB error: {}", e))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(serde_json::json!({
+                "id": row.get::<_, String>(0)?,
+                "name": row.get::<_, String>(1)?,
+                "watermark_text": row.get::<_, String>(2)?,
+                "watermark_pos": row.get::<_, String>(3)?,
+                "caption_style": row.get::<_, String>(4)?,
+                "vertical_layout": row.get::<_, String>(5)?,
+                "normalize_lufs": row.get::<_, i64>(6)? != 0,
+                "auto_duck_music": row.get::<_, i64>(7)? != 0,
+                "discord_fit": row.get::<_, i64>(8)? != 0,
+                "updated_at": row.get::<_, Option<String>>(9)?,
+            }))
+        })
+        .map_err(|e| format!("Query error: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    Ok(rows)
+}
+
+#[tauri::command]
+fn save_brand_preset(
+    preset: serde_json::Value,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let id = preset
+        .get("id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let name = preset
+        .get("name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("My Creator Preset")
+        .to_string();
+    let watermark_text = preset
+        .get("watermark_text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let watermark_pos = preset
+        .get("watermark_pos")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bottom_right")
+        .to_string();
+    let caption_style = preset
+        .get("caption_style")
+        .and_then(|v| v.as_str())
+        .unwrap_or("bold")
+        .to_string();
+    let vertical_layout = preset
+        .get("vertical_layout")
+        .and_then(|v| v.as_str())
+        .unwrap_or("center")
+        .to_string();
+    let normalize_lufs = preset
+        .get("normalize_lufs")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let auto_duck_music = preset
+        .get("auto_duck_music")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let discord_fit = preset
+        .get("discord_fit")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    let conn = state.db.conn()?;
+    conn.execute(
+        "INSERT OR REPLACE INTO brand_presets \
+         (id, name, watermark_text, watermark_pos, caption_style, vertical_layout, normalize_lufs, auto_duck_music, discord_fit, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, datetime('now'))",
+        rusqlite::params![
+            &id,
+            &name,
+            &watermark_text,
+            &watermark_pos,
+            &caption_style,
+            &vertical_layout,
+            if normalize_lufs { 1i64 } else { 0i64 },
+            if auto_duck_music { 1i64 } else { 0i64 },
+            if discord_fit { 1i64 } else { 0i64 },
+        ],
+    )
+    .map_err(|e| format!("Failed to save brand preset: {}", e))?;
+
+    Ok(serde_json::json!({
+        "id": id,
+        "name": name,
+        "watermark_text": watermark_text,
+        "watermark_pos": watermark_pos,
+        "caption_style": caption_style,
+        "vertical_layout": vertical_layout,
+        "normalize_lufs": normalize_lufs,
+        "auto_duck_music": auto_duck_music,
+        "discord_fit": discord_fit,
+    }))
+}
+
+#[tauri::command]
+fn delete_brand_preset(id: String, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let conn = state.db.conn()?;
+    conn.execute("DELETE FROM brand_presets WHERE id = ?1", rusqlite::params![id])
+        .map_err(|e| format!("Failed to delete brand preset: {}", e))?;
+    Ok(())
+}
+
+async fn export_ready_pack_inner(
+    app_handle: &tauri::AppHandle,
+    db: &Database,
+    clip_id: &str,
+    output_dir: Option<&str>,
+    preset_id: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let clip = clipper::clips::get_clip(db, clip_id)?;
+    let app_data_dir = app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    let title = clip.title.clone().unwrap_or_else(|| "Gaming Highlight".to_string());
+    let slug: String = title
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(36)
+        .collect();
+    let folder_name = format!(
+        "{}_{}",
+        if slug.is_empty() { "clip" } else { &slug },
+        &clip.id.chars().take(6).collect::<String>()
+    );
+    let pack_dir = match output_dir.filter(|s| !s.trim().is_empty()) {
+        Some(dir) => PathBuf::from(dir).join(&folder_name),
+        None => app_data_dir.join("exports").join(&folder_name),
+    };
+    std::fs::create_dir_all(&pack_dir)
+        .map_err(|e| format!("Failed to create export pack dir: {}", e))?;
+
+    let mut files: Vec<String> = Vec::new();
+    let source_mp4 = clip
+        .edited_clip_path
+        .as_deref()
+        .filter(|p| std::path::Path::new(p).exists())
+        .or_else(|| clip.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()))
+        .map(PathBuf::from);
+
+    if let Some(ref mp4) = source_mp4 {
+        let dest_16x9 = pack_dir.join("clip_16x9.mp4");
+        if std::fs::copy(mp4, &dest_16x9).is_ok() {
+            files.push(dest_16x9.to_string_lossy().to_string());
+        }
+    }
+
+    // Load brand preset if requested or active
+    let preset = preset_id
+        .and_then(|pid| {
+            let conn = db.conn().ok()?;
+            conn.query_row(
+                "SELECT vertical_layout, caption_style, watermark_text, watermark_pos, normalize_lufs, discord_fit FROM brand_presets WHERE id = ?1",
+                rusqlite::params![pid],
+                |r| {
+                    Ok(serde_json::json!({
+                        "vertical_layout": r.get::<_, String>(0)?,
+                        "caption_style": r.get::<_, String>(1)?,
+                        "watermark_text": r.get::<_, String>(2)?,
+                        "watermark_pos": r.get::<_, String>(3)?,
+                        "normalize_lufs": r.get::<_, i64>(4)? != 0,
+                        "discord_fit": r.get::<_, i64>(5)? != 0,
+                    }))
+                },
+            )
+            .ok()
+        })
+        .or_else(|| load_active_brand_preset(db));
+
+    // Render 9:16 vertical version + peak-frame cover via sidecar if available
+    if let Some(sidecar) = SIDECAR_STATE.get() {
+        let dest_9x16 = pack_dir.join("clip_9x16.mp4");
+        if std::path::Path::new(&clip.source_video).exists() {
+            let mut body = serde_json::json!({
+                "video_path": &clip.source_video,
+                "start_ms": clip.start_time_ms,
+                "end_ms": clip.end_time_ms,
+                "output_path": dest_9x16.to_string_lossy().to_string(),
+                "vertical_crop": true,
+                "vertical_layout": preset.as_ref().and_then(|p| p["vertical_layout"].as_str()).unwrap_or("blur_canvas"),
+                "burn_captions": clip.transcript_segments.is_some(),
+                "caption_style": preset.as_ref().and_then(|p| p["caption_style"].as_str()).unwrap_or("bold"),
+                "normalize_audio": preset.as_ref().and_then(|p| p["normalize_lufs"].as_bool()).unwrap_or(true),
+                "discord_fit": preset.as_ref().and_then(|p| p["discord_fit"].as_bool()).unwrap_or(false),
+            });
+            if let Some(wm) = preset
+                .as_ref()
+                .and_then(|p| p["watermark_text"].as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                body["watermark_text"] = serde_json::json!(wm);
+                body["watermark_pos"] = serde_json::json!(
+                    preset.as_ref().and_then(|p| p["watermark_pos"].as_str()).unwrap_or("bottom_right")
+                );
+            }
+            if clipper::sidecar::sidecar_request(sidecar, "POST", "/process", Some(body))
+                .await
+                .is_ok()
+                && dest_9x16.exists()
+            {
+                files.push(dest_9x16.to_string_lossy().to_string());
+            }
+        }
+    }
+
+    let dest_thumb = pack_dir.join("cover.jpg");
+    let mut thumb_ok = false;
+    if let Some(ref thumb) = clip.thumbnail_path {
+        let tp = std::path::Path::new(thumb);
+        if tp.exists() && std::fs::copy(tp, &dest_thumb).is_ok() {
+            files.push(dest_thumb.to_string_lossy().to_string());
+            thumb_ok = true;
+        }
+    }
+    if !thumb_ok {
+        if let Some(sidecar) = SIDECAR_STATE.get() {
+            if std::path::Path::new(&clip.source_video).exists() {
+                let thumb_body = serde_json::json!({
+                    "video_path": &clip.source_video,
+                    "start_ms": clip.start_time_ms,
+                    "end_ms": clip.end_time_ms,
+                    "output_path": dest_thumb.to_string_lossy().to_string(),
+                });
+                if clipper::sidecar::sidecar_request(sidecar, "POST", "/thumbnail/peak", Some(thumb_body))
+                    .await
+                    .is_ok()
+                    && dest_thumb.exists()
+                {
+                    files.push(dest_thumb.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+
+    let viral = clip
+        .game_id
+        .as_deref()
+        .map(|gid| {
+            clipper::viral::load_cached_viral_benchmark(db, gid)
+                .unwrap_or_else(|| clipper::viral::builtin_viral_benchmark(gid))
+        })
+        .unwrap_or_else(|| clipper::viral::builtin_viral_benchmark("generic"));
+
+    let hashtags_str = viral.hashtags.join(" ");
+    let caption = format!(
+        "{}\n\n{}\n\n{}",
+        title,
+        clip.transcript.as_deref().unwrap_or("").trim(),
+        hashtags_str
+    )
+    .trim()
+    .to_string();
+
+    let caption_path = pack_dir.join("caption.txt");
+    let _ = std::fs::write(&caption_path, &caption);
+    files.push(caption_path.to_string_lossy().to_string());
+
+    Ok(serde_json::json!({
+        "clip_id": clip.id,
+        "pack_dir": pack_dir.to_string_lossy().to_string(),
+        "files": files,
+        "caption": caption,
+        "hashtags": viral.hashtags,
+    }))
+}
+
+#[tauri::command]
+async fn export_ready_pack(
+    clip_id: String,
+    output_dir: Option<String>,
+    preset_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    export_ready_pack_inner(
+        &state.app_handle,
+        &state.db,
+        &clip_id,
+        output_dir.as_deref(),
+        preset_id.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+async fn batch_schedule_approved(
+    mode: String,
+    platform: Option<String>,
+    cadence_hours: Option<u32>,
+    postiz_url: Option<String>,
+    api_key: Option<String>,
+    targets: Option<Vec<clipper::distribution::PostizTarget>>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let approved = clipper::clips::list_clips(&state.db, None, Some("approved"), 100)?;
+    if approved.is_empty() {
+        return Ok(serde_json::json!({
+            "mode": mode,
+            "processed": 0,
+            "items": [],
+            "message": "No approved clips waiting to schedule.",
+        }));
+    }
+
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    if mode == "export_pack" {
+        let batch_dir = app_data_dir.join("exports").join(format!(
+            "batch_{}",
+            chrono::Utc::now().format("%Y%m%d_%H%M%S")
+        ));
+        let batch_dir_str = batch_dir.to_string_lossy().to_string();
+        let mut packs = Vec::new();
+        for clip in &approved {
+            if let Ok(pack) = export_ready_pack_inner(
+                &state.app_handle,
+                &state.db,
+                &clip.id,
+                Some(&batch_dir_str),
+                None,
+            )
+            .await
+            {
+                packs.push(pack);
+            }
+        }
+        return Ok(serde_json::json!({
+            "mode": "export_pack",
+            "processed": packs.len(),
+            "batch_dir": batch_dir_str,
+            "items": packs,
+        }));
+    }
+
+    let step_hours = cadence_hours.unwrap_or(6).clamp(1, 168) as i64;
+    let plat = platform.unwrap_or_else(|| "tiktok".to_string());
+    let mut items = Vec::new();
+    let use_postiz = api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+        && targets.as_ref().is_some_and(|t| !t.is_empty());
+    let p_url = postiz_url.unwrap_or_else(|| read_string_pref(&state.db, "postiz_url", "https://api.postiz.com"));
+
+    for (idx, clip) in approved.iter().enumerate() {
+        let sched_dt = chrono::Utc::now() + chrono::Duration::hours(1 + (idx as i64) * step_hours);
+        let sched_iso = sched_dt.to_rfc3339();
+        let title = clip.title.clone().unwrap_or_else(|| "Gaming Highlight".to_string());
+
+        if use_postiz {
+            let key = api_key.as_deref().unwrap_or("");
+            let tgts = targets.as_deref().unwrap_or(&[]);
+            let mp4 = clip
+                .edited_clip_path
+                .as_deref()
+                .filter(|p| std::path::Path::new(p).exists())
+                .or_else(|| clip.clip_path.as_deref().filter(|p| std::path::Path::new(p).exists()));
+            let uploaded = if let Some(p) = mp4 {
+                clipper::distribution::upload_media_file(&p_url, key, std::path::Path::new(p))
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let post_res = clipper::distribution::create_multi_platform_post(
+                &p_url,
+                key,
+                tgts,
+                &title,
+                &title,
+                uploaded.as_ref(),
+                "schedule",
+                Some(&sched_iso),
+            )
+            .await;
+
+            if post_res.is_ok() {
+                if let Ok(conn) = state.db.conn() {
+                    for t in tgts {
+                        let _ = conn.execute(
+                            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at) VALUES (?1, ?2, ?3, 'scheduled', ?4)",
+                            rusqlite::params![uuid::Uuid::new_v4().to_string(), &clip.id, &t.identifier, &sched_iso],
+                        );
+                    }
+                }
+                items.push(serde_json::json!({
+                    "clip_id": clip.id,
+                    "title": title,
+                    "scheduled_at": sched_iso,
+                    "status": "scheduled",
+                }));
+            }
+        } else if let Ok(conn) = state.db.conn() {
+            let entry_id = uuid::Uuid::new_v4().to_string();
+            let _ = conn.execute(
+                "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at) VALUES (?1, ?2, ?3, 'scheduled', ?4)",
+                rusqlite::params![entry_id, &clip.id, &plat, &sched_iso],
+            );
+            items.push(serde_json::json!({
+                "clip_id": clip.id,
+                "title": title,
+                "platform": plat,
+                "scheduled_at": sched_iso,
+                "status": "scheduled",
+            }));
+        }
+    }
+
+    Ok(serde_json::json!({
+        "mode": mode,
+        "processed": items.len(),
+        "cadence_hours": step_hours,
+        "items": items,
+    }))
 }
 
 fn setup_file_logger(log_dir: &std::path::Path) {
@@ -3926,6 +5375,7 @@ pub fn run() {
             });
 
             reload_file_watcher(app.handle().clone());
+            clipper::telemetry::start_telemetry_recorder(app.handle().clone());
 
             Ok(())
         })
@@ -4032,6 +5482,24 @@ pub fn run() {
             list_processing_skills,
             save_processing_skill,
             delete_processing_skill,
+            list_game_skills,
+            generate_game_skill,
+            save_game_skill,
+            evolve_game_skill,
+            revert_game_skill,
+            get_game_calibration,
+            sync_game_viral_benchmarks,
+            get_telemetry_status,
+            get_telemetry_events,
+            generate_cs2_gsi_config,
+            build_themed_compilation,
+            list_native_assets,
+            list_brand_presets,
+            save_brand_preset,
+            delete_brand_preset,
+            export_ready_pack,
+            proxy_giphy_text,
+            batch_schedule_approved,
             unload_ai_resources,
             cancel_processing_job,
             get_processing_jobs,
@@ -4178,5 +5646,59 @@ mod job_lifecycle_tests {
         drop(conn);
         drop(db);
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn vram_aware_default_parallel_workers_respects_12gb_threshold_and_user_override() {
+        assert_eq!(recommended_workers_for_vram(8_192), 1);
+        assert_eq!(recommended_workers_for_vram(12_288), 1);
+        assert_eq!(recommended_workers_for_vram(12_500), 1);
+        assert_eq!(recommended_workers_for_vram(16_384), 2);
+        assert_eq!(recommended_workers_for_vram(24_576), 2);
+
+        let db = Database::open_in_memory().unwrap();
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO devices (id, gpu_vram_mb) VALUES ('dev-12g', 12288)",
+                [],
+            ).unwrap();
+        }
+        assert_eq!(default_parallel_workers(&db), 1);
+
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "UPDATE devices SET gpu_vram_mb = 24576 WHERE id = 'dev-12g'",
+                [],
+            ).unwrap();
+        }
+        assert_eq!(default_parallel_workers(&db), 2);
+
+        // Explicit user preference overrides VRAM default
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO user_preferences (key, value) VALUES ('parallel_workers', '3')",
+                [],
+            ).unwrap();
+        }
+        assert_eq!(default_parallel_workers(&db), 3);
+    }
+
+    #[test]
+    fn db_migrations_create_game_events_viral_benchmarks_and_brand_presets() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.conn().unwrap();
+        for tbl in ["game_events", "viral_benchmarks", "brand_presets"] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    rusqlite::params![tbl],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "missing table {}", tbl);
+        }
     }
 }

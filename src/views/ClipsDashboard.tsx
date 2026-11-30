@@ -95,6 +95,50 @@ function videoBasename(path: string): string {
   return path.split(/[/\\]/).pop() || path;
 }
 
+interface ThemedMontageGroup {
+  key: string;
+  theme: string;
+  clipIds: string[];
+  count: number;
+}
+
+interface CompilationResult {
+  clip_id: string;
+  output_path: string;
+  clips_used: number;
+  duration_ms: number;
+}
+
+function buildThemedGroups(clips: Clip[]): ThemedMontageGroup[] {
+  const buckets = new Map<string, { theme: string; clips: Clip[] }>();
+  for (const clip of clips) {
+    if (clip.status === "rejected") continue;
+    const rawTheme = (clip.collection_theme ?? "").trim();
+    if (!rawTheme) continue;
+    const key = rawTheme.toLowerCase();
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.clips.push(clip);
+    } else {
+      buckets.set(key, { theme: rawTheme, clips: [clip] });
+    }
+  }
+  const groups: ThemedMontageGroup[] = [];
+  for (const [key, bucket] of buckets.entries()) {
+    if (bucket.clips.length < 2) continue;
+    const ordered = [...bucket.clips].sort(
+      (a, b) => (b.composite_score ?? 0) - (a.composite_score ?? 0)
+    );
+    groups.push({
+      key,
+      theme: bucket.theme,
+      clipIds: ordered.map(c => c.id),
+      count: ordered.length,
+    });
+  }
+  return groups.sort((a, b) => b.count - a.count || a.theme.localeCompare(b.theme));
+}
+
 export function ClipsDashboard() {
   const navigate = useNavigate();
   const [clips, setClips] = useState<Clip[]>([]);
@@ -106,6 +150,7 @@ export function ClipsDashboard() {
   const [moodSort, setMoodSort] = useState<MoodKey>("viral");
   const [groupByVideo, setGroupByVideo] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [buildingThemeKey, setBuildingThemeKey] = useState<string | null>(null);
 
   const loadClips = useCallback(async () => {
     try {
@@ -153,6 +198,30 @@ export function ClipsDashboard() {
 
   const approved = clips.filter(c => c.status === "approved").length;
   const pending = clips.filter(c => c.status === "detected" || c.status === "scored").length;
+  const themedGroups = buildThemedGroups(clips);
+
+  const handleBuildMontage = async (group: ThemedMontageGroup) => {
+    if (buildingThemeKey) return;
+    setBuildingThemeKey(group.key);
+    toast.info(`Building "${group.theme}" montage from ${group.count} clips...`);
+    try {
+      const res = await invoke<CompilationResult>("build_themed_compilation", {
+        theme: group.theme,
+        clipIds: group.clipIds,
+        transition: "fade",
+        titleCard: group.theme,
+      });
+      const secs = Math.round((res?.duration_ms ?? 0) / 1000);
+      toast.success(
+        `Montage ready: "${group.theme}" (${res?.clips_used ?? group.count} clips${secs > 0 ? `, ${secs}s` : ""})`
+      );
+      await loadClips();
+    } catch (e) {
+      toast.error(`Montage build failed: ${e}`);
+    } finally {
+      setBuildingThemeKey(null);
+    }
+  };
 
   const groupedEntries: Array<[string, Clip[]]> = groupByVideo
     ? Object.entries(
@@ -299,6 +368,43 @@ export function ClipsDashboard() {
           </Button>
         ))}
       </div>
+
+      {themedGroups.length > 0 && (
+        <Card className="border-primary/30 bg-primary/5">
+          <CardContent className="py-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold">Themed Montages Ready</span>
+              <span className="text-[11px] text-muted-foreground">
+                1-click crossfade compilation with loudness normalization
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {themedGroups.map(group => {
+                const isBuilding = buildingThemeKey === group.key;
+                return (
+                  <div
+                    key={group.key}
+                    className="flex items-center gap-2 rounded-md border border-border bg-background/80 px-2.5 py-1.5 text-xs"
+                  >
+                    <Badge variant="secondary" className="text-[11px]">
+                      {group.theme} ({group.count} clips)
+                    </Badge>
+                    <Button
+                      size="sm"
+                      variant="default"
+                      className="text-xs h-6 px-2.5"
+                      disabled={buildingThemeKey !== null}
+                      onClick={() => handleBuildMontage(group)}
+                    >
+                      {isBuilding ? "Building..." : "Build Montage"}
+                    </Button>
+                  </div>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       <div className="space-y-3">
         {sortedClips.length === 0 && (

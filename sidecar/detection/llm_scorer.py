@@ -1,7 +1,8 @@
-"""Local Ollama (Qwen3) calibrated highlight scoring, standalone vs compilation classification,
-continuous user feedback injection, and structured AI edit-plan generation."""
+"""Local Ollama (Qwen3 + optional local Vision-LLM) calibrated highlight scoring,
+Game Skill + Playstyle composition, telemetry & viral benchmark injection, and edit plans."""
 from __future__ import annotations
 
+import base64
 import json
 import threading
 import urllib.request
@@ -9,6 +10,9 @@ from typing import Callable, Optional
 
 _GAME_DISPLAY_NAMES: dict[str, str] = {
     "league": "League of Legends",
+    "tft": "Teamfight Tactics",
+    "pubg": "PUBG: Battlegrounds",
+    "warzone": "Call of Duty: Warzone",
     "valorant": "Valorant",
     "cs2": "Counter-Strike 2",
     "fortnite": "Fortnite",
@@ -16,28 +20,129 @@ _GAME_DISPLAY_NAMES: dict[str, str] = {
     "overwatch": "Overwatch 2",
     "minecraft": "Minecraft",
     "tarkov": "Escape from Tarkov",
+    "arc-raiders": "ARC Raiders",
+    "project-zomboid": "Project Zomboid",
+    "peak": "PEAK",
+    "roblox": "Roblox",
     "poe": "Path of Exile",
     "runescape": "RuneScape",
     "cod": "Call of Duty",
 }
 
+_VISION_MODEL_PREFIXES = (
+    "qwen2.5vl",
+    "qwen2-vl",
+    "llama3.2-vision",
+    "llava",
+    "minicpm-v",
+)
 
-def _check_ollama_model(ollama_url: str, preferred_model: str) -> Optional[str]:
+_VALID_SFX_CUES = (
+    "none",
+    "vine_boom",
+    "airhorn",
+    "sad_violin",
+    "bruh",
+    "mlg_hitmarker",
+    "ding",
+)
+
+
+def _list_ollama_models(ollama_url: str) -> list[str]:
     base = ollama_url.rstrip("/")
     try:
         with urllib.request.urlopen(f"{base}/api/tags", timeout=2.5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-        if not models:
-            return None
-        if preferred_model in models:
-            return preferred_model
-        for m in models:
-            if m.startswith(preferred_model.split(":")[0]):
-                return m
-        return models[0]
+        return [m.get("name", "") for m in data.get("models", []) if m.get("name")]
     except Exception:
+        return []
+
+
+def _check_ollama_model(ollama_url: str, preferred_model: str) -> Optional[str]:
+    models = _list_ollama_models(ollama_url)
+    if not models:
         return None
+    if preferred_model in models:
+        return preferred_model
+    for m in models:
+        if m.startswith(preferred_model.split(":")[0]):
+            return m
+    return models[0]
+
+
+def _detect_vision_model(
+    ollama_url: str,
+    preferred_vision_model: Optional[str] = None,
+) -> Optional[str]:
+    """Check Ollama /api/tags for an installed local vision model (qwen2.5vl, llama3.2-vision, llava, or explicit)."""
+    pref = (preferred_vision_model or "").strip()
+    if pref.lower() in ("none", "off", "false", "disabled"):
+        return None
+
+    models = _list_ollama_models(ollama_url)
+    if not models:
+        return None
+
+    if pref and pref.lower() != "auto":
+        if pref in models:
+            return pref
+        pref_base = pref.split(":")[0].lower()
+        for m in models:
+            if m.lower().startswith(pref_base):
+                return m
+
+    for prefix in _VISION_MODEL_PREFIXES:
+        for m in models:
+            if m.lower().startswith(prefix):
+                return m
+    return None
+
+
+def _extract_clip_keyframes_b64(
+    video_path: str,
+    start_ms: int,
+    peak_ms: int,
+    end_ms: int,
+    max_width: int = 512,
+) -> list[str]:
+    """Extract up to 3 lightweight 512px JPEG keyframes (start, peak, end) as base64 strings."""
+    if not video_path:
+        return []
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(video_path)
+        if not cap.isOpened():
+            return []
+        try:
+            dur = max(1000, int(end_ms) - int(start_ms))
+            t_start = int(start_ms) + min(1500, int(dur * 0.15))
+            t_peak = max(int(start_ms), min(int(end_ms), int(peak_ms)))
+            t_end = max(t_start, int(end_ms) - min(1500, int(dur * 0.15)))
+
+            timestamps: list[int] = []
+            for t in (t_start, t_peak, t_end):
+                if all(abs(t - prev) >= 300 for prev in timestamps):
+                    timestamps.append(t)
+
+            images: list[str] = []
+            for ts in timestamps[:3]:
+                cap.set(cv2.CAP_PROP_POS_MSEC, float(ts))
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    continue
+                h, w = frame.shape[:2]
+                if w > max_width and w > 0:
+                    scale = max_width / float(w)
+                    frame = cv2.resize(frame, (max_width, max(1, int(round(h * scale)))))
+                ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                if ok and buf is not None:
+                    images.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+            return images
+        finally:
+            cap.release()
+    except Exception:
+        return []
 
 
 def _clamp_score(val: object, fallback: int) -> int:
@@ -54,6 +159,34 @@ def _format_feedback_block(feedback_context: Optional[dict]) -> str:
     if not feedback_context:
         return ""
     lines: list[str] = []
+
+    sw = feedback_context.get("signal_weights")
+    if isinstance(sw, dict) and sw:
+        parts: list[str] = []
+        for k, label in (
+            ("audio_scale", "Audio"),
+            ("motion_scale", "Motion"),
+            ("scene_scale", "Scene"),
+            ("reaction_scale", "Reaction"),
+        ):
+            if k in sw:
+                try:
+                    parts.append(f"{label} {float(sw[k]):.2f}x")
+                except (TypeError, ValueError):
+                    pass
+        if "score_bias" in sw:
+            try:
+                parts.append(f"Score bias {float(sw['score_bias']):+.1f}")
+            except (TypeError, ValueError):
+                pass
+        if "standalone_bar_shift" in sw:
+            try:
+                parts.append(f"Standalone bar {float(sw['standalone_bar_shift']):+.1f}")
+            except (TypeError, ValueError):
+                pass
+        if parts:
+            lines.append("Learned creator signal calibration: " + ", ".join(parts))
+
     rejected = feedback_context.get("rejected_examples") or []
     approved = feedback_context.get("approved_examples") or []
 
@@ -71,6 +204,34 @@ def _format_feedback_block(feedback_context: Optional[dict]) -> str:
             lines.append(f"  - APPROVED '{title}': {reason}")
 
     return ("\n" + "\n".join(lines) + "\n") if lines else ""
+
+
+def _format_viral_benchmark_block(viral_benchmark: Optional[dict]) -> str:
+    if not viral_benchmark or not isinstance(viral_benchmark, dict):
+        return ""
+    lines: list[str] = []
+    median_dur = viral_benchmark.get("median_duration_s")
+    if median_dur:
+        try:
+            lines.append(f"- Winning viral clip duration for this game: ~{float(median_dur):.0f}s")
+        except (TypeError, ValueError):
+            pass
+    hooks = viral_benchmark.get("top_hooks") or viral_benchmark.get("opening_hooks") or []
+    if hooks:
+        cleaned = [str(h).strip() for h in hooks[:5] if str(h).strip()]
+        if cleaned:
+            lines.append("- Top opening hooks: " + "; ".join(cleaned))
+    hashtags = viral_benchmark.get("hashtags") or viral_benchmark.get("trending_hashtags") or []
+    if hashtags:
+        cleaned_tags = [str(h).strip() for h in hashtags[:8] if str(h).strip()]
+        if cleaned_tags:
+            lines.append("- Active trending hashtags: " + ", ".join(cleaned_tags))
+    summary = str(viral_benchmark.get("summary") or "").strip()
+    if summary:
+        lines.append(f"- Community pulse: {summary[:300]}")
+    if not lines:
+        return ""
+    return "\nLIVE VIRAL BENCHMARK PULSE:\n" + "\n".join(lines) + "\n"
 
 
 def unload_ollama_model(ollama_url: str, model_name: Optional[str] = None) -> list[str]:
@@ -155,14 +316,30 @@ def _build_system_prompt(
     feedback_block: str,
     skill_name: Optional[str] = None,
     skill_prompt: Optional[str] = None,
+    game_skill: Optional[dict] = None,
+    viral_benchmark: Optional[dict] = None,
 ) -> str:
-    """Shared system prompt so Ollama KV-caches rubric + skill + feedback across clips."""
+    """Shared system prompt composing Game Skill + Playstyle Skill + Viral Pulse + Feedback."""
+    game_skill_block = ""
+    if game_skill and isinstance(game_skill, dict):
+        body = str(game_skill.get("body") or "").strip()
+        if body:
+            ver = game_skill.get("version", 1)
+            genre = game_skill.get("genre", "generic")
+            game_skill_block = (
+                f"\nGAME SKILL RUBRIC ({game_label}, genre={genre}, v{ver}):\n"
+                f"{body[:1800]}\n"
+            )
+
     skill_block = ""
     if skill_prompt and skill_prompt.strip():
         skill_block = (
-            f"\nACTIVE PROCESSING SKILL ({skill_name or 'Custom Skill'}):\n"
+            f"\nACTIVE PLAYSTYLE SKILL ({skill_name or 'Custom Skill'}):\n"
             f"{skill_prompt.strip()[:1600]}\n"
         )
+
+    viral_block = _format_viral_benchmark_block(viral_benchmark)
+
     return (
         f"You are a strict, seasoned gaming clip editor grading candidate clips from {game_label}.\n"
         "SCORING RUBRIC (DO NOT INFLATE SCORES):\n"
@@ -171,23 +348,57 @@ def _build_system_prompt(
         "- 72-87: Solid clip with clear entertainment or mechanical value.\n"
         "- 50-71: Situational moment (frustration, quick laugh, brief skirmish) that is weak alone and belongs in a themed COMPILATION or MONTAGE.\n"
         "- 0-49: Filler / unwatchable / skip.\n"
+        f"{game_skill_block}"
         f"{skill_block}"
+        f"{viral_block}"
         f"{feedback_block}"
         "Respond ONLY with valid JSON."
     )
 
 
-def _format_clip_spec(clip: dict) -> str:
+def _overlapping_telemetry_labels(
+    clip: dict,
+    telemetry_events: Optional[list[dict]] = None,
+) -> list[str]:
+    start_ms = int(clip.get("start_time_ms", 0)) - 2000
+    end_ms = int(clip.get("end_time_ms", start_ms + int(clip.get("duration_ms", 10000)))) + 2000
+    labels: list[str] = []
+    seen: set[str] = set()
+
+    sources: list[dict] = []
+    if isinstance(clip.get("telemetry_events"), list):
+        sources.extend(e for e in clip["telemetry_events"] if isinstance(e, dict))
+    if telemetry_events:
+        for ev in telemetry_events:
+            if not isinstance(ev, dict) or ev.get("timestamp_ms") is None:
+                continue
+            ts = int(ev["timestamp_ms"])
+            if start_ms <= ts <= end_ms:
+                sources.append(ev)
+
+    for ev in sources:
+        lbl = str(ev.get("label") or ev.get("event_type") or "").strip()
+        if lbl and lbl.lower() not in seen:
+            seen.add(lbl.lower())
+            labels.append(lbl)
+    return labels
+
+
+def _format_clip_spec(clip: dict, telemetry_events: Optional[list[dict]] = None) -> str:
     dur_s = round(clip.get("duration_ms", 10000) / 1000.0, 1)
     start_s = int(clip.get("start_time_ms", 0) // 1000)
     ts_str = f"{start_s // 60:02d}:{start_s % 60:02d}"
     transcript = (clip.get("transcript") or "").strip()
     signal_summary = clip.get("signal_summary") or clip.get("signal") or "audio/video highlight"
-    return (
-        f"Clip timestamp: {ts_str} ({dur_s}s duration)\n"
-        f"Measured signals: {signal_summary}\n"
-        f"Spoken voice transcript: {transcript if transcript else '(no clear speech detected)'}"
-    )
+    lines = [
+        f"Clip timestamp: {ts_str} ({dur_s}s duration)",
+        f"Measured signals: {signal_summary}",
+    ]
+    tel_labels = _overlapping_telemetry_labels(clip, telemetry_events)
+    if tel_labels:
+        lines.append(f"Verified game telemetry: {', '.join(tel_labels[:6])}")
+    lines.append(f"Spoken voice transcript: {transcript if transcript else '(no clear speech detected)'}")
+    return "\n".join(lines)
 
 
 _CLIP_JSON_SCHEMA = (
@@ -199,7 +410,7 @@ _CLIP_JSON_SCHEMA = (
     '  "viral": 0-100 integer,\n'
     '  "format_recommendation": "standalone" | "montage" | "compilation" | "skip",\n'
     '  "collection_theme": "Short theme if montage/compilation (e.g. Frustrating Moments, Teamfight Chaos, Clutch Plays, Funny Comms)",\n'
-    '  "what_happened": "1-2 concise sentences grounded strictly in transcript and signals",\n'
+    '  "what_happened": "1-2 concise sentences grounded strictly in transcript, visuals, and signals",\n'
     '  "why_scored": "1 honest sentence explaining why it scored high or low and whether it stands alone or needs a compilation",\n'
     '  "mood_fit": {"skill": "short note", "funny": "short note", "montage": "short note", "viral": "short note"},\n'
     '  "edit_suggestion": "1 concrete edit recommendation",\n'
@@ -210,7 +421,10 @@ _CLIP_JSON_SCHEMA = (
     '    "transition": "cut" | "fade" | "zoom" | "glitch",\n'
     '    "zoom_peak": true | false,\n'
     '    "vertical_crop": false,\n'
-    '    "voice_mod": "none"\n'
+    '    "voice_mod": "none",\n'
+    '    "meme_text": "Optional 1-3 word punchline (e.g. COOKED, CLUTCH, NO WAY) or null",\n'
+    '    "meme_sticker_query": "Optional short reaction sticker search term or null",\n'
+    '    "sfx_cue": "none" | "vine_boom" | "airhorn" | "sad_violin" | "bruh" | "mlg_hitmarker" | "ding"\n'
     "  }\n"
     "}"
 )
@@ -226,20 +440,42 @@ def _score_single_clip_ollama(
     skill_prompt: Optional[str] = None,
     timeout_s: int = 45,
     cancel_event: Optional[threading.Event] = None,
+    game_skill: Optional[dict] = None,
+    viral_benchmark: Optional[dict] = None,
+    telemetry_events: Optional[list[dict]] = None,
+    images_b64: Optional[list[str]] = None,
 ) -> tuple[Optional[dict], str, str]:
     base = ollama_url.rstrip("/")
-    sys_prompt = _build_system_prompt(game_label, feedback_block, skill_name, skill_prompt)
+    sys_prompt = _build_system_prompt(
+        game_label,
+        feedback_block,
+        skill_name,
+        skill_prompt,
+        game_skill=game_skill,
+        viral_benchmark=viral_benchmark,
+    )
+    vision_note = (
+        "\nKeyframes attached (start, peak, end): verify whether real gameplay/action is visible "
+        "rather than lobby/menu/grey death screen.\n"
+        if images_b64
+        else ""
+    )
     user_prompt = (
-        f"{_format_clip_spec(clip)}\n\n"
+        f"{_format_clip_spec(clip, telemetry_events=telemetry_events)}\n"
+        f"{vision_note}\n"
         f"Return valid JSON matching this exact schema:\n{_CLIP_JSON_SCHEMA}"
     )
     full_prompt_log = f"[SYSTEM]\n{sys_prompt}\n\n[USER]\n{user_prompt}"
+
+    user_msg: dict = {"role": "user", "content": user_prompt}
+    if images_b64:
+        user_msg["images"] = list(images_b64[:3])
 
     payload = json.dumps({
         "model": model_name,
         "messages": [
             {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": user_prompt},
+            user_msg,
         ],
         "stream": False,
         "think": False,
@@ -247,7 +483,7 @@ def _score_single_clip_ollama(
         "keep_alive": "2m",
         "options": {
             "temperature": 0.25,
-            "num_predict": 450,
+            "num_predict": 480,
         },
     }).encode("utf-8")
 
@@ -279,13 +515,23 @@ def _score_batch_clips_ollama(
     skill_prompt: Optional[str] = None,
     timeout_s: int = 110,
     cancel_event: Optional[threading.Event] = None,
+    game_skill: Optional[dict] = None,
+    viral_benchmark: Optional[dict] = None,
+    telemetry_events: Optional[list[dict]] = None,
 ) -> tuple[dict[int, dict], str, str]:
     """Score up to 4 clips in one KV-cached Ollama request to cut HTTP & prompt overhead ~3x."""
     base = ollama_url.rstrip("/")
-    sys_prompt = _build_system_prompt(game_label, feedback_block, skill_name, skill_prompt)
+    sys_prompt = _build_system_prompt(
+        game_label,
+        feedback_block,
+        skill_name,
+        skill_prompt,
+        game_skill=game_skill,
+        viral_benchmark=viral_benchmark,
+    )
     items_txt = []
     for i, clip in enumerate(batch):
-        items_txt.append(f"--- CLIP index={i} ---\n{_format_clip_spec(clip)}")
+        items_txt.append(f"--- CLIP index={i} ---\n{_format_clip_spec(clip, telemetry_events=telemetry_events)}")
     user_prompt = (
         f"Grade all {len(batch)} clips below independently.\n\n"
         + "\n\n".join(items_txt)
@@ -307,7 +553,7 @@ def _score_batch_clips_ollama(
         "keep_alive": "2m",
         "options": {
             "temperature": 0.25,
-            "num_predict": min(2200, 460 * len(batch)),
+            "num_predict": min(2400, 500 * len(batch)),
         },
     }).encode("utf-8")
 
@@ -338,6 +584,17 @@ def _score_batch_clips_ollama(
             if 0 <= idx_int < len(batch) and idx_int not in by_idx:
                 by_idx[idx_int] = item
     return by_idx, full_prompt_log, content
+
+
+def _clean_short_optional(val: object, max_len: int = 28, max_words: int = 4) -> Optional[str]:
+    if val is None:
+        return None
+    txt = str(val).strip().strip("\"'")
+    if not txt or txt.lower() in ("none", "null", "n/a", "nil"):
+        return None
+    words = txt.split()[:max_words]
+    out = " ".join(words)[:max_len].strip()
+    return out or None
 
 
 def _apply_llm_result_to_clip(
@@ -379,6 +636,7 @@ def _apply_llm_result_to_clip(
 
     raw_plan = llm.get("edit_plan")
     edit_plan = raw_plan if isinstance(raw_plan, dict) else {}
+    raw_sfx = str(edit_plan.get("sfx_cue") or "none").lower().strip()
     normalized_plan = {
         "captions_on": bool(edit_plan.get("captions_on", bool(clip.get("transcript")))),
         "caption_style": str(edit_plan.get("caption_style") or "bold") if str(edit_plan.get("caption_style") or "bold") in ("bold", "bar", "karaoke", "hormozi") else "bold",
@@ -386,6 +644,9 @@ def _apply_llm_result_to_clip(
         "zoom_peak": bool(edit_plan.get("zoom_peak", True)),
         "vertical_crop": bool(edit_plan.get("vertical_crop", False)),
         "voice_mod": str(edit_plan.get("voice_mod") or "none") if str(edit_plan.get("voice_mod") or "none") in ("none", "deep", "chipmunk", "echo", "reverb", "slowmo") else "none",
+        "meme_text": _clean_short_optional(edit_plan.get("meme_text"), max_len=24, max_words=3),
+        "meme_sticker_query": _clean_short_optional(edit_plan.get("meme_sticker_query"), max_len=36, max_words=5),
+        "sfx_cue": raw_sfx if raw_sfx in _VALID_SFX_CUES else "none",
     }
     clip["edit_plan"] = normalized_plan
 
@@ -423,10 +684,15 @@ def score_clips_with_ollama(
     skill_prompt: Optional[str] = None,
     unload_on_exit: bool = True,
     batch_size: int = 4,
+    game_skill: Optional[dict] = None,
+    viral_benchmark: Optional[dict] = None,
+    telemetry_events: Optional[list[dict]] = None,
+    video_path: Optional[str] = None,
+    vision_model: Optional[str] = None,
 ) -> tuple[list[dict], bool]:
-    """Enrich merged clips with calibrated Qwen3 scores using KV-cached batched prompts.
+    """Enrich merged clips with calibrated Qwen3 (or optional local Vision-LLM) scores.
 
-    Serializes GPU access via gpu_gate so Whisper is evicted before Qwen3 loads (no VRAM paging).
+    Serializes GPU access via gpu_gate so Whisper is evicted before Ollama loads (no VRAM paging).
     """
     from .gpu_gate import acquire_gpu_stage
 
@@ -439,11 +705,26 @@ def score_clips_with_ollama(
             progress_cb(1.0, "Scored clips with multi-signal engine (Ollama offline)")
         return clips, False
 
-    game_label = _GAME_DISPLAY_NAMES.get((game_id or "").lower(), game_id or "Gaming")
+    active_vision_model: Optional[str] = None
+    if vision_model and str(vision_model).strip().lower() not in ("none", "off", "false", "disabled") and video_path:
+        active_vision_model = _detect_vision_model(ollama_url, vision_model)
+
+    game_label = (
+        (game_skill.get("game_name") if isinstance(game_skill, dict) else None)
+        or _GAME_DISPLAY_NAMES.get((game_id or "").lower(), game_id or "Gaming")
+    )
     feedback_block = _format_feedback_block(feedback_context)
     scored_count = 0
     total = len(clips)
-    effective_batch = max(1, min(6, batch_size))
+    effective_batch = 1 if active_vision_model else max(1, min(6, batch_size))
+
+    extra_kwargs: dict = {}
+    if game_skill is not None:
+        extra_kwargs["game_skill"] = game_skill
+    if viral_benchmark is not None:
+        extra_kwargs["viral_benchmark"] = viral_benchmark
+    if telemetry_events is not None:
+        extra_kwargs["telemetry_events"] = telemetry_events
 
     wait_cb = (lambda msg: progress_cb(0.0, msg)) if progress_cb else None
     with acquire_gpu_stage("ollama", ollama_url=ollama_url, cancel_event=cancel_event, wait_cb=wait_cb):
@@ -455,11 +736,12 @@ def score_clips_with_ollama(
 
                 batch = clips[pos:pos + effective_batch]
                 end_num = pos + len(batch)
+                display_model = active_vision_model or model_name
                 if progress_cb:
                     label = (
-                        f"Scoring clips {pos + 1}-{end_num} / {total} with {model_name}..."
+                        f"Scoring clips {pos + 1}-{end_num} / {total} with {display_model}..."
                         if len(batch) > 1
-                        else f"Scoring clip {pos + 1} / {total} with {model_name}..."
+                        else f"Scoring clip {pos + 1} / {total} with {display_model}..."
                     )
                     progress_cb(pos / max(1, total), label)
 
@@ -474,6 +756,7 @@ def score_clips_with_ollama(
                             ollama_url, model_name, batch, game_label, feedback_block,
                             skill_name=skill_name, skill_prompt=skill_prompt,
                             timeout_s=call_timeout, cancel_event=cancel_event,
+                            **extra_kwargs,
                         )
                     except InterruptedError:
                         raise
@@ -492,7 +775,41 @@ def score_clips_with_ollama(
                         scored_count += 1
                         continue
 
-                    # Single-clip path (for 1-clip batches or fallback for any missing item in a batch)
+                    # Optional local Vision-LLM path with transparent fallback to text-only model_name
+                    if active_vision_model and video_path:
+                        try:
+                            keyframes = _extract_clip_keyframes_b64(
+                                video_path,
+                                int(clip.get("start_time_ms", 0)),
+                                int(clip.get("timestamp_ms", clip.get("start_time_ms", 0))),
+                                int(clip.get("end_time_ms", clip.get("start_time_ms", 0) + 10000)),
+                            )
+                            if keyframes:
+                                v_llm, v_prompt, v_raw = _score_single_clip_ollama(
+                                    ollama_url,
+                                    active_vision_model,
+                                    clip,
+                                    game_label,
+                                    feedback_block,
+                                    skill_name=skill_name,
+                                    skill_prompt=skill_prompt,
+                                    timeout_s=95 if (pos + local_idx) == 0 else 60,
+                                    cancel_event=cancel_event,
+                                    images_b64=keyframes,
+                                    **extra_kwargs,
+                                )
+                                if v_llm:
+                                    _apply_llm_result_to_clip(
+                                        clip, v_llm, active_vision_model, skill_name, v_prompt, v_raw
+                                    )
+                                    scored_count += 1
+                                    continue
+                        except InterruptedError:
+                            raise
+                        except Exception:
+                            pass
+
+                    # Single-clip text path (1-clip batches, batch fallback, or vision fallback)
                     try:
                         call_timeout = 95 if (pos + local_idx) == 0 else 45
                         try:
@@ -500,6 +817,7 @@ def score_clips_with_ollama(
                                 ollama_url, model_name, clip, game_label, feedback_block,
                                 skill_name=skill_name, skill_prompt=skill_prompt,
                                 timeout_s=call_timeout, cancel_event=cancel_event,
+                                **extra_kwargs,
                             )
                         except InterruptedError:
                             raise
@@ -510,6 +828,7 @@ def score_clips_with_ollama(
                                 ollama_url, model_name, clip, game_label, feedback_block,
                                 skill_name=skill_name, skill_prompt=skill_prompt,
                                 timeout_s=60, cancel_event=cancel_event,
+                                **extra_kwargs,
                             )
                         if single_llm:
                             _apply_llm_result_to_clip(
@@ -525,8 +844,11 @@ def score_clips_with_ollama(
         finally:
             if unload_on_exit:
                 unload_ollama_model(ollama_url, model_name)
+                if active_vision_model and active_vision_model != model_name:
+                    unload_ollama_model(ollama_url, active_vision_model)
 
     clips.sort(key=lambda c: (c.get("composite_score", 0.0), c.get("confidence", 0.0)), reverse=True)
     if progress_cb:
-        progress_cb(1.0, f"Scored {scored_count} / {total} clips with {model_name}")
+        final_model = active_vision_model or model_name
+        progress_cb(1.0, f"Scored {scored_count} / {total} clips with {final_model}")
     return clips, scored_count > 0

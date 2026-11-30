@@ -12,6 +12,35 @@ import type { Clip } from "@/types";
 const MOOD_KEYS = ["skill", "funny", "montage", "viral"] as const;
 type MoodKey = (typeof MOOD_KEYS)[number];
 
+const CRITIQUE_CHIPS = [
+  "Just loud noise",
+  "Compilation only",
+  "Missed the real play",
+  "Wrong moment",
+  "Too long / slow",
+] as const;
+
+interface GameCalibration {
+  game_id: string;
+  stats: Record<string, number>;
+  signal_weights: {
+    audio_scale: number;
+    scene_scale: number;
+    motion_scale: number;
+    reaction_scale: number;
+    score_bias: number;
+    standalone_bar_shift: number;
+  };
+  feedback_since_evolution: number;
+  evolve_threshold: number;
+}
+
+interface GameSkillVersionSummary {
+  game_id: string;
+  game_name: string;
+  version: number;
+}
+
 function scoreTone(score: number): string {
   if (score >= 85) return "text-green-400";
   if (score >= 70) return "text-blue-400";
@@ -123,6 +152,26 @@ export function ReviewQueue() {
   const [viewMode, setViewMode] = useState<"original" | "ai">("original");
   const [generatingAiEdit, setGeneratingAiEdit] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [calibration, setCalibration] = useState<GameCalibration | null>(null);
+  const [skillVersion, setSkillVersion] = useState<number | null>(null);
+  const [evolvingSkill, setEvolvingSkill] = useState(false);
+
+  const loadCalibration = useCallback(async (gameId: string | null | undefined) => {
+    const effectiveId = (gameId && gameId.trim()) ? gameId : "generic";
+    try {
+      const cal = await invoke<GameCalibration>("get_game_calibration", { gameId: effectiveId });
+      setCalibration(cal);
+    } catch {
+      setCalibration(null);
+    }
+    try {
+      const skills = await invoke<GameSkillVersionSummary[]>("list_game_skills");
+      const matched = skills.find(s => s.game_id.toLowerCase() === effectiveId.toLowerCase());
+      setSkillVersion(matched ? matched.version : null);
+    } catch {
+      setSkillVersion(null);
+    }
+  }, []);
 
   const loadPending = useCallback(async () => {
     try {
@@ -161,6 +210,10 @@ export function ReviewQueue() {
       .catch(() => setSignals([]));
   }, [clip?.id]);
 
+  useEffect(() => {
+    loadCalibration(clip?.game_id);
+  }, [clip?.game_id, loadCalibration]);
+
   const handleAction = useCallback(async (action: "approve" | "reject" | "skip" | "favorite") => {
     if (!clip) return;
 
@@ -184,6 +237,7 @@ export function ReviewQueue() {
           action === "favorite" ? "Clip favorited & approved" :
           "Clip approved"
         );
+        loadCalibration(clip.game_id);
       } catch (e) {
         toast.error(`Feedback failed: ${e}`);
         return;
@@ -204,7 +258,7 @@ export function ReviewQueue() {
         return remaining;
       });
     }
-  }, [clip, feedbackOpen, feedbackText]);
+  }, [clip, feedbackOpen, feedbackText, loadCalibration]);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -239,6 +293,7 @@ export function ReviewQueue() {
       setFeedbackState(prev => ({ ...prev, [clip.id]: "agreed" }));
       setFeedbackOpen(false);
       toast.success("Agreed with AI rationale — saved to learning profile");
+      loadCalibration(clip.game_id);
     } catch (e) {
       toast.error(`Failed to save agreement: ${e}`);
     } finally {
@@ -265,10 +320,43 @@ export function ReviewQueue() {
       setFeedbackOpen(false);
       setFeedbackText("");
       toast.success("Feedback saved — future AI scoring will calibrate from this");
+      loadCalibration(clip.game_id);
     } catch (e) {
       toast.error(`Failed to submit feedback: ${e}`);
     } finally {
       setSubmittingFeedback(false);
+    }
+  };
+
+  const handleCritiqueChip = (chip: string) => {
+    setFeedbackText(prev => {
+      const trimmed = prev.trim();
+      if (!trimmed) return chip;
+      if (trimmed.toLowerCase().includes(chip.toLowerCase())) return prev;
+      return `${trimmed}; ${chip}`;
+    });
+  };
+
+  const handleEvolveSkill = async () => {
+    if (!clip || evolvingSkill) return;
+    const targetGameId = clip.game_id || "generic";
+    setEvolvingSkill(true);
+    try {
+      const res = await invoke<{ skill: { version: number; game_name?: string }; changes_summary: string }>("evolve_game_skill", {
+        gameId: targetGameId,
+      });
+      const nextVer = res?.skill?.version;
+      if (typeof nextVer === "number") {
+        setSkillVersion(nextVer);
+      }
+      toast.success(
+        `Game Skill evolved to v${nextVer ?? "new"}${res?.changes_summary ? ` — ${res.changes_summary}` : ""}`
+      );
+      await loadCalibration(targetGameId);
+    } catch (e) {
+      toast.error(`Skill evolution failed: ${e}`);
+    } finally {
+      setEvolvingSkill(false);
     }
   };
 
@@ -551,6 +639,23 @@ export function ReviewQueue() {
                 )}
                 {feedbackOpen && (
                   <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap gap-1" aria-label="Quick critique tags">
+                      {CRITIQUE_CHIPS.map(chip => {
+                        const selected = feedbackText.toLowerCase().includes(chip.toLowerCase());
+                        return (
+                          <Button
+                            key={chip}
+                            type="button"
+                            size="sm"
+                            variant={selected ? "default" : "outline"}
+                            className="text-[11px] h-6 px-2"
+                            onClick={() => handleCritiqueChip(chip)}
+                          >
+                            {chip}
+                          </Button>
+                        );
+                      })}
+                    </div>
                     <textarea
                       className="w-full text-xs bg-muted rounded p-2 resize-none h-20"
                       placeholder="What did the AI get wrong? (e.g. better for a montage, weak standalone)"
@@ -597,6 +702,23 @@ export function ReviewQueue() {
                 </div>
                 {feedbackOpen && (
                   <div className="space-y-2 pt-1">
+                    <div className="flex flex-wrap gap-1" aria-label="Quick critique tags">
+                      {CRITIQUE_CHIPS.map(chip => {
+                        const selected = feedbackText.toLowerCase().includes(chip.toLowerCase());
+                        return (
+                          <Button
+                            key={chip}
+                            type="button"
+                            size="sm"
+                            variant={selected ? "default" : "outline"}
+                            className="text-[11px] h-6 px-2"
+                            onClick={() => handleCritiqueChip(chip)}
+                          >
+                            {chip}
+                          </Button>
+                        );
+                      })}
+                    </div>
                     <textarea
                       className="w-full text-xs bg-muted rounded p-2 resize-none h-20"
                       placeholder="What did the AI get wrong? (e.g. better for a montage, weak standalone)"
@@ -614,6 +736,34 @@ export function ReviewQueue() {
               </CardContent>
             </Card>
           )}
+
+          <Card>
+            <CardHeader className="py-2 px-3 flex flex-row items-center justify-between space-y-0">
+              <CardTitle className="text-xs">Game Skill &amp; Calibration</CardTitle>
+              <Badge variant="secondary" className="text-[10px]">
+                {formatGameLabel(clip.game_id || "generic")}{skillVersion != null ? ` v${skillVersion}` : ""}
+              </Badge>
+            </CardHeader>
+            <CardContent className="px-3 pb-3 space-y-2 text-xs">
+              <div className="text-[11px] text-muted-foreground tabular-nums">
+                Audio {(calibration?.signal_weights?.audio_scale ?? 1).toFixed(2)}× · Motion {(calibration?.signal_weights?.motion_scale ?? 1).toFixed(2)}× · Scene {(calibration?.signal_weights?.scene_scale ?? 1).toFixed(2)}× · Reaction {(calibration?.signal_weights?.reaction_scale ?? 1).toFixed(2)}×
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">
+                  {calibration?.feedback_since_evolution ?? 0} / {calibration?.evolve_threshold || 5} reviews to auto-evolve
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="text-[11px] h-6 px-2 shrink-0"
+                  disabled={evolvingSkill}
+                  onClick={handleEvolveSkill}
+                >
+                  {evolvingSkill ? "Evolving..." : "Evolve Skill Now"}
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
 
           <Card>
             <CardHeader className="py-2 px-3">

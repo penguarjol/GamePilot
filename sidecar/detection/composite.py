@@ -1,10 +1,13 @@
 """
-Composite detection — runs calibrated audio, GPU scene, GPU Whisper, visual motion scoring,
-feedback-aware Ollama/Qwen3 scoring, high-quality H.264 clip extraction, and pre-rendered AI edits.
+Composite detection — runs per-game skills, multi-track adaptive audio, GPU scene & visual
+motion bursts, telemetry anchors, GPU Whisper, feedback-aware Ollama/Vision scoring, and
+VRAM-gated H.264 clip & AI Edit rendering.
 """
 from __future__ import annotations
 
 import asyncio
+import inspect
+import shutil
 import tempfile
 import threading
 import uuid
@@ -28,6 +31,18 @@ def _probe_duration_s(video_path: str) -> float:
     return 0.0
 
 
+def _filter_supported_kwargs(fn: Callable, kwargs: dict) -> dict:
+    """Pass only kwargs accepted by `fn` (or all if `fn` accepts **kwargs)."""
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return kwargs
+        return {k: v for k, v in kwargs.items() if k in params}
+    except Exception:
+        return kwargs
+
+
 async def run_detection(
     video_path: str,
     game_id: Optional[str] = None,
@@ -43,9 +58,17 @@ async def run_detection(
     cancel_event: Optional[threading.Event] = None,
     checkpoint_dir: Optional[str] = None,
     smart_whisper: bool = True,
+    game_skill_md: Optional[str] = None,
+    telemetry_events: Optional[list[dict]] = None,
+    viral_benchmark: Optional[dict] = None,
+    vision_model: Optional[str] = None,
+    auto_stickers_sfx: bool = False,
+    giphy_api_key: Optional[str] = None,
+    brand_preset: Optional[dict] = None,
 ) -> dict:
-    """Run requested detection signals with durable stage checkpointing, Smart Whisper,
-    batched Ollama scoring, and parallel FFmpeg clip rendering."""
+    """Run requested detection signals with per-game skills, durable stage checkpointing,
+    multi-track audio, visual motion fallback, telemetry fusion, Smart Whisper, batched/vision
+    Ollama scoring, and VRAM-gated FFmpeg clip rendering."""
     signals = signals or ["audio", "scene", "whisper"]
     path = Path(video_path)
 
@@ -61,7 +84,15 @@ async def run_detection(
             raise InterruptedError("Cancelled by user")
 
     from .checkpoints import clear_checkpoint, load_checkpoint, save_checkpoint
-    from .gpu_gate import enter_detection_job, exit_detection_job
+    from .clustering import telemetry_events_to_candidates
+    from .game_skills import get_preset_game_skill, parse_game_skill
+    from .gpu_gate import acquire_encode_slot, enter_detection_job, exit_detection_job
+
+    parsed_skill = (
+        parse_game_skill(game_skill_md)
+        if (game_skill_md and game_skill_md.strip())
+        else get_preset_game_skill(game_id or "generic")["parsed"]
+    )
 
     ckpt = load_checkpoint(checkpoint_dir, str(path)) or {}
     completed_stages: set[str] = set(ckpt.get("completed_stages") or [])
@@ -87,8 +118,11 @@ async def run_detection(
         and isinstance(ckpt.get("scored_clips"), list)
     )
 
+    audio_tmp_dir: Optional[Path] = None
     shared_wav: Optional[Path] = None
     has_audio = bool(ckpt.get("has_audio", False))
+    audio_all_muted = bool(ckpt.get("audio_all_muted", False))
+    audio_peaks_count = len(ckpt.get("audio_peaks") or [])
     needs_wav = (
         (("audio" in signals) and not audio_done)
         or (("whisper" in signals) and not whisper_done)
@@ -101,9 +135,11 @@ async def run_detection(
             "duration_ms": duration_ms,
             "completed_stages": sorted(completed_stages),
             "has_audio": has_audio,
+            "audio_all_muted": audio_all_muted,
             "device": active_device,
             "audio_peaks": ckpt.get("audio_peaks") or [],
             "scenes": ckpt.get("scenes") or [],
+            "motion_bursts": ckpt.get("motion_bursts") or [],
             "transcript_segments": ckpt.get("transcript_segments") or [],
             "whisper_words": ckpt.get("whisper_words") or [],
             "skill_name": skill_name or "Default Gaming",
@@ -120,61 +156,64 @@ async def run_detection(
             signals_used = list(signals)
             _emit("scoring", 0.81, f"Resumed {len(clips)} scored clips from checkpoint", active_device, len(clips))
         else:
+            multitrack_result: Optional[dict] = None
             if needs_wav:
                 _check_cancel()
-                from .audio import extract_audio_wav
-                shared_wav = Path(tempfile.mktemp(suffix=".wav", prefix="gp_audio_"))
-                _emit("audio", 0.01, "Extracting audio track...", active_device, 0)
+                from .audio import extract_multitrack_audio_wavs
+                audio_tmp_dir = Path(tempfile.mkdtemp(prefix="gp_audio_"))
+                _emit("audio", 0.01, "Extracting & analyzing audio tracks...", active_device, 0)
                 try:
-                    await asyncio.to_thread(
-                        extract_audio_wav,
+                    multitrack_result = await asyncio.to_thread(
+                        extract_multitrack_audio_wavs,
                         str(path),
-                        shared_wav,
+                        audio_tmp_dir,
                         16000,
                         duration_s,
-                        lambda f, d: _emit("audio", 0.01 + f * 0.05, d, active_device, len(raw_candidates)),
+                        lambda f, d: _emit("audio", 0.01 + f * 0.08, d, active_device, len(raw_candidates)),
                         cancel_event,
+                        float(parsed_skill["audio_threshold_db"]),
+                        float(parsed_skill["audio_min_gap_s"]),
+                        int(parsed_skill["max_raw_peaks_per_10m"]),
                     )
-                    has_audio = shared_wav.exists() and shared_wav.stat().st_size > 44
+                    whisper_wav_str = multitrack_result.get("whisper_wav")
+                    shared_wav = Path(whisper_wav_str) if whisper_wav_str else None
+                    audio_all_muted = bool(multitrack_result.get("all_muted", True))
+                    has_audio = (
+                        not audio_all_muted
+                        and shared_wav is not None
+                        and shared_wav.exists()
+                        and shared_wav.stat().st_size > 44
+                    )
+                    if multitrack_result.get("duration_ms", 0) > 0:
+                        duration_ms = int(multitrack_result["duration_ms"])
+                        duration_s = duration_ms / 1000.0
                 except InterruptedError:
                     raise
                 except Exception:
                     has_audio = False
-                    if shared_wav is not None:
-                        shared_wav.unlink(missing_ok=True)
-                        shared_wav = None
-                    _emit("audio", 0.08, "No playable audio track; continuing with scene scan...", active_device, 0)
+                    audio_all_muted = True
+                    shared_wav = None
+                    _emit("audio", 0.08, "No playable audio track; continuing with visual scan...", active_device, 0)
 
             if "audio" in signals:
                 if audio_done:
                     cached_peaks = ckpt.get("audio_peaks") or []
+                    audio_peaks_count = len(cached_peaks)
                     raw_candidates.extend(cached_peaks)
                     if has_audio:
                         signals_used.append("audio")
                     _emit("audio", 0.09, f"Resumed audio peaks from checkpoint ({len(cached_peaks)} peaks)", active_device, len(raw_candidates))
-                elif has_audio:
-                    _check_cancel()
-                    from .audio import detect_audio_peaks
-                    audio_result = await asyncio.to_thread(
-                        detect_audio_peaks,
-                        str(path),
-                        -17.0,
-                        shared_wav,
-                        duration_s,
-                        lambda f, d: _emit("audio", 0.06 + f * 0.03, d, active_device, len(raw_candidates)),
-                        cancel_event,
-                    )
-                    peaks = audio_result.get("peaks", [])
+                elif has_audio and multitrack_result is not None:
+                    peaks = multitrack_result.get("peaks", [])
+                    audio_peaks_count = len(peaks)
                     raw_candidates.extend(peaks)
-                    if audio_result.get("duration_ms", 0) > 0:
-                        duration_ms = audio_result["duration_ms"]
-                        duration_s = duration_ms / 1000.0
                     signals_used.append("audio")
                     ckpt["audio_peaks"] = peaks
                     completed_stages.add("audio")
                     _persist_ckpt()
-                    _emit("audio", 0.09, f"Audio peaks detected ({len(raw_candidates)} peaks)", active_device, len(raw_candidates))
+                    _emit("audio", 0.09, f"Audio peaks detected ({len(peaks)} peaks)", active_device, len(raw_candidates))
                 else:
+                    audio_peaks_count = 0
                     ckpt["audio_peaks"] = []
                     completed_stages.add("audio")
                     _persist_ckpt()
@@ -211,6 +250,38 @@ async def run_detection(
                     completed_stages.add("scene")
                     _persist_ckpt()
                     _emit("scene", 0.31, f"Scene scan complete ({len(raw_candidates)} raw signals)", active_device, len(raw_candidates))
+
+            # Muted or quiet-audio visual motion burst fallback so muted gameplay still surfaces clips
+            if (not has_audio or audio_all_muted or audio_peaks_count < 3) and ("scene" in signals or "audio" in signals):
+                if "motion" in completed_stages:
+                    cached_bursts = ckpt.get("motion_bursts") or []
+                    raw_candidates.extend(cached_bursts)
+                    if cached_bursts:
+                        signals_used.append("motion")
+                else:
+                    _check_cancel()
+                    from .scene import detect_visual_motion_bursts
+                    _emit("scene", 0.31, "Quiet/muted audio detected; scanning visual motion bursts...", active_device, len(raw_candidates))
+                    bursts = await asyncio.to_thread(
+                        detect_visual_motion_bursts,
+                        str(path),
+                        duration_s,
+                        cancel_event,
+                    )
+                    if bursts:
+                        raw_candidates.extend(bursts)
+                        signals_used.append("motion")
+                    ckpt["motion_bursts"] = bursts
+                    completed_stages.add("motion")
+                    _persist_ckpt()
+
+            # Inject anti-cheat-safe game telemetry anchors BEFORE Smart Whisper windowing
+            # so Smart Whisper always transcribes around real kills/objectives!
+            if telemetry_events:
+                tel_cands = telemetry_events_to_candidates(telemetry_events)
+                if tel_cands:
+                    raw_candidates.extend(tel_cands)
+                    signals_used.append("telemetry")
 
             if "whisper" in signals:
                 if whisper_done:
@@ -287,7 +358,7 @@ async def run_detection(
                 raw_candidates = await asyncio.to_thread(filter_false_positives, raw_candidates, str(path))
                 signals_used.append("ocr")
 
-            # Cluster & merge raw detections with visual gameplay motion scoring
+            # Cluster & merge raw detections with Game Skill, learned weights, telemetry, and 2s hook trim
             _check_cancel()
             from .clustering import cluster_candidates
             _emit("scoring", 0.68, "Clustering highlights & measuring gameplay motion...", active_device, len(raw_candidates))
@@ -298,9 +369,11 @@ async def run_detection(
                 duration_ms,
                 str(path),
                 feedback_context,
+                game_skill=parsed_skill,
+                telemetry_events=telemetry_events,
             )
 
-            # Score clips with local Ollama (Qwen3) using KV-cached batched prompts
+            # Score clips with local Ollama (Qwen3 / optional Vision-LLM)
             used_llm = False
             if clips and ollama_url is not None:
                 _check_cancel()
@@ -317,6 +390,11 @@ async def run_detection(
                     skill_name,
                     skill_prompt,
                     False,
+                    game_skill=parsed_skill,
+                    viral_benchmark=viral_benchmark,
+                    telemetry_events=telemetry_events,
+                    video_path=str(path),
+                    vision_model=vision_model,
                 )
 
             ckpt["scored_clips"] = clips
@@ -324,7 +402,7 @@ async def run_detection(
             completed_stages.add("scored")
             _persist_ckpt()
 
-        # Render high-quality H.264 originals + pre-rendered AI Edits concurrently (3 workers)
+        # Render high-quality H.264 originals + pre-rendered AI Edits using global NVENC VRAM gate
         if clips and clip_output_dir:
             _check_cancel()
             from processing.clip import extract_preview_clip_h264, render_clip_with_edits
@@ -333,86 +411,118 @@ async def run_detection(
             out_dir.mkdir(parents=True, exist_ok=True)
             total_clips = len(clips)
             ai_edit_limit = min(total_clips, 6)
-            render_sem = asyncio.Semaphore(3)
             rendered_originals = 0
             rendered_edits = 0
+            brand = brand_preset if isinstance(brand_preset, dict) else {}
 
-            async def _render_one(idx: int, clip: dict) -> None:
-                nonlocal rendered_originals, rendered_edits
-                async with render_sem:
+            def _guarded_extract_preview(
+                src: str, s_ms: int, e_ms: int, dst: str, cev: Optional[threading.Event]
+            ) -> str:
+                with acquire_encode_slot(cancel_event=cev):
+                    return extract_preview_clip_h264(src, s_ms, e_ms, dst, cev)
+
+            def _guarded_render_edit(render_kwargs: dict, cev: Optional[threading.Event]) -> dict:
+                safe_kwargs = _filter_supported_kwargs(render_clip_with_edits, render_kwargs)
+                with acquire_encode_slot(cancel_event=cev):
+                    return render_clip_with_edits(**safe_kwargs)
+
+            for idx, clip in enumerate(clips):
+                _check_cancel()
+                clip_id = clip.get("id") or str(uuid.uuid4())
+                clip["id"] = clip_id
+                dst_path = out_dir / f"{clip_id}.mp4"
+                try:
+                    await asyncio.to_thread(
+                        _guarded_extract_preview,
+                        str(path),
+                        int(clip["start_time_ms"]),
+                        int(clip["end_time_ms"]),
+                        str(dst_path),
+                        cancel_event,
+                    )
+                    clip["clip_path"] = str(dst_path)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    clip["clip_path"] = None
+
+                rendered_originals += 1
+                _emit(
+                    "processing",
+                    0.82 + (rendered_originals / max(1, total_clips)) * 0.10,
+                    f"Rendered high-quality H.264 clip {rendered_originals} / {total_clips}...",
+                    active_device,
+                    total_clips,
+                )
+
+                clip["edited_clip_path"] = None
+                if idx < ai_edit_limit and clip.get("clip_path"):
                     _check_cancel()
-                    clip_id = clip.get("id") or str(uuid.uuid4())
-                    clip["id"] = clip_id
-                    dst_path = out_dir / f"{clip_id}.mp4"
+                    plan = clip.get("edit_plan") or {
+                        "captions_on": bool(clip.get("transcript_segments")),
+                        "caption_style": "bold",
+                        "transition": "fade",
+                        "zoom_peak": True,
+                        "vertical_crop": False,
+                        "voice_mod": "none",
+                        "meme_text": None,
+                        "meme_sticker_query": None,
+                        "sfx_cue": "none",
+                    }
+                    ai_dst = out_dir / f"{clip_id}_ai_edit.mp4"
+                    peak_rel_s = max(0.5, (int(clip["timestamp_ms"]) - int(clip["start_time_ms"])) / 1000.0)
+
+                    render_kwargs: dict = {
+                        "video_path": str(path),
+                        "start_ms": int(clip["start_time_ms"]),
+                        "end_ms": int(clip["end_time_ms"]),
+                        "output_path": str(ai_dst),
+                        "vertical_crop": bool(brand.get("vertical_crop", plan.get("vertical_crop", False))),
+                        "burn_captions": bool(plan.get("captions_on", True)),
+                        "caption_style": str(brand.get("caption_style") or plan.get("caption_style", "bold")),
+                        "caption_segments": clip.get("transcript_segments") or [],
+                        "voice_mod": str(plan.get("voice_mod", "none")),
+                        "transition": str(plan.get("transition", "fade")),
+                        "zoom_peak_s": peak_rel_s if plan.get("zoom_peak", True) else None,
+                        "normalize_audio": True,
+                        "cancel_event": cancel_event,
+                    }
+
+                    if auto_stickers_sfx:
+                        auto_overlays: list[dict] = []
+                        if plan.get("meme_text"):
+                            render_kwargs["meme_text"] = str(plan["meme_text"])
+                            render_kwargs["meme_text_start_s"] = peak_rel_s
+                        if plan.get("sfx_cue") and plan.get("sfx_cue") != "none":
+                            auto_overlays.append({"type": "sfx", "preset_id": str(plan["sfx_cue"])})
+                        if auto_overlays:
+                            render_kwargs["overlays"] = auto_overlays
+
+                    if brand:
+                        if brand.get("watermark_text"):
+                            render_kwargs["watermark_text"] = str(brand["watermark_text"])
+                        if brand.get("watermark_pos"):
+                            render_kwargs["watermark_pos"] = str(brand["watermark_pos"])
+                        if brand.get("vertical_layout"):
+                            render_kwargs["vertical_layout"] = str(brand["vertical_layout"])
+                        if "normalize_lufs" in brand:
+                            render_kwargs["normalize_lufs"] = bool(brand["normalize_lufs"])
+
                     try:
-                        await asyncio.to_thread(
-                            extract_preview_clip_h264,
-                            str(path),
-                            int(clip["start_time_ms"]),
-                            int(clip["end_time_ms"]),
-                            str(dst_path),
-                            cancel_event,
-                        )
-                        clip["clip_path"] = str(dst_path)
+                        await asyncio.to_thread(_guarded_render_edit, render_kwargs, cancel_event)
+                        clip["edited_clip_path"] = str(ai_dst)
                     except InterruptedError:
                         raise
                     except Exception:
-                        clip["clip_path"] = None
-
-                    rendered_originals += 1
+                        clip["edited_clip_path"] = None
+                    rendered_edits += 1
                     _emit(
                         "processing",
-                        0.82 + (rendered_originals / max(1, total_clips)) * 0.10,
-                        f"Rendered high-quality H.264 clip {rendered_originals} / {total_clips}...",
+                        0.92 + (rendered_edits / max(1, ai_edit_limit)) * 0.07,
+                        f"Pre-rendered AI Edit {rendered_edits} / {ai_edit_limit}...",
                         active_device,
                         total_clips,
                     )
-
-                    clip["edited_clip_path"] = None
-                    if idx < ai_edit_limit and clip.get("clip_path"):
-                        _check_cancel()
-                        plan = clip.get("edit_plan") or {
-                            "captions_on": bool(clip.get("transcript_segments")),
-                            "caption_style": "bold",
-                            "transition": "fade",
-                            "zoom_peak": True,
-                            "vertical_crop": False,
-                            "voice_mod": "none",
-                        }
-                        ai_dst = out_dir / f"{clip_id}_ai_edit.mp4"
-                        peak_rel_s = max(0.5, (int(clip["timestamp_ms"]) - int(clip["start_time_ms"])) / 1000.0)
-                        try:
-                            await asyncio.to_thread(
-                                render_clip_with_edits,
-                                video_path=str(path),
-                                start_ms=int(clip["start_time_ms"]),
-                                end_ms=int(clip["end_time_ms"]),
-                                output_path=str(ai_dst),
-                                vertical_crop=bool(plan.get("vertical_crop", False)),
-                                burn_captions=bool(plan.get("captions_on", True)),
-                                caption_style=str(plan.get("caption_style", "bold")),
-                                caption_segments=clip.get("transcript_segments") or [],
-                                voice_mod=str(plan.get("voice_mod", "none")),
-                                transition=str(plan.get("transition", "fade")),
-                                zoom_peak_s=peak_rel_s if plan.get("zoom_peak", True) else None,
-                                normalize_audio=True,
-                                cancel_event=cancel_event,
-                            )
-                            clip["edited_clip_path"] = str(ai_dst)
-                        except InterruptedError:
-                            raise
-                        except Exception:
-                            clip["edited_clip_path"] = None
-                        rendered_edits += 1
-                        _emit(
-                            "processing",
-                            0.92 + (rendered_edits / max(1, ai_edit_limit)) * 0.07,
-                            f"Pre-rendered AI Edit {rendered_edits} / {ai_edit_limit}...",
-                            active_device,
-                            total_clips,
-                        )
-
-            await asyncio.gather(*(_render_one(i, c) for i, c in enumerate(clips)))
 
         clear_checkpoint(checkpoint_dir, str(path))
         _emit("done", 1.0, f"Complete ({len(clips)} highlight clips)", active_device, len(clips))
@@ -425,8 +535,10 @@ async def run_detection(
             "device": active_device or "CPU",
             "llm_scored": used_llm,
             "resumed_from_checkpoint": resumed_from_checkpoint,
+            "game_skill_version": int(parsed_skill.get("version", 1)),
+            "game_skill_genre": str(parsed_skill.get("genre", "generic")),
         }
     finally:
-        if shared_wav is not None:
-            shared_wav.unlink(missing_ok=True)
+        if audio_tmp_dir is not None:
+            shutil.rmtree(audio_tmp_dir, ignore_errors=True)
         await asyncio.to_thread(exit_detection_job, ollama_url)

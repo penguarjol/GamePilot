@@ -7,5 +7,7 @@ pub mod scoring;
 pub mod sidecar;
 pub mod skills;
 pub mod teaching;
+pub mod telemetry;
 pub mod trending;
+pub mod viral;
 pub mod watcher;

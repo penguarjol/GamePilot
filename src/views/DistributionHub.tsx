@@ -7,7 +7,54 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
+import { Switch } from "@/components/ui/switch";
 import type { Clip } from "@/types";
+
+interface ViralBenchmarks {
+  game_id: string;
+  source: string;
+  median_duration_s: number;
+  top_hooks: string[];
+  hashtags: string[];
+  trending_topics: string[];
+  sample_count: number;
+  fetched_at: string;
+}
+
+interface ExportPackResult {
+  pack_dir?: string;
+  folder_path?: string;
+  files?: string[];
+  landscape_path?: string;
+  vertical_path?: string;
+  thumbnail_path?: string;
+  caption?: string;
+  caption_text?: string;
+  hashtags?: string[];
+}
+
+interface BatchScheduleResult {
+  mode?: string;
+  processed?: number;
+  scheduled?: number;
+  failed?: number;
+  items?: unknown[];
+  results?: unknown[];
+  batch_dir?: string;
+  message?: string;
+}
+
+function formatViralSourceLabel(source: string): string {
+  const s = source.toLowerCase();
+  if (s.includes("scrapebadger") || s.includes("tiktok")) return "ScrapeBadger TikTok";
+  if (s.includes("reddit")) return "Reddit Pulse";
+  return "Game Playbook";
+}
+
+function normalizeHashtag(tag: string): string {
+  const cleaned = tag.trim().replace(/^#+/, "").replace(/\s+/g, "");
+  return cleaned ? `#${cleaned}` : "";
+}
 
 interface DistEntry {
   id: string;
@@ -84,6 +131,18 @@ export function DistributionHub() {
   const [scheduleLocal, setScheduleLocal] = useState<string>(defaultScheduleInput);
   const [publishing, setPublishing] = useState(false);
   const [sharingDiscord, setSharingDiscord] = useState(false);
+  const [discordAutoFit, setDiscordAutoFit] = useState(true);
+
+  const [viralBenchmarks, setViralBenchmarks] = useState<ViralBenchmarks | null>(null);
+  const [loadingViral, setLoadingViral] = useState(false);
+
+  const [batchCadenceHours, setBatchCadenceHours] = useState<number>(24);
+  const [batchApplyHooks, setBatchApplyHooks] = useState<boolean>(true);
+  const [batchScheduling, setBatchScheduling] = useState<boolean>(false);
+
+  const [packLayout, setPackLayout] = useState<"center" | "blur_canvas" | "split_focus">("blur_canvas");
+  const [exportingPack, setExportingPack] = useState(false);
+  const [lastExportPack, setLastExportPack] = useState<ExportPackResult | null>(null);
 
   const refreshStatus = useCallback(async (urlToCheck: string, keyToCheck: string) => {
     setChecking(true);
@@ -160,6 +219,7 @@ export function DistributionHub() {
     setPostTitle(selectedClip.title ?? "Gaming Highlight");
     setCaption(buildDefaultCaption(selectedClip));
     setUseAiEdit(Boolean(selectedClip.edited_clip_path));
+    setLastExportPack(null);
   }, [selectedClip?.id]);
 
   const saveAndConnect = async (overrideUrl?: string, overrideKey?: string) => {
@@ -282,13 +342,14 @@ export function DistributionHub() {
       return;
     }
     setSharingDiscord(true);
-    toast.info("Uploading clip to Discord Webhook...");
+    toast.info(discordAutoFit ? "Compressing (< 9.5 MB) & uploading clip to Discord..." : "Uploading clip to Discord Webhook...");
     try {
       const res = await invoke<{ attached_video?: boolean }>("share_clip_to_discord", {
         clipId: selectedClip.id,
         useAiEdit,
         webhookUrl: discordWebhook.trim(),
         caption: caption.trim(),
+        autoFitDiscord: discordAutoFit,
       });
       toast.success(res.attached_video ? "Clip video uploaded to Discord!" : "Clip message posted to Discord!");
       await loadData();
@@ -298,6 +359,110 @@ export function DistributionHub() {
       setSharingDiscord(false);
     }
   };
+
+  const handleApplyViralHooks = async (forceRefresh = false) => {
+    const gameId = selectedClip?.game_id || "gaming";
+    setLoadingViral(true);
+    try {
+      const res = await invoke<ViralBenchmarks>("sync_game_viral_benchmarks", {
+        gameId,
+        force: forceRefresh,
+      });
+      setViralBenchmarks(res);
+
+      const topHook = res.top_hooks?.[0]?.trim() || "";
+      const freshTags = (res.hashtags || []).map(normalizeHashtag).filter(Boolean);
+      setCaption(prev => {
+        const trimmed = prev.trim();
+        const existingLower = trimmed.toLowerCase();
+        const missingTags = freshTags.filter(t => !existingLower.includes(t.toLowerCase()));
+        let next = trimmed;
+        if (topHook && !existingLower.includes(topHook.toLowerCase())) {
+          next = next ? `${topHook}\n${next}` : topHook;
+        }
+        if (missingTags.length > 0) {
+          next = next ? `${next}\n${missingTags.join(" ")}` : missingTags.join(" ");
+        }
+        return next;
+      });
+      toast.success(`Applied viral hooks & hashtags (${formatViralSourceLabel(res.source)})`);
+    } catch (e) {
+      toast.error(`Viral hooks sync failed: ${e}`);
+    } finally {
+      setLoadingViral(false);
+    }
+  };
+
+  const applyHookIdea = (hook: string) => {
+    const clean = hook.trim();
+    if (!clean) return;
+    setCaption(prev => {
+      const lines = prev.trim().split("\n");
+      if (lines[0]?.toLowerCase() === clean.toLowerCase()) return prev;
+      return prev.trim() ? `${clean}\n${prev.trim()}` : clean;
+    });
+    toast.success("Inserted hook into caption");
+  };
+
+  const handleBatchScheduleApproved = async () => {
+    if (!status?.api_reachable || selectedChannels.length === 0) {
+      toast.error("Connect Postiz and select at least one channel first.");
+      return;
+    }
+    const targets = status.integrations
+      .filter(ch => selectedChannels.includes(ch.id))
+      .map(ch => ({ integration_id: ch.id, identifier: ch.identifier }));
+    setBatchScheduling(true);
+    toast.info(`Batch-scheduling approved clips every ${batchCadenceHours}h...`);
+    try {
+      const res = await invoke<BatchScheduleResult>("batch_schedule_approved", {
+        mode: "postiz",
+        platform: targets[0]?.identifier ?? "tiktok",
+        cadenceHours: batchCadenceHours,
+        postizUrl: postizUrl.trim(),
+        apiKey: postizKey.trim(),
+        targets,
+      });
+      const count = res.processed ?? res.scheduled ?? 0;
+      const failed = res.failed ?? 0;
+      if (count > 0) {
+        toast.success(`Scheduled ${count} approved clip${count !== 1 ? "s" : ""}${failed > 0 ? ` (${failed} failed)` : ""}`);
+      } else {
+        toast.info(res.message || (failed > 0 ? `Batch scheduling failed for ${failed} clip(s)` : "No unscheduled approved clips found"));
+      }
+      await loadData();
+    } catch (e) {
+      toast.error(`Batch schedule failed: ${e}`);
+    } finally {
+      setBatchScheduling(false);
+    }
+  };
+
+  const handleExportReadyPack = async () => {
+    if (!selectedClip || exportingPack) return;
+    setExportingPack(true);
+    toast.info("Building Ready-to-Post Export Pack (16:9 + 9:16 + peak thumbnail)...");
+    try {
+      const res = await invoke<ExportPackResult>("export_ready_pack", {
+        clipId: selectedClip.id,
+        outputDir: null,
+        presetId: null,
+      });
+      setLastExportPack(res);
+      const packDir = res.pack_dir || res.folder_path || "";
+      const copyBlob = res.caption || [res.caption_text || caption.trim(), (res.hashtags || []).join(" ")].filter(Boolean).join("\n\n").trim();
+      if (copyBlob && navigator.clipboard?.writeText) {
+        navigator.clipboard.writeText(copyBlob).catch(() => {});
+      }
+      toast.success(`Export Pack ready in ${packDir || "exports folder"} (caption & hashtags copied)`);
+    } catch (e) {
+      toast.error(`Export Pack failed: ${e}`);
+    } finally {
+      setExportingPack(false);
+    }
+  };
+
+  const approvedClipsCount = clips.filter(c => c.status === "approved").length;
 
   const scheduled = history.filter(h => h.status === "scheduled");
   const posted = history.filter(h => h.status === "posted");
@@ -564,14 +729,90 @@ export function DistributionHub() {
                   />
                 </div>
 
-                <div>
-                  <label className="text-xs font-medium text-muted-foreground block mb-1">Caption &amp; Hashtags</label>
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <label className="text-xs font-medium text-muted-foreground">Caption &amp; Hashtags</label>
+                    <div className="flex items-center gap-1.5">
+                      {viralBenchmarks && (
+                        <Badge variant="secondary" className="text-[10px]">
+                          {formatViralSourceLabel(viralBenchmarks.source)}
+                        </Badge>
+                      )}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        disabled={loadingViral}
+                        onClick={() => handleApplyViralHooks(false)}
+                      >
+                        {loadingViral ? "Syncing..." : "Apply Viral Hooks & Hashtags"}
+                      </Button>
+                    </div>
+                  </div>
                   <textarea
                     aria-label="Post Caption"
                     className="w-full text-sm bg-muted border border-border rounded p-2.5 h-24 resize-y"
                     value={caption}
                     onChange={e => setCaption(e.target.value)}
                   />
+                  {viralBenchmarks && (
+                    <div className="rounded-md bg-muted/40 border border-border/60 p-2 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                        <span>
+                          Game: <strong className="text-foreground capitalize">{viralBenchmarks.game_id}</strong>
+                          {viralBenchmarks.median_duration_s > 0 && ` · Median ${Math.round(viralBenchmarks.median_duration_s)}s`}
+                        </span>
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          className="h-5 px-1.5 text-[10px]"
+                          disabled={loadingViral}
+                          onClick={() => handleApplyViralHooks(true)}
+                        >
+                          Refresh Pulse
+                        </Button>
+                      </div>
+                      {viralBenchmarks.top_hooks?.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {viralBenchmarks.top_hooks.slice(0, 4).map((hook, i) => (
+                            <Button
+                              key={i}
+                              variant="outline"
+                              size="sm"
+                              className="h-6 px-2 text-[11px] max-w-full truncate"
+                              onClick={() => applyHookIdea(hook)}
+                            >
+                              + {hook}
+                            </Button>
+                          ))}
+                        </div>
+                      )}
+                      {viralBenchmarks.hashtags?.length > 0 && (
+                        <div className="flex flex-wrap gap-1">
+                          {viralBenchmarks.hashtags.slice(0, 8).map((tag, i) => {
+                            const formatted = normalizeHashtag(tag);
+                            if (!formatted) return null;
+                            return (
+                              <Badge
+                                key={i}
+                                variant="outline"
+                                className="text-[10px] cursor-pointer hover:bg-muted"
+                                onClick={() => {
+                                  setCaption(prev =>
+                                    prev.toLowerCase().includes(formatted.toLowerCase())
+                                      ? prev
+                                      : `${prev.trim()} ${formatted}`.trim()
+                                  );
+                                }}
+                              >
+                                {formatted}
+                              </Badge>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -628,7 +869,7 @@ export function DistributionHub() {
 
                 <Separator />
 
-                <div className="flex gap-2 flex-wrap">
+                <div className="flex gap-2 flex-wrap items-center">
                   <Button
                     className="flex-1"
                     disabled={publishing || !connected || selectedChannels.length === 0 || !selectedClip}
@@ -650,6 +891,148 @@ export function DistributionHub() {
                     {sharingDiscord ? "Sending..." : "Share to Discord"}
                   </Button>
                 </div>
+
+                {/* Discord Auto-Fit Option */}
+                <div className="flex items-center justify-between gap-2 rounded-md bg-muted/40 border border-border/60 px-3 py-2 text-xs">
+                  <div>
+                    <span className="font-medium">Discord Auto-Fit (&lt; 9.5 MB)</span>
+                    <p className="text-[11px] text-muted-foreground">
+                      Automatically compresses video for free non-Nitro Discord webhooks.
+                    </p>
+                  </div>
+                  <Switch
+                    aria-label="Discord Auto-Fit"
+                    checked={discordAutoFit}
+                    onCheckedChange={setDiscordAutoFit}
+                  />
+                </div>
+
+                {/* Batch Schedule All Approved (Postiz) */}
+                <div className="rounded-md bg-muted/40 border border-border/60 p-2.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div>
+                      <p className="text-xs font-medium">Batch Schedule Approved Clips ({approvedClipsCount})</p>
+                      <p className="text-[11px] text-muted-foreground">
+                        Queue all approved clips across selected Postiz channels on a steady cadence.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <select
+                      aria-label="Batch Schedule Cadence"
+                      className="text-xs bg-background border border-border rounded px-2 py-1"
+                      value={batchCadenceHours}
+                      onChange={e => setBatchCadenceHours(Number(e.target.value))}
+                    >
+                      <option value={12}>Every 12h</option>
+                      <option value={24}>Every 24h</option>
+                      <option value={48}>Every 48h</option>
+                    </select>
+                    <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <Switch
+                        aria-label="Batch Apply Viral Hooks"
+                        checked={batchApplyHooks}
+                        onCheckedChange={setBatchApplyHooks}
+                      />
+                      <span>Apply viral hooks</span>
+                    </label>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="text-xs h-7 ml-auto"
+                      disabled={batchScheduling || !connected || selectedChannels.length === 0 || approvedClipsCount === 0}
+                      onClick={handleBatchScheduleApproved}
+                    >
+                      {batchScheduling ? "Scheduling..." : "Schedule All Approved"}
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Zero-Key Native Export Pack Card (No Postiz / No API Keys Needed) */}
+      <Card>
+        <CardHeader className="pb-2">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <CardTitle className="text-base">Zero-Key Ready-to-Post Export Pack</CardTitle>
+            <Badge variant="secondary" className="text-xs">100% Local · No API Key</Badge>
+          </div>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <p className="text-xs text-muted-foreground">
+            Prefer uploading directly to TikTok, Shorts, or Reels without Postiz or Docker? Export a local folder with 16:9 + 9:16 MP4 renders, peak-frame cover thumbnail (.jpg), and auto-copied caption &amp; hashtags.
+          </p>
+          <div className="flex items-center gap-2 flex-wrap">
+            <select
+              aria-label="Export Pack Vertical Layout"
+              className="text-xs bg-muted border border-border rounded px-2.5 py-1.5"
+              value={packLayout}
+              onChange={e => {
+                const v = e.target.value;
+                if (v === "center" || v === "blur_canvas" || v === "split_focus") {
+                  setPackLayout(v);
+                }
+              }}
+            >
+              <option value="blur_canvas">9:16 Blur Canvas (Full HUD)</option>
+              <option value="center">9:16 Center Crop</option>
+              <option value="split_focus">9:16 Split Focus (HUD Inset)</option>
+            </select>
+            <Button
+              size="sm"
+              disabled={exportingPack || !selectedClip}
+              onClick={handleExportReadyPack}
+            >
+              {exportingPack ? "Exporting Pack..." : "Export Ready-to-Post Pack"}
+            </Button>
+            {lastExportPack && (
+              <>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="text-xs"
+                  onClick={() => {
+                    const dir = lastExportPack.pack_dir || lastExportPack.folder_path;
+                    if (dir) invoke("shell_open", { path: dir }).catch(() => {});
+                  }}
+                >
+                  Open Pack Folder
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-xs"
+                  onClick={() => {
+                    const txt = lastExportPack.caption || [lastExportPack.caption_text || caption.trim(), (lastExportPack.hashtags || []).join(" ")].filter(Boolean).join("\n\n");
+                    navigator.clipboard?.writeText(txt).then(() => toast.success("Copied caption & hashtags")).catch(() => {});
+                  }}
+                >
+                  Copy Caption &amp; Hashtags
+                </Button>
+              </>
+            )}
+          </div>
+          {lastExportPack && (
+            <div className="rounded-md bg-muted/40 border border-border/60 p-2.5 text-xs space-y-1">
+              <p className="font-mono text-[11px] truncate" title={lastExportPack.pack_dir || lastExportPack.folder_path || ""}>
+                Folder: {lastExportPack.pack_dir || lastExportPack.folder_path || "Exported"}
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {(lastExportPack.landscape_path || (lastExportPack.files || []).some(f => f.includes("16x9"))) && (
+                  <Badge variant="outline" className="text-[10px]">16:9 MP4</Badge>
+                )}
+                {(lastExportPack.vertical_path || (lastExportPack.files || []).some(f => f.includes("9x16"))) && (
+                  <Badge variant="outline" className="text-[10px]">9:16 MP4</Badge>
+                )}
+                {(lastExportPack.thumbnail_path || (lastExportPack.files || []).some(f => f.endsWith(".jpg"))) && (
+                  <Badge variant="outline" className="text-[10px]">Peak Cover .jpg</Badge>
+                )}
+                {(lastExportPack.files || []).length > 0 && (
+                  <Badge variant="secondary" className="text-[10px]">{lastExportPack.files?.length} files</Badge>
+                )}
               </div>
             </div>
           )}

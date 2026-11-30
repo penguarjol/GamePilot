@@ -200,3 +200,125 @@ def detect_scene_changes(
             continue
 
     raise RuntimeError(f"Scene detection failed across all backends: {last_err}")
+
+
+def detect_visual_motion_bursts(
+    video_path: str,
+    duration_s: float = 0.0,
+    cancel_event: Optional[threading.Event] = None,
+    max_bursts: int = 12,
+    sample_interval_s: float = 2.0,
+) -> list[dict]:
+    """Fast OpenCV sparse frame-diff scanner for sustained 2-4s high-action visual bursts.
+
+    Designed for muted/quiet gameplay videos where audio peaks are absent or sparse.
+    """
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return []
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return []
+
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        probed_dur = (total_frames / fps) if (fps > 0 and total_frames > 0) else 0.0
+        eff_dur = max(float(duration_s or 0.0), probed_dur)
+        if eff_dur <= 1.0:
+            return []
+
+        step_s = max(0.5, float(sample_interval_s))
+        skip_intro_s = 6.0 if eff_dur > 60.0 else 0.0
+        sample_times: list[float] = []
+        t = skip_intro_s
+        while t < eff_dur - 0.25:
+            sample_times.append(t)
+            t += step_s
+
+        if len(sample_times) < 3:
+            return []
+
+        prev_gray = None
+        diff_times: list[float] = []
+        diff_scores: list[float] = []
+
+        for ts in sample_times:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("Cancelled by user")
+            cap.set(cv2.CAP_PROP_POS_MSEC, ts * 1000.0)
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                continue
+            small = cv2.resize(frame, (160, 90))
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            if prev_gray is not None:
+                abs_diff = np.abs(gray - prev_gray)
+                global_mean = float(np.mean(abs_diff))
+                # Localized 4-quadrant max so HUD/combat action stands out on static cameras
+                q_means = [
+                    float(np.mean(abs_diff[:45, :80])),
+                    float(np.mean(abs_diff[:45, 80:])),
+                    float(np.mean(abs_diff[45:, :80])),
+                    float(np.mean(abs_diff[45:, 80:])),
+                ]
+                score = 0.60 * global_mean + 0.40 * max(q_means)
+                diff_times.append(ts)
+                diff_scores.append(score)
+            prev_gray = gray
+
+        if len(diff_scores) < 2:
+            return []
+
+        arr = np.array(diff_scores, dtype=np.float64)
+        med = float(np.median(arr))
+        mad = float(np.median(np.abs(arr - med)))
+        robust_std = max(1.5, 1.4826 * mad)
+        z_scores = (arr - med) / robust_std
+
+        elevated = [
+            i for i in range(len(arr))
+            if z_scores[i] >= 1.5 and arr[i] >= 4.0
+        ]
+        if not elevated:
+            return []
+
+        # Group adjacent elevated samples into sustained 2-4s bursts
+        groups: list[list[int]] = [[elevated[0]]]
+        for idx in elevated[1:]:
+            if (diff_times[idx] - diff_times[groups[-1][-1]]) <= (step_s * 1.75):
+                groups[-1].append(idx)
+            else:
+                groups.append([idx])
+
+        bursts: list[dict] = []
+        for grp in groups:
+            best_i = max(grp, key=lambda i: float(z_scores[i]))
+            peak_s = diff_times[best_i]
+            peak_z = float(z_scores[best_i])
+            start_s = max(0.0, diff_times[grp[0]] - step_s * 0.5)
+            end_s = min(eff_dur, max(diff_times[grp[-1]] + step_s * 0.5, start_s + 2.5))
+            if end_s - start_s > 6.0:
+                start_s = max(0.0, peak_s - 2.0)
+                end_s = min(eff_dur, peak_s + 2.0)
+            conf = round(min(0.90, max(0.65, 0.65 + max(0.0, peak_z - 1.5) * 0.06)), 3)
+            bursts.append({
+                "timestamp_ms": int(peak_s * 1000),
+                "start_ms": int(start_s * 1000),
+                "end_ms": int(end_s * 1000),
+                "type": "motion_burst",
+                "label": f"Visual motion burst at {_fmt_time(peak_s)}",
+                "confidence": conf,
+                "prominence": round(peak_z, 2),
+                "signal": "motion",
+            })
+
+        bursts.sort(key=lambda b: (b["prominence"], b["confidence"]), reverse=True)
+        kept = bursts[:max(1, int(max_bursts))]
+        kept.sort(key=lambda b: b["timestamp_ms"])
+        return kept
+    finally:
+        cap.release()

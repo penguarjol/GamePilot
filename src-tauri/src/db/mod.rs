@@ -52,6 +52,47 @@ impl Database {
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN transcript_segments TEXT", []);
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN format_recommendation TEXT", []);
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN collection_theme TEXT", []);
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS game_events (
+                id TEXT PRIMARY KEY,
+                game_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                label TEXT NOT NULL,
+                importance REAL NOT NULL DEFAULT 0.9,
+                occurred_at_ms INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                raw_json TEXT,
+                created_at TEXT DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_game_events_game_time
+                ON game_events (game_id, occurred_at_ms);
+
+            CREATE TABLE IF NOT EXISTS viral_benchmarks (
+                game_id TEXT PRIMARY KEY,
+                source TEXT NOT NULL,
+                median_duration_s REAL,
+                top_hooks_json TEXT,
+                hashtags_json TEXT,
+                trending_topics_json TEXT,
+                sample_count INTEGER DEFAULT 0,
+                raw_summary TEXT,
+                fetched_at TEXT DEFAULT (datetime('now'))
+            );
+
+            CREATE TABLE IF NOT EXISTS brand_presets (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                watermark_text TEXT DEFAULT '',
+                watermark_pos TEXT DEFAULT 'bottom_right',
+                caption_style TEXT DEFAULT 'bold',
+                vertical_layout TEXT DEFAULT 'center',
+                normalize_lufs INTEGER DEFAULT 1,
+                auto_duck_music INTEGER DEFAULT 1,
+                discord_fit INTEGER DEFAULT 0,
+                updated_at TEXT DEFAULT (datetime('now'))
+            );"
+        )?;
         Ok(())
     }
 

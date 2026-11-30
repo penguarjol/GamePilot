@@ -151,11 +151,59 @@ class RuntimeTests(unittest.TestCase):
             for alias in node.names
         }
         self.assertIn("DEFAULT_STANDALONE_PORT", names)
-        self.assertIn("is_pid_alive", names)
+        self.assertIn("start_parent_watchdog", names)
         self.assertIn("DEFAULT_STANDALONE_PORT", imported)
-        self.assertIn("is_pid_alive", imported)
+        self.assertIn("start_parent_watchdog", imported)
         self.assertIn("resource_dir", imported)
         self.assertIn("prepend_bundled_bin_to_path", imported)
+
+    def test_parent_watchdog_exits_cleanly_with_broken_stderr_pipe(self):
+        parent = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+        )
+        child = None
+        try:
+            child_code = (
+                "import sys, time; "
+                f"sys.path.insert(0, {str(SIDECAR_DIR)!r}); "
+                "import runtime; "
+                f"runtime.start_parent_watchdog({parent.pid}, interval_s=0.1); "
+                "print('ready', flush=True); "
+                "time.sleep(30)"
+            )
+            child = subprocess.Popen(
+                [sys.executable, "-c", child_code],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert child.stdout is not None and child.stderr is not None
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+
+            # Close stderr read end before parent exits to simulate Tauri closing pipes on exit.
+            child.stderr.close()
+
+            assert parent.stdin is not None
+            parent.stdin.close()
+            parent.wait(timeout=5)
+
+            exit_code = child.wait(timeout=5)
+            self.assertEqual(exit_code, 0)
+        finally:
+            if parent.stdin and not parent.stdin.closed:
+                parent.stdin.close()
+            if parent.poll() is None:
+                parent.kill()
+                parent.wait(timeout=5)
+            if child is not None:
+                if child.stdout and not child.stdout.closed:
+                    child.stdout.close()
+                if child.stderr and not child.stderr.closed:
+                    child.stderr.close()
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=5)
 
 
 if __name__ == "__main__":

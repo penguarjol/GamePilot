@@ -22,9 +22,9 @@ from pydantic import BaseModel, Field
 
 from runtime import (
     DEFAULT_STANDALONE_PORT,
-    is_pid_alive,
     prepend_bundled_bin_to_path,
     resource_dir,
+    start_parent_watchdog,
 )
 
 
@@ -107,29 +107,12 @@ async def verify_token(authorization: Optional[str] = Header(None)):
 _start_time = time.time()
 
 
-def _check_parent_alive():
-    """Exit if the Tauri parent process is gone."""
-    if PARENT_PID is None:
-        return
-    if not is_pid_alive(PARENT_PID):
-        print(f"[sidecar] Parent PID {PARENT_PID} is gone, shutting down.", file=sys.stderr)
-        os._exit(0)
-
-
 # ── App ──────────────────────────────────────────────────────────────────────
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    import asyncio
-
-    async def parent_watchdog():
-        while True:
-            _check_parent_alive()
-            await asyncio.sleep(2)
-
-    task = asyncio.create_task(parent_watchdog())
+    start_parent_watchdog(PARENT_PID)
     yield
-    task.cancel()
 
 
 app = FastAPI(title="GamePilot Clipper Sidecar", version="0.1.0", lifespan=lifespan)

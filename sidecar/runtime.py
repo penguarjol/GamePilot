@@ -3,6 +3,8 @@ from __future__ import annotations
 import ctypes
 import os
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -69,3 +71,35 @@ def prepend_bundled_bin_to_path() -> Optional[Path]:
     if not parts or parts[0] != bin_str:
         os.environ["PATH"] = os.pathsep.join([bin_str, *parts]) if parts else bin_str
     return bin_dir
+
+
+def exit_if_parent_gone(parent_pid: Optional[int]) -> None:
+    """Exit immediately if parent_pid is no longer running, ignoring broken stderr pipes."""
+    if parent_pid is None or is_pid_alive(parent_pid):
+        return
+    try:
+        print(
+            f"[sidecar] Parent PID {parent_pid} is gone, shutting down.",
+            file=sys.stderr,
+            flush=True,
+        )
+    except OSError:
+        pass
+    os._exit(0)
+
+
+def start_parent_watchdog(
+    parent_pid: Optional[int], interval_s: float = 1.0
+) -> Optional[threading.Thread]:
+    """Monitor parent_pid in a daemon thread independent of the ASGI event loop."""
+    if parent_pid is None:
+        return None
+
+    def _watch() -> None:
+        while True:
+            exit_if_parent_gone(parent_pid)
+            time.sleep(interval_s)
+
+    thread = threading.Thread(target=_watch, name="parent-watchdog", daemon=True)
+    thread.start()
+    return thread

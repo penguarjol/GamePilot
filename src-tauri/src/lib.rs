@@ -2740,6 +2740,23 @@ pub fn run() {
             proxy_trending_sounds,
             post_to_postiz,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. } = event {
+                    if let Some(sidecar) = SIDECAR_STATE.get() {
+                        clipper::sidecar::stop_sidecar_sync(sidecar);
+                    }
+                    window.app_handle().exit(0);
+                }
+            }
+        })
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(sidecar) = SIDECAR_STATE.get() {
+                    clipper::sidecar::stop_sidecar_sync(sidecar);
+                }
+            }
+        });
 }

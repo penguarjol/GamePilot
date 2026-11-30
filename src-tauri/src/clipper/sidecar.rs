@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::sync::Mutex;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,7 +23,7 @@ pub struct SidecarStatus {
 pub struct SidecarState {
     pub handshake: Mutex<Option<SidecarHandshake>>,
     shutting_down: AtomicBool,
-    child_pid: Mutex<Option<u32>>,
+    child_pid: AtomicU32,
     pub last_error: Mutex<Option<String>>,
 }
 
@@ -32,7 +32,7 @@ impl SidecarState {
         Self {
             handshake: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
-            child_pid: Mutex::new(None),
+            child_pid: AtomicU32::new(0),
             last_error: Mutex::new(None),
         }
     }
@@ -170,7 +170,7 @@ async fn spawn_sidecar(state: &SidecarState) -> Result<(), String> {
         .map_err(|e| format!("Failed to spawn '{}': {}", program, e))?;
 
     let pid = child.id().unwrap_or(0);
-    *state.child_pid.lock().await = Some(pid);
+    state.child_pid.store(pid, Ordering::SeqCst);
 
     // Capture stderr so sidecar crash messages appear in gamepilot.log
     if let Some(stderr) = child.stderr.take() {
@@ -231,20 +231,29 @@ async fn poll_health(handshake: &SidecarHandshake, max_attempts: u32) -> Result<
     Err(format!("Sidecar health check failed after {} attempts on port {}", max_attempts, handshake.port))
 }
 
-pub async fn stop_sidecar(state: &SidecarState) {
+pub fn stop_sidecar_sync(state: &SidecarState) {
     state.mark_shutdown();
-    if let Some(pid) = state.child_pid.lock().await.take() {
+    let pid = state.child_pid.swap(0, Ordering::SeqCst);
+    if pid != 0 {
         #[cfg(unix)]
         {
             let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).output();
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            std::thread::sleep(std::time::Duration::from_millis(500));
             let _ = std::process::Command::new("kill").args(["-9", &pid.to_string()]).output();
         }
         #[cfg(windows)]
         {
-            let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &pid.to_string()]).output();
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/T", "/F", "/PID", &pid.to_string()])
+                .creation_flags(0x08000000)
+                .output();
         }
     }
+}
+
+pub async fn stop_sidecar(state: &SidecarState) {
+    stop_sidecar_sync(state);
     *state.handshake.lock().await = None;
     state.shutting_down.store(false, Ordering::SeqCst);
 }

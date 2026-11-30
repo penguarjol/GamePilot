@@ -55,6 +55,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          shared-key: "ci-check"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

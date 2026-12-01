@@ -1291,15 +1291,23 @@ export function ClipEditor() {
     if (!ctx) return;
 
     for (const tr of audioTracks) {
-      const el = new Audio(convertFileSrc(tr.path));
+      const el = new Audio();
+      // MUST set crossOrigin BEFORE assigning src, otherwise WebView2 taints the media element and Web Audio outputs silence!
       el.crossOrigin = "anonymous";
       el.preload = "auto";
-      const src = ctx.createMediaElementSource(el);
-      const gain = ctx.createGain();
-      gain.gain.value = tr.muted ? 0 : tr.volume;
-      src.connect(gain);
-      gain.connect(ctx.destination);
-      prevNodes.set(tr.index, { el, gain });
+      el.src = convertFileSrc(tr.path);
+      try {
+        const src = ctx.createMediaElementSource(el);
+        const gain = ctx.createGain();
+        gain.gain.value = tr.muted ? 0 : tr.volume;
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        prevNodes.set(tr.index, { el, gain });
+      } catch {
+        // Fallback to native HTMLAudioElement volume if Web Audio fails
+        el.volume = Math.max(0, Math.min(1, tr.muted ? 0 : tr.volume));
+        prevNodes.set(tr.index, { el, gain: null as unknown as GainNode });
+      }
     }
 
     return () => {
@@ -1316,10 +1324,24 @@ export function ClipEditor() {
     for (const tr of audioTracks) {
       const node = trackNodesRef.current.get(tr.index);
       if (node) {
-        node.gain.gain.value = tr.muted ? 0 : tr.volume;
+        const targetVol = tr.muted ? 0 : tr.volume;
+        if (node.gain) {
+          node.gain.gain.value = targetVol;
+        } else {
+          node.el.volume = Math.max(0, Math.min(1, targetVol));
+        }
       }
     }
   }, [audioTracks]);
+
+  // Pause synced multi-track elements whenever leaving Original mode so audio never bleeds into rendered previews
+  useEffect(() => {
+    if (!useLiveMultiTrackMixer) {
+      trackNodesRef.current.forEach(({ el }) => {
+        el.pause();
+      });
+    }
+  }, [useLiveMultiTrackMixer]);
 
   // Apply playbackRate to video & synced audio tracks
   useEffect(() => {
@@ -1845,8 +1867,75 @@ export function ClipEditor() {
     }
   };
 
+  const switchToIndividualStems = useCallback(() => {
+    setAudioTracks(prev =>
+      prev.map(t =>
+        t.index === 0
+          ? { ...t, muted: true, volume: 0 }
+          : { ...t, muted: false, volume: t.volume > 0 ? t.volume : 1.0 }
+      )
+    );
+    if (viewMode !== "original") setViewMode("original");
+    toast.info("Individual Stems active — Main Mix muted so Game / Mic / Discord adjust independently.");
+  }, [viewMode]);
+
+  const switchToMainMixOnly = useCallback(() => {
+    setAudioTracks(prev =>
+      prev.map(t =>
+        t.index === 0
+          ? { ...t, muted: false, volume: t.volume > 0 ? t.volume : 1.0 }
+          : { ...t, muted: true, volume: 0 }
+      )
+    );
+    if (viewMode !== "original") setViewMode("original");
+  }, [viewMode]);
+
   const updateTrack = (index: number, patch: Partial<AudioTrackItem>) => {
-    setAudioTracks(prev => prev.map(t => t.index === index ? { ...t, ...patch } : t));
+    // Live multi-track sliders only apply in Original playback mode — switch automatically so changes are audible immediately!
+    if (audioTracks.length > 1 && viewMode !== "original") {
+      setViewMode("original");
+      toast.info("Switched to Original playback so you can hear your live multi-track mix.");
+    }
+    let switchedFromMainMix = false;
+    setAudioTracks(prev => {
+      const mainTrack = prev.find(t => t.index === 0);
+      const mainIsActive = Boolean(mainTrack && !mainTrack.muted && mainTrack.volume > 0);
+      const otherStemsWereDefaultOff = prev
+        .filter(t => t.index > 0)
+        .every(t => t.muted && t.volume === 0);
+
+      // In OBS/Medal multi-track recordings, Track 1 (Main Mix) already contains Game + Mic + Discord baked together.
+      // When the user adjusts any individual stem (Track 2/3/4), automatically mute Track 1 so Mic/Discord sliders actually take effect!
+      if (index > 0 && mainIsActive) {
+        switchedFromMainMix = true;
+        return prev.map(t => {
+          if (t.index === 0) {
+            return { ...t, muted: true, volume: 0 };
+          }
+          if (t.index === index) {
+            const nextVol = patch.volume !== undefined ? patch.volume : (t.volume > 0 ? t.volume : 1.0);
+            const nextMuted = patch.muted !== undefined ? patch.muted : nextVol === 0;
+            return { ...t, ...patch, volume: nextVol, muted: nextMuted };
+          }
+          if (otherStemsWereDefaultOff) {
+            return { ...t, muted: false, volume: 1.0 };
+          }
+          return t;
+        });
+      }
+
+      return prev.map(t => {
+        if (t.index !== index) return t;
+        // If unmuting a track that is currently at 0%, restore it to 100% so it's audible
+        if (patch.muted === false && patch.volume === undefined && t.volume === 0) {
+          return { ...t, ...patch, volume: 1.0 };
+        }
+        return { ...t, ...patch };
+      });
+    });
+    if (switchedFromMainMix) {
+      toast.info("Main Mix muted automatically so your Game / Mic / Discord sliders have independent control.");
+    }
   };
 
   return (
@@ -2145,15 +2234,49 @@ export function ClipEditor() {
 
             {/* Real-Time Multi-Track Audio Mixer */}
             <Card className={BENTO_CARD}>
-              <CardHeader className="py-2 flex flex-row items-center justify-between">
+              <CardHeader className="py-2 flex flex-row items-center justify-between gap-2 flex-wrap">
                 <CardTitle className="text-sm">
                   Audio Track Mixer {audioTracks.length > 1 ? `(${audioTracks.length} tracks detected)` : ""}
                 </CardTitle>
-                {useLiveMultiTrackMixer && (
-                  <Badge variant="outline" className="text-[11px] text-green-400 border-green-500/40">
-                    Live Multi-Track Sync
-                  </Badge>
-                )}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {audioTracks.length > 1 && (
+                    <>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={audioTracks[0]?.muted ? "default" : "outline"}
+                        className="h-6 px-2 text-[10.5px]"
+                        onClick={switchToIndividualStems}
+                      >
+                        Individual Stems
+                      </Button>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant={!audioTracks[0]?.muted ? "default" : "outline"}
+                        className="h-6 px-2 text-[10.5px]"
+                        onClick={switchToMainMixOnly}
+                      >
+                        Main Mix Only
+                      </Button>
+                    </>
+                  )}
+                  {useLiveMultiTrackMixer ? (
+                    <Badge variant="outline" className="text-[11px] text-green-400 border-green-500/40">
+                      Live Multi-Track Sync
+                    </Badge>
+                  ) : audioTracks.length > 1 ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="h-6 px-2 text-[10.5px] text-amber-400"
+                      onClick={() => setViewMode("original")}
+                    >
+                      Switch to Original for Live Mix
+                    </Button>
+                  ) : null}
+                </div>
               </CardHeader>
               <CardContent className="space-y-2">
                 {loadingTracks && <p className="text-xs text-muted-foreground">Scanning audio tracks from source recording...</p>}

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { useInvoke } from "@/hooks/useInvoke";
@@ -16,7 +16,11 @@ import type {
   GameInfo,
   SelfMetrics,
   GovernorStatus,
+  Clip,
+  ClipStatusCounts,
 } from "@/types";
+
+const BENTO_CARD = "bg-card/90 border-border/70 shadow-sm";
 
 function Skeleton({ className = "" }: { className?: string }) {
   return <div className={`animate-pulse rounded-md bg-muted ${className}`} />;
@@ -33,6 +37,14 @@ export function Dashboard() {
   const recs = useInvoke<Recommendation[]>("get_recommendations_for_path");
   const selfMetrics = useInvoke<SelfMetrics>("get_self_metrics");
   const governor = useInvoke<GovernorStatus>("get_governor_status");
+  const [clipCounts, setClipCounts] = useState<ClipStatusCounts>({
+    total: 0,
+    pending_review: 0,
+    approved: 0,
+    rejected: 0,
+    posted: 0,
+    processed: 0,
+  });
 
   useEffect(() => {
     launchers.execute();
@@ -41,6 +53,29 @@ export function Dashboard() {
     discoveredGames.execute();
     selfMetrics.execute();
     governor.execute();
+    invoke<ClipStatusCounts>("get_clip_status_counts")
+      .then((counts) => {
+        if (counts) setClipCounts(counts);
+      })
+      .catch(async () => {
+        try {
+          const clips = await invoke<Clip[]>("list_clips", {
+            gameId: null,
+            status: null,
+            limit: 200,
+          });
+          setClipCounts({
+            total: clips.length,
+            pending_review: clips.filter((c) => c.status === "detected" || c.status === "scored").length,
+            approved: clips.filter((c) => c.status === "approved").length,
+            rejected: clips.filter((c) => c.status === "rejected").length,
+            posted: clips.filter((c) => c.status === "posted").length,
+            processed: clips.filter((c) => c.status === "processed").length,
+          });
+        } catch {
+          /* non-fatal fallback */
+        }
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -99,7 +134,7 @@ export function Dashboard() {
       </div>
 
       {sessions.data?.some((s) => s.status === "active") && (
-        <Card className="border-primary bg-primary/10 mb-4">
+        <Card className="border-primary bg-primary/10 mb-4 shadow-sm">
           <CardContent className="flex items-center justify-between py-3">
             <div className="flex items-center gap-2">
               <Badge variant="default">LIVE</Badge>
@@ -122,9 +157,49 @@ export function Dashboard() {
         </div>
       )}
 
+      {/* Studio Overview Bento Strip */}
+      <Card data-testid="dashboard-studio-overview" className={BENTO_CARD}>
+        <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
+          <div>
+            <CardTitle className="text-base">Studio Overview</CardTitle>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Highlight queue synced 1:1 with Clips &amp; Review
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button size="sm" variant="default" onClick={() => navigate("/review")}>
+              Open Review Queue
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => navigate("/clips")}>
+              Open Clips
+            </Button>
+          </div>
+        </CardHeader>
+        <CardContent>
+          <div className="grid grid-cols-3 gap-3">
+            <div className="rounded-lg border border-border/60 bg-background/50 px-3.5 py-2.5">
+              <div className="text-xl font-bold text-amber-400 tabular-nums">
+                {clipCounts.pending_review}
+              </div>
+              <div className="text-xs text-muted-foreground">Pending Review</div>
+            </div>
+            <div className="rounded-lg border border-border/60 bg-background/50 px-3.5 py-2.5">
+              <div className="text-xl font-bold text-emerald-400 tabular-nums">
+                {clipCounts.approved}
+              </div>
+              <div className="text-xs text-muted-foreground">Approved</div>
+            </div>
+            <div className="rounded-lg border border-border/60 bg-background/50 px-3.5 py-2.5">
+              <div className="text-xl font-bold tabular-nums">{clipCounts.total}</div>
+              <div className="text-xs text-muted-foreground">Total Clips</div>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
+
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
         {/* System Health */}
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardHeader>
             <CardTitle>System Health</CardTitle>
           </CardHeader>
@@ -151,7 +226,7 @@ export function Dashboard() {
                   </div>
                   <Progress value={ramUsedPercent} />
                 </div>
-                <div className="pt-2 border-t border-border space-y-1 text-sm">
+                <div className="pt-2 border-t border-border/70 space-y-1 text-sm">
                   <div className="flex justify-between">
                     <span className="text-muted-foreground">GPU</span>
                     <span className="text-right truncate max-w-[60%]">{hw.data.gpu_model}</span>
@@ -178,14 +253,14 @@ export function Dashboard() {
               <p className="text-sm text-destructive">{hw.error}</p>
             ) : (
               <p className="text-sm text-muted-foreground">
-                Click "Run Diagnostics" to scan your system
+                Click &quot;Run Diagnostics&quot; to scan your system
               </p>
             )}
           </CardContent>
         </Card>
 
         {/* Discovered Launchers */}
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardHeader>
             <CardTitle>Discovered Launchers</CardTitle>
           </CardHeader>
@@ -211,7 +286,7 @@ export function Dashboard() {
         </Card>
 
         {/* Resource Hogs */}
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardHeader>
             <CardTitle>Resource Hogs</CardTitle>
           </CardHeader>
@@ -244,7 +319,7 @@ export function Dashboard() {
         </Card>
 
         {/* Top Recommendations */}
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardHeader>
             <CardTitle>Top Recommendations</CardTitle>
           </CardHeader>
@@ -272,7 +347,7 @@ export function Dashboard() {
         </Card>
 
         {/* Recent Sessions */}
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardHeader>
             <CardTitle>Recent Sessions</CardTitle>
           </CardHeader>
@@ -302,7 +377,7 @@ export function Dashboard() {
         </Card>
 
         {/* Discovered Games */}
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardHeader className="flex flex-row items-center justify-between space-y-0">
             <CardTitle>Games</CardTitle>
             {discoveredGames.data && (
@@ -351,7 +426,7 @@ export function Dashboard() {
 
       {/* Self-metrics footer */}
       {selfMetrics.data && (
-        <div className="flex items-center gap-4 rounded-lg border border-border bg-muted/30 px-4 py-2 text-xs text-muted-foreground">
+        <div className="flex items-center gap-4 rounded-lg border border-border/70 bg-card/80 px-4 py-2 text-xs text-muted-foreground shadow-sm">
           <span className="font-medium text-foreground">GamePilot</span>
           <span>CPU: {selfMetrics.data.cpu_percent.toFixed(1)}%</span>
           <span>RAM: {selfMetrics.data.ram_mb.toFixed(0)} MB</span>

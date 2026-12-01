@@ -661,7 +661,39 @@ export type SegmentSource =
   | { type: "sticker"; giphy_id: string; url: string }
   | { type: "text"; content: string; style: string }
   | { type: "sfx"; preset_id: string; name: string }
-  | { type: "image"; path?: string; url?: string };
+  | { type: "image"; path?: string; url?: string }
+  | { type: "vfx"; preset_id: string; label: string }
+  | { type: "local_vfx"; path: string; name: string };
+
+export interface ClipStatusCounts {
+  total: number;
+  pending_review: number;
+  approved: number;
+  rejected: number;
+  posted: number;
+  processed: number;
+}
+
+export type CaptionColorMode = "simple" | "squad";
+
+export interface VoiceEnrollmentStatus {
+  enrolled: boolean;
+  sample_duration_s: number | null;
+  updated_at: string | null;
+  caption_color_mode: CaptionColorMode;
+  custom_glossary: string;
+}
+
+export type MontageIntroStyle = "minimal_dark" | "cinematic_glow" | "kinetic_impact";
+
+export type MontageIntroCard =
+  | { enabled: false }
+  | {
+      enabled: true;
+      title: string;
+      duration_s: number;
+      style: MontageIntroStyle;
+    };
 
 export type Effect =
   | { type: "speed"; factor: number }

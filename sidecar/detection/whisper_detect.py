@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import subprocess
+import sys
 import tempfile
 import threading
 import wave
@@ -12,6 +15,11 @@ import numpy as np
 
 from .audio import extract_audio_wav
 from .cuda_runtime import ensure_cuda_runtime, is_cuda_ready
+
+_WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+_MAX_INITIAL_PROMPT_CHARS = 218
+_GLOSSARY_SPLIT_RE = re.compile(r"[,;\n|]+")
+_VOCAL_FILTER_CHAIN = "highpass=f=90,lowpass=f=7000"
 
 STRONG_REACTION_PHRASES = {
     "oh my god", "holy shit", "holy", "insane", "no way", "lets go", "let's go",
@@ -178,6 +186,135 @@ def compute_smart_whisper_windows(
     return merged
 
 
+def _format_prompt_term(term: str, preserve_case: bool = False) -> str:
+    clean = " ".join(term.strip().strip("\"'").split())
+    if not clean:
+        return ""
+    if preserve_case or not clean.islower():
+        return clean
+    return clean[0].upper() + clean[1:]
+
+
+def build_whisper_initial_prompt(
+    game_skill: Optional[dict] = None,
+    custom_glossary: Optional[str] = None,
+) -> Optional[str]:
+    """Build a concise (<220 chars) domain vocabulary prompt for Whisper decoding."""
+    skill = game_skill if isinstance(game_skill, dict) else {}
+    raw_game_name = str(skill.get("game_name") or "").strip()
+    game_name = raw_game_name if raw_game_name else ""
+
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add_term(raw: object, preserve_case: bool = False) -> None:
+        formatted = _format_prompt_term(str(raw or ""), preserve_case=preserve_case)
+        if not formatted:
+            return
+        key = formatted.lower()
+        if key not in seen:
+            seen.add(key)
+            terms.append(formatted)
+
+    # Prioritize user custom glossary terms first so they are never truncated out
+    if custom_glossary and str(custom_glossary).strip():
+        for part in _GLOSSARY_SPLIT_RE.split(str(custom_glossary)):
+            _add_term(part, preserve_case=True)
+
+    # Interleave top game skill keywords (kill -> hype -> fail) for balanced coverage
+    buckets: list[list[object]] = []
+    for key in ("kill_keywords", "hype_keywords", "fail_keywords"):
+        raw_list = skill.get(key)
+        if isinstance(raw_list, (list, tuple)) and raw_list:
+            buckets.append(list(raw_list[:8]))
+    max_bucket_len = max((len(b) for b in buckets), default=0)
+    for idx in range(max_bucket_len):
+        for b in buckets:
+            if idx < len(b):
+                _add_term(b[idx], preserve_case=False)
+
+    if not game_name and not terms:
+        return None
+
+    if game_name and not terms:
+        prompt = f"Gaming voice comms for {game_name}."
+        return prompt[:_MAX_INITIAL_PROMPT_CHARS]
+
+    prefix = f"Gaming voice comms for {game_name}: " if game_name else "Gaming voice comms: "
+    budget = _MAX_INITIAL_PROMPT_CHARS - len(prefix) - 1  # reserve trailing "."
+    if budget <= 0:
+        return f"Gaming voice comms for {game_name}."[:_MAX_INITIAL_PROMPT_CHARS]
+
+    chosen: list[str] = []
+    used_len = 0
+    for term in terms:
+        sep = 2 if chosen else 0
+        if used_len + sep + len(term) > budget:
+            continue
+        chosen.append(term)
+        used_len += sep + len(term)
+        if len(chosen) >= 18:
+            break
+
+    if not chosen:
+        return f"Gaming voice comms for {game_name}."[:_MAX_INITIAL_PROMPT_CHARS] if game_name else None
+
+    return f"{prefix}{', '.join(chosen)}."
+
+
+def _resolve_ffmpeg_bin() -> str:
+    try:
+        from processing.clip import _ffmpeg_bin
+        return _ffmpeg_bin()
+    except Exception:
+        return "ffmpeg"
+
+
+def _extract_vocal_wav(
+    video_path: str,
+    wav_path: Path,
+    sample_rate: int = 16000,
+    duration_s: float = 0.0,
+    cancel_event: Optional[threading.Event] = None,
+) -> Path:
+    """Extract a mono 16kHz PCM16 WAV with vocal band-pass cleanup (90-7000 Hz)."""
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Cancelled by user")
+
+    cmd = [
+        _resolve_ffmpeg_bin(), "-nostdin", "-y",
+        "-i", video_path,
+        "-vn",
+        "-af", _VOCAL_FILTER_CHAIN,
+        "-acodec", "pcm_s16le", "-ar", str(sample_rate), "-ac", "1",
+        str(wav_path),
+    ]
+    try:
+        res = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=max(60, int(duration_s * 0.5) + 60),
+            creationflags=_WIN_NO_WINDOW,
+        )
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled by user")
+        if res.returncode == 0 and wav_path.exists() and wav_path.stat().st_size > 44:
+            return wav_path
+    except InterruptedError:
+        raise
+    except Exception:
+        pass
+
+    return extract_audio_wav(
+        video_path,
+        wav_path,
+        sample_rate=sample_rate,
+        duration_s=duration_s,
+        cancel_event=cancel_event,
+    )
+
+
 async def transcribe_video(
     video_path: str,
     language: Optional[str] = None,
@@ -188,6 +325,7 @@ async def transcribe_video(
     cancel_event: Optional[threading.Event] = None,
     ollama_url: Optional[str] = None,
     active_windows_s: Optional[list[tuple[float, float]]] = None,
+    initial_prompt: Optional[str] = None,
 ) -> dict:
     """Transcribe video audio using faster-whisper, returning word-level timestamps."""
     return await asyncio.to_thread(
@@ -201,6 +339,7 @@ async def transcribe_video(
         cancel_event,
         ollama_url,
         active_windows_s,
+        initial_prompt,
     )
 
 
@@ -214,6 +353,7 @@ def _run_segments(
     progress_cb: Optional[Callable[[float, str, int, str], None]],
     cancel_event: Optional[threading.Event],
     active_windows_s: Optional[list[tuple[float, float]]] = None,
+    initial_prompt: Optional[str] = None,
 ) -> tuple[list[str], list[dict], list[dict], str]:
     """Transcribe audio in <=3-minute chunks (or active smart-whisper windows) with <2s cancel."""
     sample_rate = 16000
@@ -251,6 +391,22 @@ def _run_segments(
     reaction_count = 0
     detected_lang = language or "en"
 
+    clean_prompt = str(initial_prompt).strip() if initial_prompt else ""
+    transcribe_kwargs: dict = {
+        "language": language,
+        "beam_size": 3,
+        "temperature": [0.0, 0.2],
+        "condition_on_previous_text": False,
+        "word_timestamps": word_timestamps,
+        "vad_filter": True,
+        "vad_parameters": {
+            "min_silence_duration_ms": 350,
+            "speech_pad_ms": 250,
+        },
+    }
+    if clean_prompt:
+        transcribe_kwargs["initial_prompt"] = clean_prompt
+
     mode_prefix = "Smart Whisper" if smart_mode else "Transcribing speech"
     if progress_cb:
         if smart_mode:
@@ -278,11 +434,7 @@ def _run_segments(
 
         segments_iter, info = model.transcribe(
             chunk_audio,
-            language=language,
-            beam_size=1,
-            condition_on_previous_text=False,
-            word_timestamps=word_timestamps,
-            vad_filter=True,
+            **transcribe_kwargs,
         )
         if slice_idx == 0 and getattr(info, "language", None):
             detected_lang = info.language
@@ -373,6 +525,7 @@ def _transcribe_sync(
     cancel_event: Optional[threading.Event] = None,
     ollama_url: Optional[str] = None,
     active_windows_s: Optional[list[tuple[float, float]]] = None,
+    initial_prompt: Optional[str] = None,
 ) -> dict:
     from .gpu_gate import acquire_gpu_stage
 
@@ -384,7 +537,7 @@ def _transcribe_sync(
 
     try:
         if owned_wav:
-            extract_audio_wav(
+            _extract_vocal_wav(
                 video_path,
                 target_wav,
                 sample_rate=16000,
@@ -401,14 +554,32 @@ def _transcribe_sync(
 
             try:
                 full_text_parts, segments_out, words_out, lang = _run_segments(
-                    model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event, active_windows_s
+                    model,
+                    device_label,
+                    audio,
+                    total_duration_s,
+                    language,
+                    word_timestamps,
+                    progress_cb,
+                    cancel_event,
+                    active_windows_s,
+                    initial_prompt=initial_prompt,
                 )
             except RuntimeError as exc:
                 err_lower = str(exc).lower()
                 if any(tok in err_lower for tok in ("cublas", "cudnn", "cuda", "out of memory")):
                     model, device_label = _get_model(force_cpu=True, progress_cb=progress_cb, cancel_event=cancel_event)
                     full_text_parts, segments_out, words_out, lang = _run_segments(
-                        model, device_label, audio, total_duration_s, language, word_timestamps, progress_cb, cancel_event, active_windows_s
+                        model,
+                        device_label,
+                        audio,
+                        total_duration_s,
+                        language,
+                        word_timestamps,
+                        progress_cb,
+                        cancel_event,
+                        active_windows_s,
+                        initial_prompt=initial_prompt,
                     )
                 else:
                     raise

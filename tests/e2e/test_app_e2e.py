@@ -175,6 +175,14 @@ def check_ollama_loaded_models(ollama_url: str = "http://127.0.0.1:11434") -> li
         return None
 
 
+def ensure_editor_drawer_open(page, testid: str) -> None:
+    """Expand a Noir Bento Editor accordion drawer if it is currently collapsed."""
+    btn = page.locator(f"[data-testid='{testid}-toggle']").first
+    if btn.count() > 0 and btn.get_attribute("aria-expanded") != "true":
+        btn.click()
+        time.sleep(0.25)
+
+
 def main() -> None:
     if len(sys.argv) < 2:
         print("Usage: python tests/e2e/test_app_e2e.py <gamepilot-app.exe> [optional-real-video.mp4]")
@@ -252,6 +260,33 @@ def main() -> None:
             # 2. All 16 sidebar routes render cleanly (and Sidebar version is dynamic, not hardcoded)
             sidebar_text = page.locator("aside").inner_text()
             record("Sidebar / dynamic version & nav", bool(re.search(r"v\d+\.\d+\.\d+", sidebar_text)), f"footer_has_version={bool(re.search(r'v\d+\.\d+\.\d+', sidebar_text))}")
+
+            # 2b. Verify two collapsible Sidebar accordions (Game Studio & Game Diagnostics)
+            studio_grp = page.locator("[data-testid='sidebar-group-studio']")
+            diag_grp = page.locator("[data-testid='sidebar-group-diagnostics']")
+            studio_toggle = page.locator("[data-testid='sidebar-group-studio-toggle']")
+            diag_toggle = page.locator("[data-testid='sidebar-group-diagnostics-toggle']")
+            studio_links_before = studio_grp.locator("a").count()
+            diag_links_before = diag_grp.locator("a").count()
+            studio_collapsed = False
+            diag_collapsed = False
+            if studio_toggle.count() > 0:
+                studio_toggle.click()
+                time.sleep(0.15)
+                studio_collapsed = studio_grp.locator("a").count() == 0
+                studio_toggle.click()
+                time.sleep(0.15)
+            if diag_toggle.count() > 0:
+                diag_toggle.click()
+                time.sleep(0.15)
+                diag_collapsed = diag_grp.locator("a").count() == 0
+                diag_toggle.click()
+                time.sleep(0.15)
+            record(
+                "Sidebar / Game Studio & Game Diagnostics collapsible accordions",
+                studio_links_before == 5 and diag_links_before == 10 and studio_collapsed and diag_collapsed,
+                f"studio_links={studio_links_before}, diag_links={diag_links_before}, studio_toggled={studio_collapsed}, diag_toggled={diag_collapsed}",
+            )
 
             routes = [
                 ("Dashboard", "Dashboard"),
@@ -412,6 +447,26 @@ def main() -> None:
             # Restore defaults (smart_whisper=true, auto_pause_while_gaming=false)
             page.evaluate("() => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'smart_whisper', value: 'true' })")
             page.evaluate("() => window.__TAURI_INTERNALS__.invoke('set_clipper_config', { key: 'auto_pause_while_gaming', value: 'false' })")
+
+            # Test Voice Enrollment card, Simple 2-Color default toggle & Custom Gaming Glossary persistence
+            orig_glossary = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_preference', { key: 'custom_glossary' }).catch(() => '')") or ""
+            voice_card = page.locator("[data-testid='voice-enrollment-card']")
+            simple_btn = page.locator("[data-testid='caption-mode-simple']")
+            glossary_inp = page.locator("[data-testid='custom-glossary-input']")
+            voice_card_ok = voice_card.count() > 0 and simple_btn.count() > 0 and glossary_inp.count() > 0
+            glossary_persisted = False
+            if voice_card_ok:
+                glossary_inp.fill("Baron, gank, diff, clutch")
+                glossary_inp.blur()
+                time.sleep(0.3)
+                saved_gloss = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_preference', { key: 'custom_glossary' }).catch(() => '')") or ""
+                glossary_persisted = "Baron" in saved_gloss and "clutch" in saved_gloss
+                page.evaluate("(g) => window.__TAURI_INTERNALS__.invoke('set_preference', { key: 'custom_glossary', value: g })", orig_glossary)
+            record(
+                "Settings / Voice Enrollment card, Simple 2-Color toggle & Custom Glossary",
+                voice_card_ok and glossary_persisted,
+                f"card={voice_card.count() > 0}, simple_btn={simple_btn.count() > 0}, glossary_persisted={glossary_persisted}",
+            )
 
             # 5. Recursive Multi-Game Watch Folder Scan + Parallel Processing + Clip Pipeline!
             with tempfile.TemporaryDirectory(prefix="gp_full_e2e_") as tmp:
@@ -643,6 +698,51 @@ def main() -> None:
                 page.locator("select[aria-label='Filter by Source Video']").select_option("All")
                 record("Clips / Group by Video & Filter dropdowns", grouped_ok, f"toggled={grouped_ok}")
 
+                # 6b. Verify Clips status accordions & 1:1 Pending Review parity with list_pending_review_clips
+                accordion_count = page.locator("[data-testid^='clips-accordion-']").count()
+                pending_kpi_txt = page.locator("[data-testid='clips-pending-count']").first.inner_text().strip()
+                pending_kpi_num = int(pending_kpi_txt) if pending_kpi_txt.isdigit() else -1
+                pending_api_num = page.evaluate(
+                    """async () => {
+                        try {
+                            const rows = await window.__TAURI_INTERNALS__.invoke('list_pending_review_clips', { gameId: null, limit: 200 });
+                            return Array.isArray(rows) ? rows.length : -1;
+                        } catch {
+                            const all = await window.__TAURI_INTERNALS__.invoke('list_clips', { gameId: null, status: null, limit: 200 });
+                            return all.filter(c => c.status === 'detected' || c.status === 'scored').length;
+                        }
+                    }"""
+                )
+                record(
+                    "Clips / Status accordions & Pending Review 1:1 parity",
+                    accordion_count >= 1 and pending_kpi_num == pending_api_num,
+                    f"accordions={accordion_count}, clips_kpi={pending_kpi_num}, review_api={pending_api_num}",
+                )
+
+                # 6c. Verify Montage Include Intro Title Card defaults OFF and reveals customization inputs when checked
+                montage_toggle = page.locator("[data-testid='montage-accordion-toggle']")
+                if montage_toggle.count() > 0 and montage_toggle.get_attribute("aria-expanded") != "true":
+                    montage_toggle.click()
+                    time.sleep(0.2)
+                intro_chk = page.locator("[data-testid='montage-intro-toggle']")
+                intro_default_off = intro_chk.count() > 0 and (not intro_chk.is_checked()) and page.locator("[data-testid='montage-intro-options']").count() == 0
+                intro_reveals_inputs = False
+                if intro_chk.count() > 0:
+                    intro_chk.check()
+                    time.sleep(0.2)
+                    intro_reveals_inputs = (
+                        page.locator("[data-testid='montage-intro-title']").count() > 0
+                        and page.locator("[data-testid='montage-intro-duration']").count() > 0
+                        and page.locator("[data-testid='montage-intro-style']").count() > 0
+                    )
+                    intro_chk.uncheck()
+                    time.sleep(0.15)
+                record(
+                    "Clips / Montage Intro Title Card defaults OFF & reveals inputs when checked",
+                    intro_default_off and intro_reveals_inputs,
+                    f"default_off={intro_default_off}, reveals_inputs={intro_reveals_inputs}",
+                )
+
                 # 7. Review view: AI Edit / Original, AI Inspector (Prompt & Raw Output), Agree/Disagree, AND LAST-CLIP REVIEW!
                 page.locator("nav a", has_text="Review").first.click()
                 time.sleep(1.2)
@@ -696,9 +796,43 @@ def main() -> None:
                 if track_count >= 2:
                     mixer_sliders.nth(track_count - 1).fill("200")
 
+                # Test Live FX toggle chip strip & Noir Bento collapsible accordion drawers
+                has_fx_strip = page.locator("[data-testid='editor-fx-toggle-strip']").count() > 0
+                fx_chips_present = all(
+                    page.locator(f"[data-testid='fx-chip-{k}']").count() > 0
+                    for k in ("captions", "vfx", "shake", "sfx", "music", "stickers", "watermark")
+                )
+                drawers_present = all(
+                    page.locator(f"[data-testid='{d}']").count() > 0
+                    for d in (
+                        "editor-drawer-format",
+                        "editor-drawer-vfx",
+                        "editor-drawer-captions",
+                        "editor-drawer-audio",
+                        "editor-drawer-stickers",
+                        "editor-drawer-export",
+                    )
+                )
+                shake_chip = page.locator("[data-testid='fx-chip-shake']").first
+                chip_toggles_cleanly = False
+                if shake_chip.count() > 0:
+                    before_p = shake_chip.get_attribute("aria-pressed")
+                    shake_chip.click()
+                    time.sleep(0.15)
+                    mid_p = shake_chip.get_attribute("aria-pressed")
+                    shake_chip.click()
+                    time.sleep(0.15)
+                    after_p = shake_chip.get_attribute("aria-pressed")
+                    chip_toggles_cleanly = (before_p != mid_p) and (after_p == before_p)
+                record(
+                    "Editor / Live FX toggle strip & collapsible Noir Bento drawers",
+                    has_fx_strip and fx_chips_present and drawers_present and chip_toggles_cleanly,
+                    f"strip={has_fx_strip}, chips={fx_chips_present}, drawers={drawers_present}, chip_toggle={chip_toggles_cleanly}",
+                )
+
                 # Test GIPHY GIFs & Stickers with live key if supplied!
-                page.get_by_role("tab", name="GIFs").click()
-                time.sleep(0.4)
+                ensure_editor_drawer_open(page, "editor-drawer-stickers")
+                time.sleep(0.3)
                 if giphy_key:
                     gif_imgs = page.locator("img[loading='lazy']")
                     gif_loaded = False
@@ -721,9 +855,9 @@ def main() -> None:
                         time.sleep(0.5)
                     record("Editor / GIPHY GIFs & Stickers live API", gif_loaded and sticker_loaded, f"gifs={gif_loaded}, stickers={sticker_loaded}")
 
-                # Test Audio tab: SFX + ScrapeBadger Trending Sounds with live key if supplied!
-                page.get_by_role("tab", name="Audio").click()
-                time.sleep(0.5)
+                # Test Audio drawer: SFX + ScrapeBadger Trending Sounds with live key if supplied!
+                ensure_editor_drawer_open(page, "editor-drawer-audio")
+                time.sleep(0.4)
                 sfx_ok = "Airhorn" in page.locator("main").inner_text() or "Vine Boom" in page.locator("main").inner_text()
                 record("Editor / Audio SFX tab", sfx_ok, f"loaded={sfx_ok}")
                 # Add Airhorn SFX to verify overlay mixing!
@@ -745,8 +879,9 @@ def main() -> None:
                         time.sleep(0.5)
                     record("Editor / ScrapeBadger Trending Sounds live API", sb_loaded and sb_no_undefined, f"loaded={sb_loaded}, clean_author={sb_no_undefined}")
 
-                # Effects tab -> Voice Mod + Captions + Transition + Added Overlays render preview!
-                page.get_by_role("tab", name="Effects").click()
+                # Captions & Format drawers -> Voice Mod + Captions + Transition + Added Overlays render preview!
+                ensure_editor_drawer_open(page, "editor-drawer-captions")
+                ensure_editor_drawer_open(page, "editor-drawer-format")
                 time.sleep(0.3)
                 page.locator("select[aria-label='Voice Mod']").select_option("echo")
                 page.locator("select[aria-label='Caption Style']").select_option("karaoke")
@@ -769,25 +904,21 @@ def main() -> None:
                 )
 
                 # Save Draft & Export
-                page.get_by_role("tab", name="Export").click()
+                ensure_editor_drawer_open(page, "editor-drawer-export")
                 time.sleep(0.3)
                 page.get_by_role("button", name="Save Draft", exact=True).click()
                 time.sleep(0.4)
 
                 # 8b. v3.5.0 Studio & Zero-Key Features E2E Verification!
                 # Verify 9:16 Vertical Layout selector, Trim handles, Native Meme Text, Auto-Duck Music, -14 LUFS, Discord Auto-Fit
-                page.get_by_role("tab", name="Effects").click()
-                time.sleep(0.3)
+                ensure_editor_drawer_open(page, "editor-drawer-format")
                 has_vlayout = page.locator("[aria-label='Vertical Layout']").count() > 0
                 has_trim = page.locator("[aria-label='Trim Start (s)']").count() > 0 and page.locator("[aria-label='Trim End (s)']").count() > 0
-                page.get_by_role("tab", name="GIFs").click()
-                time.sleep(0.3)
+                ensure_editor_drawer_open(page, "editor-drawer-stickers")
                 has_native_meme = "WAIT FOR IT" in page.locator("main").inner_text() or "CLUTCH" in page.locator("main").inner_text()
-                page.get_by_role("tab", name="Audio").click()
-                time.sleep(0.3)
+                ensure_editor_drawer_open(page, "editor-drawer-audio")
                 has_audio_mastering = page.locator("[aria-label='Auto-Duck Music']").count() > 0 and page.locator("[aria-label='Normalize -14 LUFS']").count() > 0
-                page.get_by_role("tab", name="Export").click()
-                time.sleep(0.3)
+                ensure_editor_drawer_open(page, "editor-drawer-export")
                 has_discord_fit = page.locator("[aria-label='Discord Auto-Fit']").count() > 0
                 has_thumb_hook = page.locator("[aria-label='Thumbnail Hook']").count() > 0
                 record(
@@ -797,8 +928,8 @@ def main() -> None:
                 )
 
                 # Verify Free Overlay Positioning + Per-Overlay FX & Paired SFX controls in Editor
-                page.get_by_role("tab", name="GIFs").click()
-                time.sleep(0.3)
+                ensure_editor_drawer_open(page, "editor-drawer-stickers")
+                time.sleep(0.25)
                 meme_chip = page.get_by_role("button", name="WAIT FOR IT", exact=True)
                 if meme_chip.count() > 0:
                     meme_chip.first.click()
@@ -812,10 +943,12 @@ def main() -> None:
                 has_ov_sfx = page.locator("[aria-label='Overlay Paired SFX']").count() > 0
                 record("Editor / Draggable Overlay Canvas + Overlay FX & Paired SFX selectors", has_drag_box and has_ov_fx and has_ov_sfx, f"draggable={has_drag_box}, overlay_fx={has_ov_fx}, overlay_sfx={has_ov_sfx}")
 
-                # Verify v3.5.1 Built-in Video FX panel + Rendered Preview Overlay Lock Badge
-                page.get_by_role("tab", name="Effects").click()
-                time.sleep(0.3)
+                # Verify v3.5.1 Built-in Video FX panel + Camera Shake + Local VFX + Rendered Preview Overlay Lock Badge
+                ensure_editor_drawer_open(page, "editor-drawer-vfx")
+                time.sleep(0.25)
                 has_vfx_panel = page.locator("[data-testid='builtin-vfx-panel']").count() > 0
+                has_camera_shake = page.locator("[data-testid='camera-shake-toggle']").count() > 0
+                has_local_vfx = page.locator("[data-testid='local-vfx-panel']").count() > 0
                 vfx_exp_btn = page.locator("[data-testid='add-vfx-explosion']")
                 vfx_added_on_canvas = False
                 if vfx_exp_btn.count() > 0:
@@ -827,8 +960,8 @@ def main() -> None:
                     )
                 record(
                     "Editor / Built-in Video FX panel adds draggable VFX overlay",
-                    has_vfx_panel and vfx_added_on_canvas,
-                    f"panel={has_vfx_panel}, explosion_on_canvas={vfx_added_on_canvas}",
+                    has_vfx_panel and has_camera_shake and has_local_vfx and vfx_added_on_canvas,
+                    f"panel={has_vfx_panel}, shake={has_camera_shake}, local_vfx={has_local_vfx}, explosion_on_canvas={vfx_added_on_canvas}",
                 )
 
                 # Switch to rendered preview (Custom Preview or AI Edit) -> overlay-canvas hidden & lock badge shown

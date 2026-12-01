@@ -120,21 +120,24 @@ pub fn default_postiz_dir(app_data_dir: &Path) -> PathBuf {
     app_data_dir.join("postiz")
 }
 
-/// Generate a complete, zero-subscription self-hosted Postiz Docker Compose stack
-/// (Postiz + PostgreSQL + Redis + Temporal) listening on http://localhost:4007.
-pub fn generate_self_hosted_compose(target_dir: &Path) -> Result<PathBuf, String> {
-    std::fs::create_dir_all(target_dir)
-        .map_err(|e| format!("Failed to create Postiz directory: {}", e))?;
+const COMPOSE_HEADER: &str = "# GamePilot Self-Hosted Postiz Stack";
 
-    let compose_path = target_dir.join("docker-compose.yml");
-    if !compose_path.exists() {
-        let secret = format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        );
-        let yaml = format!(
-            r#"# GamePilot Self-Hosted Postiz Stack (Free / Open Source AGPL-3.0)
+fn extract_jwt_secret(yaml: &str) -> Option<String> {
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("JWT_SECRET:") {
+            let val = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn render_self_hosted_compose(secret: &str) -> String {
+    format!(
+        r#"{header} (Free / Open Source AGPL-3.0)
 # Access Postiz in your browser at: http://localhost:4007
 # Start: docker compose up -d
 # Stop:  docker compose down
@@ -171,7 +174,7 @@ services:
       postiz-redis:
         condition: service_healthy
       postiz-temporal:
-        condition: service_started
+        condition: service_healthy
 
   postiz-postgres:
     image: postgres:17-alpine
@@ -215,12 +218,17 @@ services:
       POSTGRES_USER: postiz-user
       POSTGRES_PWD: postiz-password
       POSTGRES_SEEDS: postiz-postgres
-      DYNAMIC_CONFIG_FILE_PATH: config/dynamicconfig/development-sql.yaml
+      SKIP_ADD_CUSTOM_SEARCH_ATTRIBUTES: "true"
     networks:
       - postiz-network
     depends_on:
       postiz-postgres:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "temporal", "operator", "namespace", "describe", "--address", "postiz-temporal:7233", "-n", "default"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
 
 volumes:
   postiz-postgres-data:
@@ -232,8 +240,45 @@ networks:
   postiz-network:
     driver: bridge
 "#,
-            secret = secret
-        );
+        header = COMPOSE_HEADER,
+        secret = secret
+    )
+}
+
+/// Generate a complete, zero-subscription self-hosted Postiz Docker Compose stack
+/// (Postiz + PostgreSQL + Redis + Temporal) listening on http://localhost:4007.
+/// Also migrates older GamePilot-generated compose files missing Temporal search-attribute config.
+pub fn generate_self_hosted_compose(target_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(target_dir)
+        .map_err(|e| format!("Failed to create Postiz directory: {}", e))?;
+
+    let compose_path = target_dir.join("docker-compose.yml");
+    let needs_write = if !compose_path.exists() {
+        Some(format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ))
+    } else if let Ok(existing) = std::fs::read_to_string(&compose_path) {
+        if existing.starts_with(COMPOSE_HEADER)
+            && !existing.contains("SKIP_ADD_CUSTOM_SEARCH_ATTRIBUTES")
+        {
+            Some(extract_jwt_secret(&existing).unwrap_or_else(|| {
+                format!(
+                    "{}{}",
+                    uuid::Uuid::new_v4().simple(),
+                    uuid::Uuid::new_v4().simple()
+                )
+            }))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if let Some(secret) = needs_write {
+        let yaml = render_self_hosted_compose(&secret);
         std::fs::write(&compose_path, yaml)
             .map_err(|e| format!("Failed to write docker-compose.yml: {}", e))?;
     }
@@ -294,6 +339,67 @@ pub fn probe_docker_postiz() -> (bool, bool, bool) {
     (true, true, container_up)
 }
 
+fn find_conflicting_temporal_text_attributes(list_output: &str) -> Vec<&'static str> {
+    let mut found = Vec::new();
+    for line in list_output.lines() {
+        let name = line.split_whitespace().next().unwrap_or("");
+        if name == "CustomTextField" && !found.contains(&"CustomTextField") {
+            found.push("CustomTextField");
+        } else if name == "CustomStringField" && !found.contains(&"CustomStringField") {
+            found.push("CustomStringField");
+        }
+    }
+    found
+}
+
+/// Remove default Temporal SQL `Text` search attributes (`CustomTextField`, `CustomStringField`)
+/// left behind by prior runs before `SKIP_ADD_CUSTOM_SEARCH_ATTRIBUTES=true` was set.
+/// Temporal's postgres12 visibility store allows at most 3 `Text` attributes and Postiz needs 2.
+fn cleanup_conflicting_temporal_text_attributes() -> bool {
+    let Ok(list_out) = run_docker_cmd(
+        &[
+            "exec",
+            "gamepilot-postiz-temporal",
+            "temporal",
+            "operator",
+            "search-attribute",
+            "list",
+            "--address",
+            "postiz-temporal:7233",
+            "-n",
+            "default",
+        ],
+        None,
+    ) else {
+        return false;
+    };
+
+    let conflicting = find_conflicting_temporal_text_attributes(&list_out);
+    if conflicting.is_empty() {
+        return false;
+    }
+
+    let mut args = vec![
+        "exec",
+        "gamepilot-postiz-temporal",
+        "temporal",
+        "operator",
+        "search-attribute",
+        "remove",
+        "--address",
+        "postiz-temporal:7233",
+        "-n",
+        "default",
+    ];
+    for attr in &conflicting {
+        args.push("--name");
+        args.push(attr);
+    }
+    args.push("--yes");
+
+    run_docker_cmd(&args, None).is_ok()
+}
+
 pub fn start_local_postiz_stack(app_data_dir: &Path) -> Result<String, String> {
     let dir = default_postiz_dir(app_data_dir);
     generate_self_hosted_compose(&dir)?;
@@ -308,7 +414,19 @@ pub fn start_local_postiz_stack(app_data_dir: &Path) -> Result<String, String> {
             "Docker Desktop is installed but not running. Start Docker Desktop and try again.".to_string(),
         );
     }
-    run_docker_cmd(&["compose", "up", "-d"], Some(&dir))
+    let has_temporal = std::fs::read_to_string(dir.join("docker-compose.yml"))
+        .map(|s| s.contains("postiz-temporal:"))
+        .unwrap_or(false);
+    let mut removed_stale = false;
+    if has_temporal {
+        run_docker_cmd(&["compose", "up", "-d", "--wait", "postiz-temporal"], Some(&dir))?;
+        removed_stale = cleanup_conflicting_temporal_text_attributes();
+    }
+    let out = run_docker_cmd(&["compose", "up", "-d"], Some(&dir))?;
+    if removed_stale {
+        let _ = run_docker_cmd(&["compose", "restart", "postiz"], Some(&dir));
+    }
+    Ok(out)
 }
 
 pub fn stop_local_postiz_stack(app_data_dir: &Path) -> Result<String, String> {
@@ -635,6 +753,58 @@ mod tests {
         assert!(text.contains("postiz-redis"));
         assert!(text.contains("postiz-temporal"));
         assert!(text.contains("4007:5000"));
+        assert!(text.contains("SKIP_ADD_CUSTOM_SEARCH_ATTRIBUTES: \"true\""));
+        assert!(text.contains("postiz-temporal:\n        condition: service_healthy"));
+        assert!(text.contains("temporal\", \"operator\", \"namespace\", \"describe\""));
         assert!(!text.contains("REPLACE_WITH_RANDOM_SECURE_STRING"));
+    }
+
+    #[test]
+    fn upgrades_legacy_compose_preserving_jwt_secret() {
+        let dir = std::env::temp_dir().join(format!("gp_postiz_upgrade_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let compose_path = dir.join("docker-compose.yml");
+        let legacy = "# GamePilot Self-Hosted Postiz Stack (Free / Open Source AGPL-3.0)\n\
+services:\n  postiz:\n    environment:\n      JWT_SECRET: \"keep-this-secret-123\"\n";
+        std::fs::write(&compose_path, legacy).unwrap();
+
+        generate_self_hosted_compose(&dir).unwrap();
+        let upgraded = std::fs::read_to_string(&compose_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(upgraded.contains("JWT_SECRET: \"keep-this-secret-123\""));
+        assert!(upgraded.contains("SKIP_ADD_CUSTOM_SEARCH_ATTRIBUTES: \"true\""));
+    }
+
+    #[test]
+    fn leaves_custom_user_compose_untouched() {
+        let dir = std::env::temp_dir().join(format!("gp_postiz_custom_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let compose_path = dir.join("docker-compose.yml");
+        let custom = "# My Custom Compose\nservices:\n  postiz:\n    image: custom\n";
+        std::fs::write(&compose_path, custom).unwrap();
+
+        generate_self_hosted_compose(&dir).unwrap();
+        let after = std::fs::read_to_string(&compose_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(after, custom);
+    }
+
+    #[test]
+    fn detects_conflicting_temporal_text_attributes() {
+        let sample = "                 Name                    Type    \n\
+  CustomKeywordField                  Keyword    \n\
+  CustomTextField                     Text       \n\
+  CustomStringField                   Text       \n";
+        assert_eq!(
+            find_conflicting_temporal_text_attributes(sample),
+            vec!["CustomTextField", "CustomStringField"]
+        );
+
+        let clean = "                 Name                    Type    \n\
+  organizationId                      Text       \n\
+  postId                              Text       \n";
+        assert!(find_conflicting_temporal_text_attributes(clean).is_empty());
     }
 }

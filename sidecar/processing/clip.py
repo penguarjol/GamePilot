@@ -746,6 +746,7 @@ _SFX_ALIASES: dict[str, str] = {
     "glass": "glass_break",
     "suspense": "suspense_hit",
     "drum": "drum_roll",
+    "hitmarker": "mlg_hitmarker",
 }
 
 
@@ -877,15 +878,42 @@ def _probe_video_width(video_path: str) -> int:
     return _probe_video_dimensions(video_path)[0]
 
 
+def _build_camera_shake_filter(
+    shake_windows: list[tuple[float, float]],
+    target_w: int,
+    target_h: int,
+) -> str:
+    """Build a smooth damped After-Effects-style camera impact shake filter preserving output resolution."""
+    x_terms = [
+        f"if(between(t,{s:.3f},{e:.3f}),(iw*0.025)*exp(-(t-{s:.3f})*7)*sin((t-{s:.3f})*55),0)"
+        for s, e in shake_windows
+    ]
+    y_terms = [
+        f"if(between(t,{s:.3f},{e:.3f}),(ih*0.025)*exp(-(t-{s:.3f})*7)*cos((t-{s:.3f})*47),0)"
+        for s, e in shake_windows
+    ]
+    x_expr = "(iw-out_w)/2+" + "+".join(x_terms)
+    y_expr = "(ih-out_h)/2+" + "+".join(y_terms)
+    tw = max(64, (int(target_w) // 2) * 2)
+    th = max(64, (int(target_h) // 2) * 2)
+    return (
+        f"crop=w='trunc(iw*0.94/2)*2':h='trunc(ih*0.94/2)*2'"
+        f":x='max(0,min(iw-out_w,{x_expr}))'"
+        f":y='max(0,min(ih-out_h,{y_expr}))',"
+        f"scale={tw}:{th}:flags=lanczos"
+    )
+
+
 def _resolve_overlay_specs(
     overlays: Optional[list[dict]],
     duration_s: float,
     tmp_files: list[Path],
 ) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
-    """Resolve visual overlays, timed SFX/audio overlays, animated VFX overlays, and glitch_hit windows."""
+    """Resolve visual overlays, timed SFX/audio overlays, animated/local VFX overlays, and glitch_hit windows."""
     import urllib.request
     from processing.vfx import (
         ATTACHABLE_VFX_EFFECTS,
+        CAMERA_SHAKE_VFX_IDS,
         FULL_FRAME_VFX_IDS,
         generate_animated_vfx_mov,
         get_vfx_preset,
@@ -973,9 +1001,18 @@ def _resolve_overlay_specs(
             )
             vfx_end = min(duration_s, max(start_val + 0.2, start_val + vfx_dur))
             actual_dur = max(0.2, vfx_end - start_val)
+            cam_shake = (
+                bool(item.get("camera_shake"))
+                if item.get("camera_shake") is not None
+                else (preset_id in CAMERA_SHAKE_VFX_IDS)
+            )
 
             if preset_id == "glitch_hit":
-                glitch_specs.append({"start_s": start_val, "end_s": vfx_end})
+                glitch_specs.append({
+                    "start_s": start_val,
+                    "end_s": vfx_end,
+                    "camera_shake": cam_shake,
+                })
             else:
                 is_full = preset_id in FULL_FRAME_VFX_IDS
                 vx = max(0.0, min(1.0, float(item.get("x")) if item.get("x") is not None else 0.5))
@@ -995,6 +1032,43 @@ def _resolve_overlay_specs(
                     "end_s": vfx_end,
                     "full_frame": bool(is_full and vscale >= 0.99),
                     "shake": preset_id == "explosion",
+                    "camera_shake": cam_shake,
+                    "colorkey_black": False,
+                })
+
+        elif otype == "local_vfx":
+            raw_path = str(item.get("path") or item.get("url") or "").strip()
+            if raw_path and Path(raw_path).is_file():
+                vpath = Path(raw_path)
+                ext = vpath.suffix.lower()
+                vfx_dur = (
+                    max(0.2, float(raw_dur))
+                    if raw_dur is not None
+                    else min(4.0, max(0.5, duration_s - start_val))
+                )
+                vfx_end = min(duration_s, max(start_val + 0.2, start_val + vfx_dur))
+                vx = max(0.0, min(1.0, float(item.get("x")) if item.get("x") is not None else 0.5))
+                vy = max(0.0, min(1.0, float(item.get("y")) if item.get("y") is not None else 0.5))
+                vscale = max(
+                    0.08,
+                    min(1.0, float(item.get("scale")) if item.get("scale") is not None else 0.55),
+                )
+                blend_mode = str(item.get("blend_mode") or "auto").strip().lower()
+                use_colorkey = (blend_mode == "colorkey") or (blend_mode == "auto" and ext == ".mp4")
+                cam_shake = bool(item.get("camera_shake")) if item.get("camera_shake") is not None else False
+                vfx_specs.append({
+                    "path": vpath,
+                    "preset_id": f"local_vfx:{vpath.stem}",
+                    "x": vx,
+                    "y": vy,
+                    "scale": vscale,
+                    "start_s": start_val,
+                    "end_s": vfx_end,
+                    "full_frame": bool(vscale >= 0.99),
+                    "shake": False,
+                    "camera_shake": cam_shake,
+                    "colorkey_black": use_colorkey,
+                    "is_local_vfx": True,
                 })
 
         elif otype == "sfx":
@@ -1024,13 +1098,18 @@ def _resolve_overlay_specs(
                     pass
 
         # Effect-attached Visual VFX on GIF/Sticker/Text/Badge overlays
-        if otype != "vfx":
+        if otype not in ("vfx", "local_vfx"):
             if effect in ATTACHABLE_VFX_EFFECTS:
                 eff_meta = get_vfx_preset(effect) or {}
                 eff_dur = float(eff_meta.get("default_duration_s", 0.75))
                 eff_end = min(duration_s, max(start_val + 0.2, start_val + eff_dur))
                 actual_eff_dur = max(0.2, eff_end - start_val)
                 is_full = effect in FULL_FRAME_VFX_IDS
+                cam_shake = (
+                    bool(item.get("camera_shake"))
+                    if item.get("camera_shake") is not None
+                    else (effect in CAMERA_SHAKE_VFX_IDS)
+                )
                 vfx_specs.append({
                     "path": _get_vfx_mov(effect, actual_eff_dur),
                     "preset_id": effect,
@@ -1041,11 +1120,19 @@ def _resolve_overlay_specs(
                     "end_s": eff_end,
                     "full_frame": is_full,
                     "shake": effect == "explosion",
+                    "camera_shake": cam_shake,
+                    "colorkey_black": False,
                 })
             elif effect == "glitch_hit":
+                cam_shake = (
+                    bool(item.get("camera_shake"))
+                    if item.get("camera_shake") is not None
+                    else True
+                )
                 glitch_specs.append({
                     "start_s": start_val,
                     "end_s": min(duration_s, max(start_val + 0.2, start_val + 0.45)),
+                    "camera_shake": cam_shake,
                 })
 
         # Paired SFX on ANY overlay (gif, sticker, meme_text, badge, vfx, etc.)
@@ -1075,7 +1162,7 @@ def _visual_input_args(path: Path, one_shot: bool = False) -> list[str]:
         return ["-ignore_loop", "0", "-i", str(path)]
     if ext in (".png", ".jpg", ".jpeg", ".bmp"):
         return ["-loop", "1", "-framerate", "30", "-i", str(path)]
-    if one_shot or ext == ".mov":
+    if one_shot or ext in (".mov", ".webm", ".mp4"):
         return ["-i", str(path)]
     return ["-stream_loop", "-1", "-i", str(path)]
 
@@ -1113,6 +1200,7 @@ def render_clip_with_edits(
     meme_text: Optional[str] = None,
     meme_text_start_s: Optional[float] = None,
     speaker_profiles: Optional[list[dict]] = None,
+    camera_shake: bool = False,
 ) -> dict:
     """Render a clip with full real-time editor / AI-edit settings into playable H.264/HEVC."""
     dst = Path(output_path)
@@ -1187,12 +1275,46 @@ def render_clip_with_edits(
         elif transition == "wipe" and duration_s > 1.0:
             vf_parts.append("fade=t=in:st=0:d=0.3")
 
-        # 4b. Timed glitch_hit RGB chromatic aberration bursts on the main video stream
+        # Compute final video dimensions up-front so camera shake and overlays scale cleanly
+        src_w, src_h = _probe_video_dimensions(video_path)
+        if vertical_crop:
+            target_w = 2160 if quality == "4k" else 1080
+            target_h = 3840 if quality == "4k" else 1920
+        elif quality == "4k":
+            target_w = 3840
+            target_h = 2160
+        elif quality == "1080p":
+            target_w = 1920
+            target_h = 1080
+        else:
+            target_w, target_h = src_w, src_h
+
+        # 4b. After-Effects-style damped camera impact shake rig on the main video stream
+        shake_windows: list[tuple[float, float]] = []
+        for vspec in vfx_specs:
+            if vspec.get("camera_shake"):
+                s0 = float(vspec["start_s"])
+                shake_windows.append((s0, min(duration_s, s0 + 0.45)))
+        for gspec in glitch_specs:
+            if gspec.get("camera_shake"):
+                s0 = float(gspec["start_s"])
+                shake_windows.append((s0, min(duration_s, s0 + 0.45)))
+        if camera_shake and not shake_windows:
+            s0 = (
+                float(zoom_peak_s)
+                if (zoom_peak_s is not None and 0.0 <= zoom_peak_s <= duration_s)
+                else min(0.15, max(0.0, duration_s - 0.5))
+            )
+            shake_windows.append((s0, min(duration_s, s0 + 0.45)))
+        if shake_windows:
+            vf_parts.append(_build_camera_shake_filter(shake_windows, target_w, target_h))
+
+        # 4c. Timed glitch_hit RGB chromatic aberration bursts on the main video stream
         for gspec in glitch_specs:
             gst = float(gspec["start_s"])
             gen = float(gspec["end_s"])
             vf_parts.append(
-                f"rgbashift=rh=10:bh=-10:rv=-4:bv=4:enable='between(t,{gst:.3f},{gen:.3f})'"
+                f"rgbashift=rh=12:bh=-12:rv=-5:bv=5:enable='between(t,{gst:.3f},{gen:.3f})'"
             )
 
         # 5. Burn-in ASS captions (with speaker colors), watermark, animated meme text, and native badges
@@ -1260,19 +1382,6 @@ def render_clip_with_edits(
             or (v_layout_graph is not None)
             or (valid_music_path is not None)
         )
-
-        src_w, src_h = _probe_video_dimensions(video_path)
-        if vertical_crop:
-            target_w = 2160 if quality == "4k" else 1080
-            target_h = 3840 if quality == "4k" else 1920
-        elif quality == "4k":
-            target_w = 3840
-            target_h = 2160
-        elif quality == "1080p":
-            target_w = 1920
-            target_h = 1080
-        else:
-            target_w, target_h = src_w, src_h
 
         eff_dur_s = max(1.0, duration_s / spd)
         audio_bitrate_k = 96 if discord_fit else 192
@@ -1389,7 +1498,9 @@ def render_clip_with_edits(
                     bx = float(vspec["x"])
                     by = float(vspec["y"])
                     is_full = bool(vspec.get("full_frame"))
-                    is_mov = vspec["path"].suffix.lower() == ".mov"
+                    ext = vspec["path"].suffix.lower()
+                    is_video_vfx = ext in (".mov", ".webm", ".mp4")
+                    use_colorkey = bool(vspec.get("colorkey_black"))
 
                     if is_full:
                         scale_f = f"scale={max(64, (target_w // 2) * 2)}:{max(64, (target_h // 2) * 2)}"
@@ -1406,21 +1517,24 @@ def render_clip_with_edits(
                             vy_expr = f"H*{by:.4f}-h/2"
 
                     out_v = f"[vvfx{b_pos}]"
-                    if is_mov:
-                        fc_lines.append(
-                            f"[{b_idx}:v]{scale_f},format=rgba,"
-                            f"setpts=PTS-STARTPTS+{bst:.3f}/TB[vfx{b_pos}]"
-                        )
+                    if is_video_vfx:
+                        vfx_chain = [scale_f, "format=rgba"]
+                        if use_colorkey:
+                            vfx_chain.append("colorkey=black:0.15:0.25")
+                        vfx_chain.append(f"setpts=PTS-STARTPTS+{bst:.3f}/TB")
+                        fc_lines.append(f"[{b_idx}:v]{','.join(vfx_chain)}[vfx{b_pos}]")
                         fc_lines.append(
                             f"{cur_v}[vfx{b_pos}]overlay=x='{vx_expr}':y='{vy_expr}'"
                             f":enable='between(t,{bst:.3f},{ben:.3f})':eof_action=pass{out_v}"
                         )
                     else:
-                        fc_lines.append(
-                            f"[{b_idx}:v]{scale_f},format=rgba,"
-                            f"fade=t=in:st={bst:.3f}:d=0.05:alpha=1,"
-                            f"fade=t=out:st={bst + 0.12:.3f}:d=0.40:alpha=1[vfx{b_pos}]"
-                        )
+                        vfx_chain = [scale_f, "format=rgba"]
+                        if use_colorkey:
+                            vfx_chain.append("colorkey=black:0.15:0.25")
+                        if not vspec.get("is_local_vfx"):
+                            vfx_chain.append(f"fade=t=in:st={bst:.3f}:d=0.05:alpha=1")
+                            vfx_chain.append(f"fade=t=out:st={bst + 0.12:.3f}:d=0.40:alpha=1")
+                        fc_lines.append(f"[{b_idx}:v]{','.join(vfx_chain)}[vfx{b_pos}]")
                         fc_lines.append(
                             f"{cur_v}[vfx{b_pos}]overlay=x='{vx_expr}':y='{vy_expr}'"
                             f":enable='between(t,{bst:.3f},{ben:.3f})':shortest=1{out_v}"
@@ -1569,6 +1683,7 @@ async def extract_clip(
     meme_text: Optional[str] = None,
     meme_text_start_s: Optional[float] = None,
     speaker_profiles: Optional[list[dict]] = None,
+    camera_shake: bool = False,
 ) -> dict:
     """Extract/export a clip with optional effects, captions, overlays, music ducking, and multi-track audio mix."""
     src = Path(video_path)
@@ -1606,6 +1721,7 @@ async def extract_clip(
         meme_text=meme_text,
         meme_text_start_s=meme_text_start_s,
         speaker_profiles=speaker_profiles,
+        camera_shake=camera_shake,
     )
 
 

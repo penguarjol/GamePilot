@@ -120,6 +120,10 @@ async def run_detection(
     giphy_api_key: Optional[str] = None,
     brand_preset: Optional[dict] = None,
     speaker_profiles: Optional[list[dict]] = None,
+    voiceprint_path: Optional[str] = None,
+    caption_color_mode: str = "simple",
+    custom_glossary: Optional[str] = None,
+    proofread_captions: bool = True,
 ) -> dict:
     """Run requested detection signals with per-game skills, durable stage checkpointing,
     multi-track audio, visual motion fallback, telemetry fusion, Smart Whisper, batched/vision
@@ -355,6 +359,8 @@ async def run_detection(
                             transcript_segments,
                             mix_wav_path=shared_wav,
                             track_wavs=track_wav_paths or None,
+                            voiceprint_path=voiceprint_path,
+                            caption_color_mode=caption_color_mode,
                         )
                         ckpt["transcript_segments"] = transcript_segments
                     cached_words = list(ckpt.get("whisper_words") or [])
@@ -373,7 +379,11 @@ async def run_detection(
                     _emit("whisper", 0.67, f"Resumed transcript from checkpoint ({len(transcript_segments)} segments)", active_device, len(raw_candidates))
                 elif has_audio:
                     _check_cancel()
-                    from .whisper_detect import compute_smart_whisper_windows, transcribe_video
+                    from .whisper_detect import (
+                        build_whisper_initial_prompt,
+                        compute_smart_whisper_windows,
+                        transcribe_video,
+                    )
                     base_cands = len(raw_candidates)
 
                     def _whisper_cb(frac: float, detail: str, reaction_count: int, dev: str) -> None:
@@ -386,6 +396,7 @@ async def run_detection(
                         if smart_whisper
                         else None
                     )
+                    whisper_prompt = build_whisper_initial_prompt(parsed_skill, custom_glossary)
                     whisper_result = await transcribe_video(
                         str(path),
                         wav_path=shared_wav,
@@ -394,6 +405,7 @@ async def run_detection(
                         cancel_event=cancel_event,
                         ollama_url=ollama_url,
                         active_windows_s=smart_windows,
+                        initial_prompt=whisper_prompt,
                     )
                     active_device = whisper_result.get("device") or active_device
                     transcript_segments = whisper_result.get("segments", [])
@@ -404,6 +416,8 @@ async def run_detection(
                             transcript_segments,
                             mix_wav_path=shared_wav,
                             track_wavs=track_wav_paths or None,
+                            voiceprint_path=voiceprint_path,
+                            caption_color_mode=caption_color_mode,
                         )
                     whisper_words = whisper_result.get("words", [])
                     for word in whisper_words:
@@ -491,6 +505,39 @@ async def run_detection(
                 else:
                     clips = clips[:2]
                 _attach_speaker_ids_to_clips(clips, transcript_segments)
+
+            # Proofread kept clip captions via local Qwen3 (timestamp & speaker locked)
+            if clips and used_llm and proofread_captions and ollama_url is not None:
+                _check_cancel()
+                from .llm_scorer import proofread_caption_segments
+                game_label = (
+                    str(parsed_skill.get("game_name") or "").strip()
+                    or str(game_id or "Gaming")
+                )
+                _emit("scoring", 0.81, "Proofreading clip captions with local Qwen3...", active_device, len(clips))
+                for clip in clips:
+                    _check_cancel()
+                    clip_segs = clip.get("transcript_segments")
+                    if not isinstance(clip_segs, list) or not clip_segs:
+                        continue
+                    cleaned_segs = await asyncio.to_thread(
+                        proofread_caption_segments,
+                        clip_segs,
+                        game_label,
+                        ollama_url,
+                        ollama_model,
+                        parsed_skill,
+                        custom_glossary,
+                        cancel_event,
+                    )
+                    clip["transcript_segments"] = cleaned_segs
+                    joined_txt = " ".join(
+                        str(s.get("text") or "").strip()
+                        for s in cleaned_segs
+                        if isinstance(s, dict) and str(s.get("text") or "").strip()
+                    ).strip()
+                    if joined_txt:
+                        clip["transcript"] = joined_txt
 
             for c in clips:
                 _ensure_clip_impact_offset(c)

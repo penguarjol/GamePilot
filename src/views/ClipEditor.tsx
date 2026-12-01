@@ -1,19 +1,82 @@
-import { useState, useEffect, useRef, useMemo, useCallback } from "react";
+import { useState, useEffect, useRef, useMemo, useCallback, type ReactNode } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
 import { useNavigate, useSearchParams } from "react-router-dom";
+import { ChevronDown, ChevronRight, FolderOpen } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
-import type { Clip, KeyMoment, SegmentSource as BaseSegmentSource } from "@/types";
+import type { Clip, KeyMoment, SegmentSource } from "@/types";
 
-type SegmentSource =
-  | BaseSegmentSource
-  | { type: "vfx"; preset_id: string; label: string };
+const BENTO_CARD = "bg-card/90 border-border/70 shadow-sm";
+
+function EditorDrawer({
+  id,
+  title,
+  open,
+  onToggle,
+  badge,
+  masterToggle,
+  children,
+}: {
+  id: string;
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  badge?: string | number;
+  masterToggle?: {
+    checked: boolean;
+    onCheckedChange: (checked: boolean) => void;
+    ariaLabel: string;
+  };
+  children: ReactNode;
+}) {
+  return (
+    <div
+      data-testid={id}
+      className="rounded-xl border border-border/70 bg-card/90 shadow-sm overflow-hidden"
+    >
+      <div className="flex items-center justify-between gap-2 px-3 py-2 bg-muted/25 hover:bg-muted/40 transition-colors">
+        <button
+          type="button"
+          data-testid={`${id}-toggle`}
+          aria-expanded={open}
+          onClick={onToggle}
+          className="flex items-center gap-1.5 min-w-0 flex-1 text-left cursor-pointer"
+        >
+          {open ? (
+            <ChevronDown className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+          )}
+          <span className="text-xs font-semibold truncate">{title}</span>
+          {badge !== undefined && badge !== "" && badge !== 0 && (
+            <Badge variant="secondary" className="text-[10px] h-4 px-1.5 tabular-nums shrink-0">
+              {badge}
+            </Badge>
+          )}
+        </button>
+        {masterToggle && (
+          <div className="shrink-0 flex items-center" onClick={(e) => e.stopPropagation()}>
+            <Switch
+              aria-label={masterToggle.ariaLabel}
+              checked={masterToggle.checked}
+              onCheckedChange={masterToggle.onCheckedChange}
+            />
+          </div>
+        )}
+      </div>
+      {open && (
+        <div className="p-3 space-y-3 border-t border-border/50">
+          {children}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const VOICE_PRESETS = [
   { id: "none", name: "Original" },
@@ -107,6 +170,8 @@ interface NativeAssetsResponse {
   meme_texts?: Array<{ id: string; text: string; style: string }>;
   badges?: Array<{ id: string; label: string }>;
   vfx_presets?: VfxPreset[];
+  local_vfx?: Array<{ name: string; path: string }>;
+  vfx_dir?: string;
   local_stickers: Array<{ name: string; path: string }>;
   local_sfx: Array<{ name: string; path: string }>;
   local_music: Array<{ name: string; path: string }>;
@@ -302,7 +367,9 @@ function isVisualOverlayItem(seg: CompositionOverlayItem): boolean {
     seg.source.type === "image" ||
     seg.source.type === "text" ||
     seg.source.type === "vfx" ||
+    seg.source.type === "local_vfx" ||
     seg.type === "vfx" ||
+    seg.type === "local_vfx" ||
     seg.type === "meme_text" ||
     seg.type === "badge"
   );
@@ -1028,8 +1095,32 @@ export function ClipEditor() {
 
   const [exportCodec, setExportCodec] = useState<"h264" | "hevc">("h264");
   const [exportQuality, setExportQuality] = useState<"original" | "1080p" | "4k">("original");
-  const [editorTab, setEditorTab] = useState("effects");
   const [exporting, setExporting] = useState(false);
+
+  // Live Effect Category Master Toggles (flipping OFF preserves config in state)
+  const [vfxEnabled, setVfxEnabled] = useState(true);
+  const [cameraShake, setCameraShake] = useState(true);
+  const [sfxEnabled, setSfxEnabled] = useState(true);
+  const [musicEnabled, setMusicEnabled] = useState(true);
+  const [stickersEnabled, setStickersEnabled] = useState(true);
+  const [watermarkEnabled, setWatermarkEnabled] = useState(true);
+
+  // Independently collapsible Noir Bento accordion drawers
+  const [openDrawers, setOpenDrawers] = useState<Record<
+    "format" | "vfx" | "captions" | "audio" | "stickers" | "export",
+    boolean
+  >>({
+    format: false,
+    vfx: true,
+    captions: false,
+    audio: false,
+    stickers: false,
+    export: false,
+  });
+
+  const toggleDrawer = (key: "format" | "vfx" | "captions" | "audio" | "stickers" | "export") => {
+    setOpenDrawers((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const overlayCanvasRef = useRef<HTMLDivElement>(null);
@@ -1041,7 +1132,10 @@ export function ClipEditor() {
   const vfxPresets = useMemo<VfxPreset[]>(
     () =>
       nativeAssets?.vfx_presets && nativeAssets.vfx_presets.length > 0
-        ? nativeAssets.vfx_presets
+        ? nativeAssets.vfx_presets.map((p) => ({
+            ...p,
+            label: p.label || (p as unknown as { name?: string }).name || p.id,
+          }))
         : DEFAULT_VFX_PRESETS,
     [nativeAssets?.vfx_presets]
   );
@@ -1072,6 +1166,19 @@ export function ClipEditor() {
         duration_s: preset?.default_duration_s ?? 0.85,
         effect: "none",
         paired_sfx: toOverlayPairedSfx(preset?.default_sfx),
+      };
+    } else if (source.type === "local_vfx") {
+      item = {
+        id,
+        type: "local_vfx",
+        source,
+        x: 0.5,
+        y: 0.5,
+        scale: 0.45,
+        start_s: Math.round(currentTime * 10) / 10,
+        duration_s: 1.5,
+        effect: "none",
+        paired_sfx: "none",
       };
     } else {
       item = {
@@ -1280,8 +1387,15 @@ export function ClipEditor() {
   }, [captionsOn, clip, viewMode, currentTime, editedCaptions, captionStyle, speakerColorFor]);
 
   const visualOverlays = useMemo(
-    () => compSegments.filter(isVisualOverlayItem),
-    [compSegments]
+    () =>
+      compSegments.filter((seg) => {
+        if (!isVisualOverlayItem(seg)) return false;
+        const isVfx = seg.source.type === "vfx" || seg.source.type === "local_vfx";
+        if (isVfx && !vfxEnabled) return false;
+        if (!isVfx && !stickersEnabled) return false;
+        return true;
+      }),
+    [compSegments, vfxEnabled, stickersEnabled]
   );
 
   const selectedOverlay = useMemo(
@@ -1321,17 +1435,22 @@ export function ClipEditor() {
 
   const buildStudioOptions = (overrideVoice?: string) => {
     const { startMs, endMs } = effectiveTrimRangeMs();
-    return {
-      vertical_layout: verticalLayout,
-      crop_x: cropX,
-      caption_style: captionStyle,
-      caption_segments: editedCaptions,
-      speaker_profiles: speakerProfiles,
-      voice_mod: overrideVoice ?? voicePreset,
-      transition,
-      playback_speed: playbackSpeed,
-      track_volumes: trackVolumesPayload(),
-      overlays: compSegments.map(s => {
+    const activeOverlays = compSegments
+      .filter((s) => {
+        if (s.source.type === "vfx" || s.source.type === "local_vfx") return vfxEnabled;
+        if (s.source.type === "sfx" || s.source.type === "audio") return sfxEnabled;
+        if (
+          s.source.type === "gif" ||
+          s.source.type === "sticker" ||
+          s.source.type === "image" ||
+          s.source.type === "text"
+        ) {
+          return stickersEnabled;
+        }
+        return true;
+      })
+      .map((s) => {
+        const pairedSfx = sfxEnabled ? s.paired_sfx : "none";
         if (s.source.type === "vfx") {
           return {
             type: "vfx",
@@ -1343,7 +1462,23 @@ export function ClipEditor() {
             start_s: s.start_s,
             duration_s: s.duration_s,
             effect: s.effect,
-            paired_sfx: s.paired_sfx,
+            paired_sfx: pairedSfx,
+            camera_shake: cameraShake,
+          };
+        }
+        if (s.source.type === "local_vfx") {
+          return {
+            type: "local_vfx",
+            path: s.source.path,
+            name: s.source.name,
+            x: s.x,
+            y: s.y,
+            scale: s.scale,
+            start_s: s.start_s,
+            duration_s: s.duration_s,
+            effect: s.effect,
+            paired_sfx: pairedSfx,
+            camera_shake: cameraShake,
           };
         }
         return {
@@ -1354,20 +1489,33 @@ export function ClipEditor() {
           start_s: s.start_s,
           duration_s: s.duration_s,
           effect: s.effect,
-          paired_sfx: s.paired_sfx,
+          paired_sfx: pairedSfx,
         };
-      }),
+      });
+
+    return {
+      vertical_layout: verticalLayout,
+      crop_x: cropX,
+      caption_style: captionStyle,
+      caption_segments: captionsOn ? editedCaptions : [],
+      speaker_profiles: speakerProfiles,
+      voice_mod: overrideVoice ?? voicePreset,
+      transition,
+      playback_speed: playbackSpeed,
+      camera_shake: vfxEnabled && cameraShake,
+      track_volumes: trackVolumesPayload(),
+      overlays: activeOverlays,
       trim_start_ms: isTrimmed ? startMs : undefined,
       trim_end_ms: isTrimmed ? endMs : undefined,
-      music_path: musicPath.trim() || undefined,
-      music_volume: musicPath.trim() ? musicVolume : undefined,
+      music_path: musicEnabled && musicPath.trim() ? musicPath.trim() : undefined,
+      music_volume: musicEnabled && musicPath.trim() ? musicVolume : undefined,
       auto_duck_music: autoDuckMusic,
       normalize_lufs: normalizeLufs,
       discord_fit: discordFit,
-      watermark_text: watermarkText.trim() || undefined,
+      watermark_text: watermarkEnabled && watermarkText.trim() ? watermarkText.trim() : undefined,
       watermark_pos: watermarkPos,
-      meme_text: memeText.trim() || undefined,
-      meme_text_start_s: memeText.trim() ? memeTextStartS : undefined,
+      meme_text: stickersEnabled && memeText.trim() ? memeText.trim() : undefined,
+      meme_text_start_s: stickersEnabled && memeText.trim() ? memeTextStartS : undefined,
     };
   };
 
@@ -1720,7 +1868,7 @@ export function ClipEditor() {
       </div>
 
       {!clipId && (
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardContent className="py-12 text-center text-muted-foreground">
             No clip selected. Go to the Clips tab and click a clip to open it here.
           </CardContent>
@@ -1728,7 +1876,7 @@ export function ClipEditor() {
       )}
 
       {clipId && (
-        <div className="grid grid-cols-[1fr_290px] gap-4">
+        <div className="grid grid-cols-[1fr_320px] gap-4">
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2 flex-wrap">
               <div className="flex gap-1.5">
@@ -1750,7 +1898,7 @@ export function ClipEditor() {
               </div>
             </div>
 
-            <Card>
+            <Card className={BENTO_CARD}>
               <CardContent className="pt-4 space-y-3">
                 {videoSrc ? (
                   <div className="relative flex justify-center bg-black rounded-lg overflow-hidden">
@@ -1845,6 +1993,15 @@ export function ClipEditor() {
                                       Video FX · {ov.duration_s.toFixed(2)}s
                                     </div>
                                   </div>
+                                ) : ov.source.type === "local_vfx" ? (
+                                  <div className="px-2.5 py-2 text-center rounded bg-gradient-to-br from-cyan-500/30 via-sky-500/25 to-indigo-500/30 border border-cyan-400/70 shadow-[0_0_16px_rgba(34,211,238,0.35)]">
+                                    <div className="text-xs font-bold text-cyan-100 drop-shadow whitespace-nowrap truncate">
+                                      🎞️ {ov.source.name}
+                                    </div>
+                                    <div className="text-[9px] font-medium text-cyan-200/90 uppercase tracking-wider mt-0.5">
+                                      Local VFX · {ov.duration_s.toFixed(2)}s
+                                    </div>
+                                  </div>
                                 ) : (
                                   <div className="px-2 py-1 text-center text-[11px] font-semibold text-white truncate">
                                     {label}
@@ -1869,7 +2026,7 @@ export function ClipEditor() {
                           Overlays baked in · Edit Overlays
                         </button>
                       )}
-                      {memeText.trim() && viewMode === "original" && (
+                      {stickersEnabled && memeText.trim() && viewMode === "original" && (
                         <div className="pointer-events-none absolute top-4 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-black/75 border border-yellow-400/70 text-yellow-300 font-black text-sm tracking-wider uppercase shadow-lg">
                           {memeText}
                         </div>
@@ -1947,8 +2104,47 @@ export function ClipEditor() {
               </CardContent>
             </Card>
 
+            {/* Live Effect Toggle Chip Strip */}
+            <div
+              data-testid="editor-fx-toggle-strip"
+              className="flex items-center gap-1.5 flex-wrap rounded-xl border border-border/70 bg-card/85 px-3 py-2 shadow-sm"
+            >
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mr-1">
+                Live FX
+              </span>
+              {[
+                { key: "captions", label: "Captions", active: captionsOn, toggle: () => setCaptionsOn((v) => !v) },
+                { key: "vfx", label: "Video FX", active: vfxEnabled, toggle: () => setVfxEnabled((v) => !v) },
+                { key: "shake", label: "Camera Shake", active: cameraShake, toggle: () => setCameraShake((v) => !v) },
+                { key: "sfx", label: "Studio SFX", active: sfxEnabled, toggle: () => setSfxEnabled((v) => !v) },
+                { key: "music", label: "Music", active: musicEnabled, toggle: () => setMusicEnabled((v) => !v) },
+                { key: "stickers", label: "GIFs/Stickers", active: stickersEnabled, toggle: () => setStickersEnabled((v) => !v) },
+                { key: "watermark", label: "Watermark", active: watermarkEnabled, toggle: () => setWatermarkEnabled((v) => !v) },
+              ].map((chip) => (
+                <button
+                  key={chip.key}
+                  type="button"
+                  data-testid={`fx-chip-${chip.key}`}
+                  aria-pressed={chip.active}
+                  onClick={chip.toggle}
+                  className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors cursor-pointer ${
+                    chip.active
+                      ? "border-primary/60 bg-primary/15 text-foreground"
+                      : "border-border/60 bg-muted/30 text-muted-foreground hover:bg-muted/60"
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      chip.active ? "bg-primary" : "bg-muted-foreground/40"
+                    }`}
+                  />
+                  <span>{chip.label}</span>
+                </button>
+              ))}
+            </div>
+
             {/* Real-Time Multi-Track Audio Mixer */}
-            <Card>
+            <Card className={BENTO_CARD}>
               <CardHeader className="py-2 flex flex-row items-center justify-between">
                 <CardTitle className="text-sm">
                   Audio Track Mixer {audioTracks.length > 1 ? `(${audioTracks.length} tracks detected)` : ""}
@@ -1998,7 +2194,7 @@ export function ClipEditor() {
             </Card>
 
             {/* Timeline with Multi-Color Semantic Key Moments & Trim Handles */}
-            <Card>
+            <Card className={BENTO_CARD}>
               <CardHeader className="py-2 flex flex-row items-center justify-between">
                 <CardTitle className="text-sm">Timeline</CardTitle>
                 {isTrimmed && (
@@ -2128,325 +2324,686 @@ export function ClipEditor() {
             </Card>
           </div>
 
-          {/* Right Sidebar: Effects, Audio, GIFs, Export */}
-          <div className="space-y-3">
-            <Tabs value={editorTab} onValueChange={setEditorTab}>
-              <TabsList className="w-full">
-                <TabsTrigger value="effects" className="flex-1 text-xs">Effects</TabsTrigger>
-                <TabsTrigger value="audio" className="flex-1 text-xs">Audio</TabsTrigger>
-                <TabsTrigger value="gifs" className="flex-1 text-xs">GIFs</TabsTrigger>
-                <TabsTrigger value="export" className="flex-1 text-xs">Export</TabsTrigger>
-              </TabsList>
+          {/* Right Sidebar: Independently Collapsible Noir Bento Accordion Drawers */}
+          <div className="space-y-2.5">
+            {/* 1. Format & Trim */}
+            <EditorDrawer
+              id="editor-drawer-format"
+              title="Format & Trim"
+              open={openDrawers.format}
+              onToggle={() => toggleDrawer("format")}
+              badge={format}
+            >
+              <div>
+                <label className="text-xs font-medium">9:16 Vertical Layout</label>
+                <select
+                  aria-label="Vertical Layout"
+                  className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={verticalLayout}
+                  onChange={e => {
+                    const next = e.target.value;
+                    if (isVerticalLayout(next)) {
+                      setVerticalLayout(next);
+                      if (next !== "center") setFormat("9:16");
+                    }
+                  }}
+                >
+                  {VERTICAL_LAYOUTS.map(l => (
+                    <option key={l.id} value={l.id}>{l.name}</option>
+                  ))}
+                </select>
+              </div>
 
-              <TabsContent value="effects" className="space-y-3 mt-3">
+              <div>
+                <label className="text-xs font-medium">Transitions</label>
+                <select
+                  aria-label="Transitions"
+                  className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={transition}
+                  onChange={e => setTransition(e.target.value)}
+                >
+                  {TRANSITIONS.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                </select>
+              </div>
+
+              <div className="flex items-center justify-between">
+                <span className="text-xs">Track subject (9:16)</span>
+                <Switch checked={trackSubject} onCheckedChange={(v) => { setTrackSubject(v); if (v) setFormat("9:16"); }} />
+              </div>
+            </EditorDrawer>
+
+            {/* 2. Video FX & Camera Rig (open by default) */}
+            <EditorDrawer
+              id="editor-drawer-vfx"
+              title="Video FX & Camera Rig"
+              open={openDrawers.vfx}
+              onToggle={() => toggleDrawer("vfx")}
+              badge={compSegments.filter(s => s.source.type === "vfx" || s.source.type === "local_vfx").length}
+              masterToggle={{
+                checked: vfxEnabled,
+                onCheckedChange: setVfxEnabled,
+                ariaLabel: "Toggle Video FX",
+              }}
+            >
+              <div className="flex items-center justify-between gap-2 rounded-md bg-muted/40 border border-border/60 px-2.5 py-1.5">
                 <div>
-                  <label className="text-xs font-medium">9:16 Vertical Layout</label>
-                  <select
-                    aria-label="Vertical Layout"
-                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                    value={verticalLayout}
-                    onChange={e => {
-                      const next = e.target.value;
-                      if (isVerticalLayout(next)) {
-                        setVerticalLayout(next);
-                        if (next !== "center") setFormat("9:16");
+                  <span className="text-xs font-medium block">Camera Impact Shake</span>
+                  <span className="text-[10px] text-muted-foreground">Micro-shake on impact VFX hits</span>
+                </div>
+                <Switch
+                  data-testid="camera-shake-toggle"
+                  aria-label="Camera Impact Shake"
+                  checked={cameraShake}
+                  onCheckedChange={setCameraShake}
+                />
+              </div>
+
+              {/* Built-in Video FX (1-click animated visual overlays) */}
+              <div
+                data-testid="builtin-vfx-panel"
+                className="space-y-1.5 rounded-md bg-muted/40 border border-border/60 p-2"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium">Built-in Video FX</span>
+                  <span className="text-[10px] text-muted-foreground">1-click VFX</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {vfxPresets.map(preset => (
+                    <Button
+                      key={preset.id}
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      data-testid={`add-vfx-${preset.id}`}
+                      title={preset.description ?? `Add ${preset.label} visual effect`}
+                      className="h-7 px-2 text-[11px] justify-start gap-1 border-amber-500/30 hover:border-amber-400/70 hover:bg-amber-500/10"
+                      onClick={() => {
+                        if (!vfxEnabled) setVfxEnabled(true);
+                        addToComposition({
+                          type: "vfx",
+                          preset_id: preset.id,
+                          label: preset.label,
+                        });
+                        toast.success(`Added ${preset.label} VFX`);
+                      }}
+                    >
+                      <span>{VFX_ICON_MAP[preset.id] ?? "✨"}</span>
+                      <span className="truncate">{preset.label}</span>
+                    </Button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Local Stock VFX (drop-in alpha/screen overlays) */}
+              <div
+                data-testid="local-vfx-panel"
+                className="space-y-1.5 rounded-md bg-muted/40 border border-border/60 p-2"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="text-xs font-medium">
+                    Local Stock VFX ({(nativeAssets?.local_vfx ?? []).length})
+                  </span>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-5 px-1.5 text-[10px] gap-1"
+                    onClick={() => {
+                      const targetDir = nativeAssets?.vfx_dir;
+                      if (targetDir) {
+                        invoke("shell_open", { path: targetDir }).catch(() => {
+                          toast.info("Drop VFX files into %APPDATA%\\com.gamepilot.app\\vfx\\");
+                        });
+                      } else {
+                        toast.info("Drop VFX files into %APPDATA%\\com.gamepilot.app\\vfx\\");
                       }
                     }}
                   >
-                    {VERTICAL_LAYOUTS.map(l => (
-                      <option key={l.id} value={l.id}>{l.name}</option>
-                    ))}
-                  </select>
+                    <FolderOpen className="h-3 w-3" />
+                    <span>Open VFX Folder</span>
+                  </Button>
                 </div>
+                {(nativeAssets?.local_vfx ?? []).length === 0 ? (
+                  <p className="text-[11px] text-muted-foreground">
+                    Drop transparent WebM/MOV/MP4 stock VFX into <span className="font-mono text-[10px]">%APPDATA%\com.gamepilot.app\vfx\</span>.
+                  </p>
+                ) : (
+                  <div className="space-y-1 max-h-28 overflow-y-auto">
+                    {(nativeAssets?.local_vfx ?? []).map(vfxFile => (
+                      <div
+                        key={vfxFile.path}
+                        className="flex items-center justify-between bg-background/60 border border-border/50 rounded px-2 py-1 text-[11px]"
+                      >
+                        <span className="truncate">{vfxFile.name}</span>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="h-5 px-1.5 text-[10px] shrink-0"
+                          onClick={() => {
+                            if (!vfxEnabled) setVfxEnabled(true);
+                            addToComposition({
+                              type: "local_vfx",
+                              path: vfxFile.path,
+                              name: vfxFile.name,
+                            });
+                            toast.success(`Added local VFX "${vfxFile.name}"`);
+                          }}
+                        >
+                          Add
+                        </Button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </EditorDrawer>
 
-                <div>
-                  <label className="text-xs font-medium">Voice Mod</label>
-                  <select
-                    aria-label="Voice Mod"
-                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                    value={voicePreset}
-                    onChange={e => setVoicePreset(e.target.value)}
+            {/* 3. Captions & Voice */}
+            <EditorDrawer
+              id="editor-drawer-captions"
+              title="Captions & Voice"
+              open={openDrawers.captions}
+              onToggle={() => toggleDrawer("captions")}
+              badge={editedCaptions.length}
+              masterToggle={{
+                checked: captionsOn,
+                onCheckedChange: setCaptionsOn,
+                ariaLabel: "Toggle Captions",
+              }}
+            >
+              <div>
+                <label className="text-xs font-medium">Voice Mod</label>
+                <select
+                  aria-label="Voice Mod"
+                  className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={voicePreset}
+                  onChange={e => setVoicePreset(e.target.value)}
+                >
+                  {VOICE_PRESETS.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
+                </select>
+                {voicePreset !== "none" && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="text-xs mt-1.5 w-full"
+                    disabled={renderingPreview}
+                    onClick={() => handleRenderPreview(voicePreset)}
                   >
-                    {VOICE_PRESETS.map(v => <option key={v.id} value={v.id}>{v.name}</option>)}
-                  </select>
-                  {voicePreset !== "none" && (
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      className="text-xs mt-1.5 w-full"
-                      disabled={renderingPreview}
-                      onClick={() => handleRenderPreview(voicePreset)}
+                    {renderingPreview ? "Rendering..." : "Preview Voice Mod"}
+                  </Button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">Captions</label>
+                <div className="flex items-center justify-between mt-1">
+                  <span className="text-xs text-muted-foreground">Burn-in captions</span>
+                  <Switch checked={captionsOn} onCheckedChange={setCaptionsOn} />
+                </div>
+                {captionsOn && (
+                  <>
+                    <select
+                      aria-label="Caption Style"
+                      className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                      value={captionStyle}
+                      onChange={e => setCaptionStyle(e.target.value)}
                     >
-                      {renderingPreview ? "Rendering..." : "Preview Voice Mod"}
+                      {CAPTION_STYLES.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                    </select>
+
+                    {/* Click-to-Fix Inline Captions Editor */}
+                    <div className="rounded-md bg-muted/40 border border-border/60 p-2 space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium">
+                          Click-to-Fix Captions ({editedCaptions.length})
+                        </span>
+                        <div className="flex gap-1">
+                          {captionsModified && (
+                            <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={resetCaptions}>
+                              Reset
+                            </Button>
+                          )}
+                          <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={addManualCaption}>
+                            + Line
+                          </Button>
+                        </div>
+                      </div>
+                      {editedCaptions.length === 0 ? (
+                        <p className="text-[11px] text-muted-foreground">
+                          No Whisper transcript segments detected. Click &quot;+ Line&quot; to add manual captions.
+                        </p>
+                      ) : (
+                        <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                          {editedCaptions.map((seg, idx) => {
+                            const relStart = clip ? Math.max(0, seg.start - clip.start_time_ms / 1000) : seg.start;
+                            const activeSpeakerId = seg.speaker_id || speakerProfiles[0]?.speaker_id || "speaker_0";
+                            const activeProfile =
+                              speakerProfiles.find(p => p.speaker_id === activeSpeakerId) ?? speakerProfiles[0];
+                            const speakerColor = activeProfile?.color ?? "#22d3ee";
+                            return (
+                              <div key={`${idx}-${seg.start}`} className="flex items-center gap-1">
+                                <button
+                                  type="button"
+                                  className="text-[10px] font-mono text-muted-foreground hover:text-foreground shrink-0 px-1 py-0.5 rounded bg-background/70 border border-border/50"
+                                  title="Seek video to caption"
+                                  onClick={() => {
+                                    if (videoRef.current) {
+                                      videoRef.current.currentTime = hasExtractedClip ? relStart : seg.start;
+                                    }
+                                  }}
+                                >
+                                  {relStart.toFixed(1)}s
+                                </button>
+                                <select
+                                  aria-label={`Caption speaker ${idx + 1}`}
+                                  title={`Speaker: ${activeProfile?.name ?? activeSpeakerId}`}
+                                  className="h-5 max-w-[78px] shrink-0 text-[10px] font-medium rounded-full px-1.5 bg-background border cursor-pointer"
+                                  style={{
+                                    borderColor: speakerColor,
+                                    color: speakerColor,
+                                  }}
+                                  value={activeSpeakerId}
+                                  onChange={e => updateCaptionSpeaker(idx, e.target.value)}
+                                >
+                                  {speakerProfiles.map(sp => (
+                                    <option
+                                      key={sp.speaker_id}
+                                      value={sp.speaker_id}
+                                      style={{ color: sp.color, backgroundColor: "#0f172a" }}
+                                    >
+                                      ● {sp.name}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="text"
+                                  aria-label={`Caption segment ${idx + 1}`}
+                                  className="flex-1 min-w-0 text-[11px] bg-background border border-border rounded px-1.5 py-0.5"
+                                  value={seg.text}
+                                  onChange={e => updateCaptionText(idx, e.target.value)}
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                      {editedCaptions.length > 0 && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="w-full h-6 text-[11px]"
+                          disabled={renderingPreview || !clip}
+                          onClick={() => handleRenderPreview()}
+                        >
+                          {renderingPreview ? "Re-rendering..." : "Re-render Captions"}
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+            </EditorDrawer>
+
+            {/* 4. Audio & Studio SFX */}
+            <EditorDrawer
+              id="editor-drawer-audio"
+              title="Audio & Studio SFX"
+              open={openDrawers.audio}
+              onToggle={() => toggleDrawer("audio")}
+              badge={compSegments.filter(s => s.source.type === "sfx" || s.source.type === "audio").length}
+              masterToggle={{
+                checked: sfxEnabled,
+                onCheckedChange: setSfxEnabled,
+                ariaLabel: "Toggle Studio SFX",
+              }}
+            >
+              <AudioBrowser
+                onAdd={addToComposition}
+                localSfx={nativeAssets?.local_sfx ?? []}
+                sfxDir={nativeAssets?.sfx_dir ?? ""}
+              />
+
+              <Separator />
+
+              {/* Background Music Auto-Ducking & -14 LUFS Mastering */}
+              <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium">Background Music &amp; Mastering</span>
+                  {nativeAssets?.music_dir && (
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      className="h-5 px-1.5 text-[10px]"
+                      onClick={() => invoke("shell_open", { path: nativeAssets.music_dir }).catch(() => {})}
+                    >
+                      Music Folder
                     </Button>
                   )}
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium">Captions</label>
-                  <div className="flex items-center justify-between mt-1">
-                    <span className="text-xs text-muted-foreground">Burn-in captions</span>
-                    <Switch checked={captionsOn} onCheckedChange={setCaptionsOn} />
-                  </div>
-                  {captionsOn && (
-                    <>
-                      <select
-                        aria-label="Caption Style"
-                        className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                        value={captionStyle}
-                        onChange={e => setCaptionStyle(e.target.value)}
-                      >
-                        {CAPTION_STYLES.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                      </select>
-
-                      {/* Click-to-Fix Inline Captions Editor */}
-                      <div className="rounded-md bg-muted/40 border border-border/60 p-2 space-y-1.5">
-                        <div className="flex items-center justify-between">
-                          <span className="text-[11px] font-medium">
-                            Click-to-Fix Captions ({editedCaptions.length})
-                          </span>
-                          <div className="flex gap-1">
-                            {captionsModified && (
-                              <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={resetCaptions}>
-                                Reset
-                              </Button>
-                            )}
-                            <Button variant="ghost" size="sm" className="h-5 px-1.5 text-[10px]" onClick={addManualCaption}>
-                              + Line
-                            </Button>
-                          </div>
-                        </div>
-                        {editedCaptions.length === 0 ? (
-                          <p className="text-[11px] text-muted-foreground">
-                            No Whisper transcript segments detected. Click &quot;+ Line&quot; to add manual captions.
-                          </p>
-                        ) : (
-                          <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
-                            {editedCaptions.map((seg, idx) => {
-                              const relStart = clip ? Math.max(0, seg.start - clip.start_time_ms / 1000) : seg.start;
-                              const activeSpeakerId = seg.speaker_id || speakerProfiles[0]?.speaker_id || "speaker_0";
-                              const activeProfile =
-                                speakerProfiles.find(p => p.speaker_id === activeSpeakerId) ?? speakerProfiles[0];
-                              const speakerColor = activeProfile?.color ?? "#22d3ee";
-                              return (
-                                <div key={`${idx}-${seg.start}`} className="flex items-center gap-1">
-                                  <button
-                                    type="button"
-                                    className="text-[10px] font-mono text-muted-foreground hover:text-foreground shrink-0 px-1 py-0.5 rounded bg-background/70 border border-border/50"
-                                    title="Seek video to caption"
-                                    onClick={() => {
-                                      if (videoRef.current) {
-                                        videoRef.current.currentTime = hasExtractedClip ? relStart : seg.start;
-                                      }
-                                    }}
-                                  >
-                                    {relStart.toFixed(1)}s
-                                  </button>
-                                  <select
-                                    aria-label={`Caption speaker ${idx + 1}`}
-                                    title={`Speaker: ${activeProfile?.name ?? activeSpeakerId}`}
-                                    className="h-5 max-w-[78px] shrink-0 text-[10px] font-medium rounded-full px-1.5 bg-background border cursor-pointer"
-                                    style={{
-                                      borderColor: speakerColor,
-                                      color: speakerColor,
-                                    }}
-                                    value={activeSpeakerId}
-                                    onChange={e => updateCaptionSpeaker(idx, e.target.value)}
-                                  >
-                                    {speakerProfiles.map(sp => (
-                                      <option
-                                        key={sp.speaker_id}
-                                        value={sp.speaker_id}
-                                        style={{ color: sp.color, backgroundColor: "#0f172a" }}
-                                      >
-                                        ● {sp.name}
-                                      </option>
-                                    ))}
-                                  </select>
-                                  <input
-                                    type="text"
-                                    aria-label={`Caption segment ${idx + 1}`}
-                                    className="flex-1 min-w-0 text-[11px] bg-background border border-border rounded px-1.5 py-0.5"
-                                    value={seg.text}
-                                    onChange={e => updateCaptionText(idx, e.target.value)}
-                                  />
-                                </div>
-                              );
-                            })}
-                          </div>
-                        )}
-                        {editedCaptions.length > 0 && (
-                          <Button
-                            variant="outline"
-                            size="sm"
-                            className="w-full h-6 text-[11px]"
-                            disabled={renderingPreview || !clip}
-                            onClick={() => handleRenderPreview()}
-                          >
-                            {renderingPreview ? "Re-rendering..." : "Re-render Captions"}
-                          </Button>
-                        )}
-                      </div>
-                    </>
-                  )}
-                </div>
-
-                <div>
-                  <label className="text-xs font-medium">Transitions</label>
                   <select
-                    aria-label="Transitions"
-                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                    value={transition}
-                    onChange={e => setTransition(e.target.value)}
+                    aria-label="Background Music Track"
+                    className="w-full text-xs bg-background border border-border rounded px-2 py-1"
+                    value={musicPath}
+                    onChange={e => setMusicPath(e.target.value)}
                   >
-                    {TRANSITIONS.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
-                  </select>
-                </div>
-
-                {/* Built-in Video FX (1-click animated visual overlays) */}
-                <div
-                  data-testid="builtin-vfx-panel"
-                  className="space-y-1.5 rounded-md bg-muted/40 border border-border/60 p-2"
-                >
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium">Built-in Video FX</span>
-                    <span className="text-[10px] text-muted-foreground">1-click VFX</span>
-                  </div>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {vfxPresets.map(preset => (
-                      <Button
-                        key={preset.id}
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        data-testid={`add-vfx-${preset.id}`}
-                        title={preset.description ?? `Add ${preset.label} visual effect`}
-                        className="h-7 px-2 text-[11px] justify-start gap-1 border-amber-500/30 hover:border-amber-400/70 hover:bg-amber-500/10"
-                        onClick={() => {
-                          addToComposition({
-                            type: "vfx",
-                            preset_id: preset.id,
-                            label: preset.label,
-                          });
-                          toast.success(`Added ${preset.label} VFX`);
-                        }}
-                      >
-                        <span>{VFX_ICON_MAP[preset.id] ?? "✨"}</span>
-                        <span className="truncate">{preset.label}</span>
-                      </Button>
+                    <option value="">No background music</option>
+                    {(nativeAssets?.local_music ?? []).map(m => (
+                      <option key={m.path} value={m.path}>{m.name}</option>
                     ))}
-                  </div>
-                </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-xs">Track subject (9:16)</span>
-                  <Switch checked={trackSubject} onCheckedChange={(v) => { setTrackSubject(v); if (v) setFormat("9:16"); }} />
-                </div>
-                <Separator />
-                <Button
-                  className="w-full text-xs"
-                  variant="secondary"
-                  disabled={renderingPreview || !clip}
-                  onClick={() => handleRenderPreview()}
-                >
-                  {renderingPreview ? "Rendering Preview..." : "Apply & Render Preview"}
-                </Button>
-              </TabsContent>
-
-              <TabsContent value="audio" className="space-y-3 mt-3">
-                <AudioBrowser
-                  onAdd={addToComposition}
-                  localSfx={nativeAssets?.local_sfx ?? []}
-                  sfxDir={nativeAssets?.sfx_dir ?? ""}
-                />
-
-                <Separator />
-
-                {/* Background Music Auto-Ducking & -14 LUFS Mastering */}
-                <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium">Background Music &amp; Mastering</span>
-                    {nativeAssets?.music_dir && (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className="h-5 px-1.5 text-[10px]"
-                        onClick={() => invoke("shell_open", { path: nativeAssets.music_dir }).catch(() => {})}
-                      >
-                        Music Folder
+                    {musicPath && !(nativeAssets?.local_music ?? []).some(m => m.path === musicPath) && (
+                      <option value={musicPath}>{musicPath.split(/[/\\]/).pop() || "Custom Music"}</option>
+                    )}
+                  </select>
+                  <div className="flex gap-1">
+                    <Button variant="outline" size="sm" className="flex-1 text-xs h-7" onClick={pickBackgroundMusic}>
+                      Browse Music...
+                    </Button>
+                    {musicPath && (
+                      <Button variant="ghost" size="sm" className="text-xs h-7 px-2" onClick={() => setMusicPath("")}>
+                        Clear
                       </Button>
                     )}
                   </div>
-
-                  <div className="space-y-1.5">
-                    <select
-                      aria-label="Background Music Track"
-                      className="w-full text-xs bg-background border border-border rounded px-2 py-1"
-                      value={musicPath}
-                      onChange={e => setMusicPath(e.target.value)}
-                    >
-                      <option value="">No background music</option>
-                      {(nativeAssets?.local_music ?? []).map(m => (
-                        <option key={m.path} value={m.path}>{m.name}</option>
-                      ))}
-                      {musicPath && !(nativeAssets?.local_music ?? []).some(m => m.path === musicPath) && (
-                        <option value={musicPath}>{musicPath.split(/[/\\]/).pop() || "Custom Music"}</option>
-                      )}
-                    </select>
-                    <div className="flex gap-1">
-                      <Button variant="outline" size="sm" className="flex-1 text-xs h-7" onClick={pickBackgroundMusic}>
-                        Browse Music...
-                      </Button>
-                      {musicPath && (
-                        <Button variant="ghost" size="sm" className="text-xs h-7 px-2" onClick={() => setMusicPath("")}>
-                          Clear
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1">
-                    <div className="flex items-center justify-between text-[11px]">
-                      <span className="text-muted-foreground">Music Volume</span>
-                      <span className="tabular-nums">{Math.round(musicVolume * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      aria-label="Music Level (%)"
-                      min={0}
-                      max={100}
-                      step={5}
-                      value={Math.round(musicVolume * 100)}
-                      onChange={e => setMusicVolume(Number(e.target.value) / 100)}
-                      className="w-full"
-                    />
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 pt-0.5">
-                    <span className="text-[11px] text-muted-foreground">Auto-Duck Music (-12 dB on speech)</span>
-                    <Switch
-                      aria-label="Auto-Duck Music"
-                      checked={autoDuckMusic}
-                      onCheckedChange={setAutoDuckMusic}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-muted-foreground">Normalize to -14 LUFS</span>
-                    <Switch
-                      aria-label="Normalize -14 LUFS"
-                      checked={normalizeLufs}
-                      onCheckedChange={setNormalizeLufs}
-                    />
-                  </div>
                 </div>
 
-                {compSegments.length > 0 && (
-                  <div className="space-y-1.5 pt-2 border-t border-border">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-medium">Added Overlays & Audio ({compSegments.length})</span>
-                      <Button variant="secondary" size="sm" className="text-[11px] h-6 px-2" disabled={renderingPreview} onClick={() => handleRenderPreview()}>
-                        {renderingPreview ? "Rendering..." : "Render Mix"}
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="text-muted-foreground">Music Volume</span>
+                    <span className="tabular-nums">{Math.round(musicVolume * 100)}%</span>
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="Music Level (%)"
+                    min={0}
+                    max={100}
+                    step={5}
+                    value={Math.round(musicVolume * 100)}
+                    onChange={e => setMusicVolume(Number(e.target.value) / 100)}
+                    className="w-full"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-0.5">
+                  <span className="text-[11px] text-muted-foreground">Auto-Duck Music (-12 dB on speech)</span>
+                  <Switch
+                    aria-label="Auto-Duck Music"
+                    checked={autoDuckMusic}
+                    onCheckedChange={setAutoDuckMusic}
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-muted-foreground">Normalize to -14 LUFS</span>
+                  <Switch
+                    aria-label="Normalize -14 LUFS"
+                    checked={normalizeLufs}
+                    onCheckedChange={setNormalizeLufs}
+                  />
+                </div>
+              </div>
+            </EditorDrawer>
+
+            {/* 5. Stickers & GIFs */}
+            <EditorDrawer
+              id="editor-drawer-stickers"
+              title="Stickers & GIFs"
+              open={openDrawers.stickers}
+              onToggle={() => toggleDrawer("stickers")}
+              badge={compSegments.filter(s => s.source.type === "gif" || s.source.type === "sticker" || s.source.type === "image" || s.source.type === "text").length}
+              masterToggle={{
+                checked: stickersEnabled,
+                onCheckedChange: setStickersEnabled,
+                ariaLabel: "Toggle Stickers and GIFs",
+              }}
+            >
+              <GiphyBrowser
+                onAdd={addToComposition}
+                nativeAssets={nativeAssets}
+                memeText={memeText}
+                memeTextStartS={memeTextStartS}
+                onMemeTextChange={setMemeText}
+                onMemeTextStartChange={setMemeTextStartS}
+              />
+            </EditorDrawer>
+
+            {/* 6. Brand & Export */}
+            <EditorDrawer
+              id="editor-drawer-export"
+              title="Brand & Export"
+              open={openDrawers.export}
+              onToggle={() => toggleDrawer("export")}
+              badge={exportCodec.toUpperCase()}
+              masterToggle={{
+                checked: watermarkEnabled,
+                onCheckedChange: setWatermarkEnabled,
+                ariaLabel: "Toggle Watermark",
+              }}
+            >
+              {/* AI Viral Thumbnail Studio */}
+              <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-medium">Viral Thumbnail Studio</span>
+                  <Badge variant="secondary" className="text-[10px]">1280×720</Badge>
+                </div>
+                <input
+                  type="text"
+                  aria-label="Thumbnail Hook"
+                  className="w-full text-xs bg-background border border-border rounded px-2 py-1"
+                  placeholder="Optional hook text (e.g. 1v5 CLUTCH!)"
+                  value={thumbnailHook}
+                  onChange={e => setThumbnailHook(e.target.value)}
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="w-full text-xs"
+                  disabled={generatingThumbnails || !clip}
+                  onClick={handleGenerateThumbnails}
+                >
+                  {generatingThumbnails ? "Generating Thumbnails..." : "Generate AI Thumbnails"}
+                </Button>
+                {thumbnailVariants.length > 0 && (
+                  <div className="grid grid-cols-1 gap-2 pt-1">
+                    {thumbnailVariants.map(variant => {
+                      const isActive = activeThumbnailPath === variant.path;
+                      return (
+                        <button
+                          key={`${variant.style}-${variant.path}`}
+                          type="button"
+                          onClick={() => handleSelectThumbnail(variant)}
+                          className={`text-left rounded-md overflow-hidden border transition-all ${
+                            isActive
+                              ? "border-primary ring-2 ring-primary/60 bg-primary/10"
+                              : "border-border hover:border-primary/60 bg-background/60"
+                          }`}
+                        >
+                          <div className="aspect-video bg-black overflow-hidden">
+                            <img
+                              src={convertFileSrc(variant.path)}
+                              alt={variant.label}
+                              className="w-full h-full object-cover"
+                            />
+                          </div>
+                          <div className="flex items-center justify-between px-2 py-1 text-[11px]">
+                            <span className="font-medium truncate">{variant.label}</span>
+                            {isActive ? (
+                              <Badge variant="default" className="text-[9px] h-4 px-1.5">Active Cover</Badge>
+                            ) : (
+                              <span className="text-[10px] text-muted-foreground">Use Cover</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <Separator />
+
+              {/* Creator Brand Kit Preset */}
+              <div>
+                <label className="text-xs font-medium">Apply Brand Preset</label>
+                <select
+                  aria-label="Brand Preset"
+                  className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={selectedPresetId}
+                  onChange={e => applyBrandPreset(e.target.value)}
+                >
+                  <option value="">Custom Settings</option>
+                  {brandPresets.map(p => (
+                    <option key={p.id} value={p.id}>{p.name}</option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Watermark Text & Position */}
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">Creator Watermark</label>
+                <input
+                  type="text"
+                  aria-label="Watermark Text"
+                  className="w-full text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  placeholder="@YourHandle"
+                  value={watermarkText}
+                  onChange={e => setWatermarkText(e.target.value)}
+                />
+                <select
+                  aria-label="Watermark Position"
+                  className="w-full text-xs bg-muted border border-border rounded px-2 py-1"
+                  value={watermarkPos}
+                  onChange={e => setWatermarkPos(e.target.value)}
+                >
+                  {WATERMARK_POSITIONS.map(pos => (
+                    <option key={pos.id} value={pos.id}>{pos.name}</option>
+                  ))}
+                </select>
+              </div>
+
+              {/* Discord Auto-Fit Toggle */}
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs text-muted-foreground">Fit for Discord (&lt; 9.5 MB)</span>
+                <Switch
+                  aria-label="Discord Auto-Fit"
+                  checked={discordFit}
+                  onCheckedChange={setDiscordFit}
+                />
+              </div>
+
+              <Separator />
+
+              <div>
+                <label className="text-xs font-medium">Format</label>
+                <select
+                  aria-label="Export Format"
+                  className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={exportCodec}
+                  onChange={e => setExportCodec(e.target.value as "h264" | "hevc")}
+                >
+                  <option value="h264">MP4 (H.264)</option>
+                  <option value="hevc">MP4 (HEVC)</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-medium">Quality</label>
+                <select
+                  aria-label="Export Quality"
+                  className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
+                  value={exportQuality}
+                  onChange={e => setExportQuality(e.target.value as "original" | "1080p" | "4k")}
+                >
+                  <option value="original">Original Resolution (High)</option>
+                  <option value="1080p">High (1080p)</option>
+                  <option value="4k">Ultra (4K)</option>
+                </select>
+              </div>
+              <Separator />
+              <div className="text-xs font-medium">Quick Export</div>
+              <div className="flex flex-wrap gap-1">
+                {["TikTok", "YouTube Shorts", "Reels", "X"].map(p => (
+                  <Badge key={p} variant="outline" className="text-xs cursor-pointer hover:bg-muted" onClick={() => {
+                    if (p === "TikTok" || p === "YouTube Shorts" || p === "Reels") setFormat("9:16");
+                    else setFormat("16:9");
+                    toast.info(`Format set for ${p}`);
+                  }}>{p}</Badge>
+                ))}
+              </div>
+
+              <Separator />
+
+              {/* Ready-to-Post Native Export Pack (Zero-Key) */}
+              <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
+                <div className="text-xs font-medium">Ready-to-Post Pack (Zero-Key)</div>
+                <p className="text-[11px] text-muted-foreground">
+                  Exports 16:9 + 9:16 MP4 + peak-frame thumbnail .jpg and copies caption &amp; hashtags.
+                </p>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  className="w-full text-xs"
+                  disabled={exportingPack || !clip}
+                  onClick={handleExportReadyPack}
+                >
+                  {exportingPack ? "Packaging..." : "Export Ready-to-Post Pack"}
+                </Button>
+                {lastExportPack && (
+                  <div className="space-y-1 pt-1 text-[11px]">
+                    <p
+                      className="font-mono text-[10px] text-muted-foreground truncate"
+                      title={lastExportPack.pack_dir || lastExportPack.folder_path || ""}
+                    >
+                      {lastExportPack.pack_dir || lastExportPack.folder_path || "Pack exported"}
+                    </p>
+                    <div className="flex gap-1">
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        className="flex-1 h-6 text-[11px]"
+                        onClick={() => {
+                          const dir = lastExportPack.pack_dir || lastExportPack.folder_path;
+                          if (dir) invoke("shell_open", { path: dir }).catch(() => {});
+                        }}
+                      >
+                        Open Folder
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="flex-1 h-6 text-[11px]"
+                        onClick={() => {
+                          const txt = lastExportPack.caption || [lastExportPack.caption_text, (lastExportPack.hashtags || []).join(" ")].filter(Boolean).join("\n\n");
+                          navigator.clipboard?.writeText(txt).then(() => toast.success("Copied caption & hashtags")).catch(() => {});
+                        }}
+                      >
+                        Copy Caption
                       </Button>
                     </div>
+                  </div>
+                )}
+              </div>
+            </EditorDrawer>
+
+            {/* Active Overlays & Per-Overlay Inspector (accessible from any drawer) */}
+            {compSegments.length > 0 && (
+              <Card className={BENTO_CARD}>
+                <CardContent className="p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11px] font-semibold">
+                      Added Overlays &amp; Audio ({compSegments.length})
+                    </span>
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      className="text-[11px] h-6 px-2"
+                      disabled={renderingPreview}
+                      onClick={() => handleRenderPreview()}
+                    >
+                      {renderingPreview ? "Rendering..." : "Render Overlays"}
+                    </Button>
+                  </div>
+                  <div className="space-y-1 max-h-36 overflow-y-auto">
                     {compSegments.map(seg => {
                       const visual = isVisualOverlayItem(seg);
                       const isSel = selectedOverlay?.id === seg.id;
@@ -2463,7 +3020,9 @@ export function ClipEditor() {
                             }
                           }}
                         >
-                          <span className="truncate">{seg.type}: {overlayDisplayLabel(seg)}</span>
+                          <span className="truncate">
+                            {seg.type}: {overlayDisplayLabel(seg)}
+                          </span>
                           <Button
                             variant="ghost"
                             size="sm"
@@ -2480,373 +3039,121 @@ export function ClipEditor() {
                       );
                     })}
                   </div>
-                )}
-              </TabsContent>
 
-              <TabsContent value="gifs" className="space-y-3 mt-3">
-                <GiphyBrowser
-                  onAdd={addToComposition}
-                  nativeAssets={nativeAssets}
-                  memeText={memeText}
-                  memeTextStartS={memeTextStartS}
-                  onMemeTextChange={setMemeText}
-                  onMemeTextStartChange={setMemeTextStartS}
-                />
-                {compSegments.length > 0 && (
-                  <div className="space-y-2 pt-2 border-t border-border">
-                    <div className="flex items-center justify-between">
-                      <span className="text-[11px] font-medium">Added Overlays & Audio ({compSegments.length})</span>
-                      <Button variant="secondary" size="sm" className="text-[11px] h-6 px-2" disabled={renderingPreview} onClick={() => handleRenderPreview()}>
-                        {renderingPreview ? "Rendering..." : "Render Overlays"}
-                      </Button>
-                    </div>
-                    <div className="space-y-1">
-                      {compSegments.map(seg => {
-                        const visual = isVisualOverlayItem(seg);
-                        const isSel = selectedOverlay?.id === seg.id;
-                        return (
-                          <div
-                            key={seg.id}
-                            className={`flex items-center justify-between rounded px-2 py-1 text-[11px] ${
-                              visual ? "cursor-pointer" : ""
-                            } ${isSel ? "bg-primary/15 border border-primary/50" : "bg-muted/50"}`}
-                            onClick={() => {
-                            if (visual) {
-                              setSelectedOverlayId(seg.id);
-                              setViewMode(prev => (prev !== "original" ? "original" : prev));
-                            }
-                          }}
-                          >
-                            <span className="truncate">
-                              {seg.type}: {overlayDisplayLabel(seg)}
-                            </span>
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="h-5 px-1 text-[11px]"
-                              onClick={e => {
-                                e.stopPropagation();
-                                setCompSegments(prev => prev.filter(x => x.id !== seg.id));
-                                if (selectedOverlayId === seg.id) setSelectedOverlayId(null);
-                              }}
-                            >
-                              Remove
-                            </Button>
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {/* Per-Overlay Inspector (Scale, Timing, Effect & Paired SFX) */}
-                    {selectedOverlay && (
-                      <div className="rounded-md bg-muted/40 border border-border/70 p-2 space-y-2">
-                        <div className="flex items-center justify-between gap-1">
-                          <span className="text-[11px] font-semibold truncate">
-                            Overlay: {overlayDisplayLabel(selectedOverlay)}
-                          </span>
-                          <span className="text-[10px] font-mono text-muted-foreground shrink-0">
-                            {Math.round(selectedOverlay.x * 100)}%, {Math.round(selectedOverlay.y * 100)}%
-                          </span>
+                  {/* Per-Overlay Inspector (Scale, Timing, Effect & Paired SFX) */}
+                  {selectedOverlay && (
+                    <div className="rounded-md bg-muted/40 border border-border/70 p-2 space-y-2">
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-[11px] font-semibold truncate">
+                          Overlay: {overlayDisplayLabel(selectedOverlay)}
+                        </span>
+                        <span className="text-[10px] font-mono text-muted-foreground shrink-0">
+                          {Math.round(selectedOverlay.x * 100)}%, {Math.round(selectedOverlay.y * 100)}%
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="text-muted-foreground">Scale</span>
+                          <span className="tabular-nums">{Math.round(selectedOverlay.scale * 100)}%</span>
                         </div>
-                        <div className="space-y-1">
-                          <div className="flex items-center justify-between text-[11px]">
-                            <span className="text-muted-foreground">Scale</span>
-                            <span className="tabular-nums">{Math.round(selectedOverlay.scale * 100)}%</span>
-                          </div>
+                        <input
+                          type="range"
+                          aria-label="Overlay Scale"
+                          min={10}
+                          max={100}
+                          step={1}
+                          value={Math.round(selectedOverlay.scale * 100)}
+                          onChange={e =>
+                            updateOverlayItem(selectedOverlay.id, {
+                              scale: Math.min(1.0, Math.max(0.1, Number(e.target.value) / 100)),
+                            })
+                          }
+                          className="w-full"
+                        />
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] text-muted-foreground block">Start (s)</span>
                           <input
-                            type="range"
-                            aria-label="Overlay Scale"
-                            min={10}
-                            max={100}
-                            step={1}
-                            value={Math.round(selectedOverlay.scale * 100)}
+                            type="number"
+                            aria-label="Overlay Start (s)"
+                            min={0}
+                            step={0.1}
+                            value={selectedOverlay.start_s}
                             onChange={e =>
                               updateOverlayItem(selectedOverlay.id, {
-                                scale: Math.min(1.0, Math.max(0.1, Number(e.target.value) / 100)),
+                                start_s: Math.max(0, Number(e.target.value) || 0),
                               })
                             }
-                            className="w-full"
+                            className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-0.5 tabular-nums"
                           />
-                        </div>
-                        <div className="grid grid-cols-2 gap-1.5">
-                          <label className="space-y-0.5">
-                            <span className="text-[10px] text-muted-foreground block">Start (s)</span>
-                            <input
-                              type="number"
-                              aria-label="Overlay Start (s)"
-                              min={0}
-                              step={0.1}
-                              value={selectedOverlay.start_s}
-                              onChange={e =>
-                                updateOverlayItem(selectedOverlay.id, {
-                                  start_s: Math.max(0, Number(e.target.value) || 0),
-                                })
-                              }
-                              className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-0.5 tabular-nums"
-                            />
-                          </label>
-                          <label className="space-y-0.5">
-                            <span className="text-[10px] text-muted-foreground block">Duration (s)</span>
-                            <input
-                              type="number"
-                              aria-label="Overlay Duration (s)"
-                              min={0.2}
-                              step={0.1}
-                              value={selectedOverlay.duration_s}
-                              onChange={e =>
-                                updateOverlayItem(selectedOverlay.id, {
-                                  duration_s: Math.max(0.2, Number(e.target.value) || 0.2),
-                                })
-                              }
-                              className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-0.5 tabular-nums"
-                            />
-                          </label>
-                        </div>
-                        <div className="space-y-1">
-                          <label className="text-[10px] text-muted-foreground block">Overlay Effect</label>
-                          <select
-                            aria-label="Overlay Effect"
-                            className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-1"
-                            value={selectedOverlay.effect}
+                        </label>
+                        <label className="space-y-0.5">
+                          <span className="text-[10px] text-muted-foreground block">Duration (s)</span>
+                          <input
+                            type="number"
+                            aria-label="Overlay Duration (s)"
+                            min={0.2}
+                            step={0.1}
+                            value={selectedOverlay.duration_s}
                             onChange={e =>
                               updateOverlayItem(selectedOverlay.id, {
-                                effect: e.target.value as OverlayEffect,
+                                duration_s: Math.max(0.2, Number(e.target.value) || 0.2),
                               })
                             }
-                          >
-                            {OVERLAY_EFFECTS.map(eff => (
-                              <option key={eff.id} value={eff.id}>{eff.label}</option>
-                            ))}
-                          </select>
-                        </div>
-                        <div className="space-y-1">
-                          <label className="text-[10px] text-muted-foreground block">Paired Sound FX</label>
-                          <select
-                            aria-label="Overlay Paired SFX"
-                            className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-1"
-                            value={selectedOverlay.paired_sfx}
-                            onChange={e =>
-                              updateOverlayItem(selectedOverlay.id, {
-                                paired_sfx: e.target.value as OverlayPairedSfx,
-                              })
-                            }
-                          >
-                            {OVERLAY_PAIRED_SFX.map(sfx => (
-                              <option key={sfx.id} value={sfx.id}>{sfx.label}</option>
-                            ))}
-                          </select>
-                        </div>
+                            className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-0.5 tabular-nums"
+                          />
+                        </label>
                       </div>
-                    )}
-                  </div>
-                )}
-              </TabsContent>
-
-              <TabsContent value="export" className="space-y-3 mt-3">
-                {/* AI Viral Thumbnail Studio */}
-                <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium">Viral Thumbnail Studio</span>
-                    <Badge variant="secondary" className="text-[10px]">1280×720</Badge>
-                  </div>
-                  <input
-                    type="text"
-                    aria-label="Thumbnail Hook"
-                    className="w-full text-xs bg-background border border-border rounded px-2 py-1"
-                    placeholder="Optional hook text (e.g. 1v5 CLUTCH!)"
-                    value={thumbnailHook}
-                    onChange={e => setThumbnailHook(e.target.value)}
-                  />
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    className="w-full text-xs"
-                    disabled={generatingThumbnails || !clip}
-                    onClick={handleGenerateThumbnails}
-                  >
-                    {generatingThumbnails ? "Generating Thumbnails..." : "Generate AI Thumbnails"}
-                  </Button>
-                  {thumbnailVariants.length > 0 && (
-                    <div className="grid grid-cols-1 gap-2 pt-1">
-                      {thumbnailVariants.map(variant => {
-                        const isActive = activeThumbnailPath === variant.path;
-                        return (
-                          <button
-                            key={`${variant.style}-${variant.path}`}
-                            type="button"
-                            onClick={() => handleSelectThumbnail(variant)}
-                            className={`text-left rounded-md overflow-hidden border transition-all ${
-                              isActive
-                                ? "border-primary ring-2 ring-primary/60 bg-primary/10"
-                                : "border-border hover:border-primary/60 bg-background/60"
-                            }`}
-                          >
-                            <div className="aspect-video bg-black overflow-hidden">
-                              <img
-                                src={convertFileSrc(variant.path)}
-                                alt={variant.label}
-                                className="w-full h-full object-cover"
-                              />
-                            </div>
-                            <div className="flex items-center justify-between px-2 py-1 text-[11px]">
-                              <span className="font-medium truncate">{variant.label}</span>
-                              {isActive ? (
-                                <Badge variant="default" className="text-[9px] h-4 px-1.5">Active Cover</Badge>
-                              ) : (
-                                <span className="text-[10px] text-muted-foreground">Use Cover</span>
-                              )}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                <Separator />
-
-                {/* Creator Brand Kit Preset */}
-                <div>
-                  <label className="text-xs font-medium">Apply Brand Preset</label>
-                  <select
-                    aria-label="Brand Preset"
-                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                    value={selectedPresetId}
-                    onChange={e => applyBrandPreset(e.target.value)}
-                  >
-                    <option value="">Custom Settings</option>
-                    {brandPresets.map(p => (
-                      <option key={p.id} value={p.id}>{p.name}</option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Watermark Text & Position */}
-                <div className="space-y-1.5">
-                  <label className="text-xs font-medium">Creator Watermark</label>
-                  <input
-                    type="text"
-                    aria-label="Watermark Text"
-                    className="w-full text-xs bg-muted border border-border rounded px-2 py-1.5"
-                    placeholder="@YourHandle"
-                    value={watermarkText}
-                    onChange={e => setWatermarkText(e.target.value)}
-                  />
-                  <select
-                    aria-label="Watermark Position"
-                    className="w-full text-xs bg-muted border border-border rounded px-2 py-1"
-                    value={watermarkPos}
-                    onChange={e => setWatermarkPos(e.target.value)}
-                  >
-                    {WATERMARK_POSITIONS.map(pos => (
-                      <option key={pos.id} value={pos.id}>{pos.name}</option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Discord Auto-Fit Toggle */}
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs text-muted-foreground">Fit for Discord (&lt; 9.5 MB)</span>
-                  <Switch
-                    aria-label="Discord Auto-Fit"
-                    checked={discordFit}
-                    onCheckedChange={setDiscordFit}
-                  />
-                </div>
-
-                <Separator />
-
-                <div>
-                  <label className="text-xs font-medium">Format</label>
-                  <select
-                    aria-label="Export Format"
-                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                    value={exportCodec}
-                    onChange={e => setExportCodec(e.target.value as "h264" | "hevc")}
-                  >
-                    <option value="h264">MP4 (H.264)</option>
-                    <option value="hevc">MP4 (HEVC)</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="text-xs font-medium">Quality</label>
-                  <select
-                    aria-label="Export Quality"
-                    className="w-full mt-1 text-xs bg-muted border border-border rounded px-2 py-1.5"
-                    value={exportQuality}
-                    onChange={e => setExportQuality(e.target.value as "original" | "1080p" | "4k")}
-                  >
-                    <option value="original">Original Resolution (High)</option>
-                    <option value="1080p">High (1080p)</option>
-                    <option value="4k">Ultra (4K)</option>
-                  </select>
-                </div>
-                <Separator />
-                <div className="text-xs font-medium">Quick Export</div>
-                <div className="flex flex-wrap gap-1">
-                  {["TikTok", "YouTube Shorts", "Reels", "X"].map(p => (
-                    <Badge key={p} variant="outline" className="text-xs cursor-pointer hover:bg-muted" onClick={() => {
-                      if (p === "TikTok" || p === "YouTube Shorts" || p === "Reels") setFormat("9:16");
-                      else setFormat("16:9");
-                      toast.info(`Format set for ${p}`);
-                    }}>{p}</Badge>
-                  ))}
-                </div>
-
-                <Separator />
-
-                {/* Ready-to-Post Native Export Pack (Zero-Key) */}
-                <div className="space-y-2 rounded-md bg-muted/40 border border-border/60 p-2.5">
-                  <div className="text-xs font-medium">Ready-to-Post Pack (Zero-Key)</div>
-                  <p className="text-[11px] text-muted-foreground">
-                    Exports 16:9 + 9:16 MP4 + peak-frame thumbnail .jpg and copies caption &amp; hashtags.
-                  </p>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    className="w-full text-xs"
-                    disabled={exportingPack || !clip}
-                    onClick={handleExportReadyPack}
-                  >
-                    {exportingPack ? "Packaging..." : "Export Ready-to-Post Pack"}
-                  </Button>
-                  {lastExportPack && (
-                    <div className="space-y-1 pt-1 text-[11px]">
-                      <p
-                        className="font-mono text-[10px] text-muted-foreground truncate"
-                        title={lastExportPack.pack_dir || lastExportPack.folder_path || ""}
-                      >
-                        {lastExportPack.pack_dir || lastExportPack.folder_path || "Pack exported"}
-                      </p>
-                      <div className="flex gap-1">
-                        <Button
-                          variant="outline"
-                          size="sm"
-                          className="flex-1 h-6 text-[11px]"
-                          onClick={() => {
-                            const dir = lastExportPack.pack_dir || lastExportPack.folder_path;
-                            if (dir) invoke("shell_open", { path: dir }).catch(() => {});
-                          }}
+                      <div className="space-y-1">
+                        <label className="text-[10px] text-muted-foreground block">Overlay Effect</label>
+                        <select
+                          aria-label="Overlay Effect"
+                          className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-1"
+                          value={selectedOverlay.effect}
+                          onChange={e =>
+                            updateOverlayItem(selectedOverlay.id, {
+                              effect: e.target.value as OverlayEffect,
+                            })
+                          }
                         >
-                          Open Folder
-                        </Button>
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="flex-1 h-6 text-[11px]"
-                          onClick={() => {
-                            const txt = lastExportPack.caption || [lastExportPack.caption_text, (lastExportPack.hashtags || []).join(" ")].filter(Boolean).join("\n\n");
-                            navigator.clipboard?.writeText(txt).then(() => toast.success("Copied caption & hashtags")).catch(() => {});
-                          }}
+                          {OVERLAY_EFFECTS.map(eff => (
+                            <option key={eff.id} value={eff.id}>{eff.label}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] text-muted-foreground block">Paired Sound FX</label>
+                        <select
+                          aria-label="Overlay Paired SFX"
+                          className="w-full text-[11px] bg-background border border-border rounded px-1.5 py-1"
+                          value={selectedOverlay.paired_sfx}
+                          onChange={e =>
+                            updateOverlayItem(selectedOverlay.id, {
+                              paired_sfx: e.target.value as OverlayPairedSfx,
+                            })
+                          }
                         >
-                          Copy Caption
-                        </Button>
+                          {OVERLAY_PAIRED_SFX.map(sfx => (
+                            <option key={sfx.id} value={sfx.id}>{sfx.label}</option>
+                          ))}
+                        </select>
                       </div>
                     </div>
                   )}
-                </div>
-              </TabsContent>
-            </Tabs>
+                </CardContent>
+              </Card>
+            )}
+
+            {/* Primary Preview Render CTA */}
+            <Button
+              className="w-full text-xs"
+              variant="secondary"
+              disabled={renderingPreview || !clip}
+              onClick={() => handleRenderPreview()}
+            >
+              {renderingPreview ? "Rendering Preview..." : "Apply & Render Preview"}
+            </Button>
           </div>
         </div>
       )}

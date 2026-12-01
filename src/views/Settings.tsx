@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 function ClipProcessingStatus() {
@@ -67,7 +67,12 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import type { IgnoreRule, OptimizationAction } from "@/types";
+import type {
+  IgnoreRule,
+  OptimizationAction,
+  VoiceEnrollmentStatus,
+  CaptionColorMode,
+} from "@/types";
 
 interface GameSkillInfo {
   game_id: string;
@@ -159,6 +164,22 @@ export function Settings() {
   const [brandPresets, setBrandPresets] = useState<BrandPreset[]>([]);
   const [speakerProfiles, setSpeakerProfiles] = useState<SpeakerProfile[]>(DEFAULT_SPEAKER_PROFILES);
   const [savingSpeakerId, setSavingSpeakerId] = useState<string | null>(null);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceEnrollmentStatus>({
+    enrolled: false,
+    sample_duration_s: null,
+    updated_at: null,
+    caption_color_mode: "simple",
+    custom_glossary: "",
+  });
+  const [recordingVoice, setRecordingVoice] = useState(false);
+  const [recordingSecondsLeft, setRecordingSecondsLeft] = useState(10);
+  const [enrollingVoice, setEnrollingVoice] = useState(false);
+  const [clearingVoice, setClearingVoice] = useState(false);
+  const [savingGlossary, setSavingGlossary] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const recordTimerRef = useRef<number | null>(null);
+  const recordStartMsRef = useRef<number>(0);
   const [presetName, setPresetName] = useState<string>("");
   const [presetWatermark, setPresetWatermark] = useState<string>("");
   const [presetWatermarkPos, setPresetWatermarkPos] = useState<string>("bottom_right");
@@ -230,6 +251,58 @@ export function Settings() {
     } catch { /* fallback to defaults */ }
   }, []);
 
+  const loadVoiceEnrollment = useCallback(async () => {
+    let loadedFromBackend = false;
+    try {
+      const st = await invoke<VoiceEnrollmentStatus>("get_voice_enrollment_status");
+      if (st && typeof st.enrolled === "boolean") {
+        setVoiceStatus({
+          enrolled: st.enrolled,
+          sample_duration_s: st.sample_duration_s ?? null,
+          updated_at: st.updated_at ?? null,
+          caption_color_mode: st.caption_color_mode === "squad" ? "squad" : "simple",
+          custom_glossary: typeof st.custom_glossary === "string" ? st.custom_glossary : "",
+        });
+        loadedFromBackend = true;
+      }
+    } catch {
+      /* backend command optional fallback below */
+    }
+    try {
+      const [modePref, glossaryPref] = await Promise.all([
+        invoke<string | null>("get_preference", { key: "caption_color_mode" }).catch(() => null),
+        invoke<string | null>("get_preference", { key: "custom_glossary" }).catch(() => null),
+      ]);
+      setVoiceStatus((prev) => ({
+        ...prev,
+        caption_color_mode:
+          modePref === "squad" || modePref === "simple"
+            ? modePref
+            : loadedFromBackend
+              ? prev.caption_color_mode
+              : "simple",
+        custom_glossary:
+          typeof glossaryPref === "string" && glossaryPref.length > 0
+            ? glossaryPref
+            : prev.custom_glossary,
+      }));
+    } catch {
+      /* non-fatal */
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current !== null) {
+        window.clearInterval(recordTimerRef.current);
+      }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
+      mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
+
   const loadTelemetryStatus = useCallback(async () => {
     try {
       const st = await invoke<TelemetryStatus>("get_telemetry_status");
@@ -282,6 +355,7 @@ export function Settings() {
     loadGameSkills();
     loadBrandPresets();
     loadSpeakerProfiles();
+    loadVoiceEnrollment();
     loadTelemetryStatus();
     getVersion().then(setAppVersion).catch(() => setAppVersion("unknown"));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -634,6 +708,184 @@ export function Settings() {
       toast.error(`CS2 GSI config failed: ${e}`);
     } finally {
       setGeneratingCs2Gsi(false);
+    }
+  };
+
+  const stopVoiceRecordingCleanup = () => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    mediaStreamRef.current?.getTracks().forEach((t) => t.stop());
+    mediaStreamRef.current = null;
+    mediaRecorderRef.current = null;
+    setRecordingVoice(false);
+    setRecordingSecondsLeft(10);
+  };
+
+  const handleRecordVoiceSample = async () => {
+    if (enrollingVoice) return;
+    if (recordingVoice && mediaRecorderRef.current) {
+      if (mediaRecorderRef.current.state !== "inactive") {
+        mediaRecorderRef.current.stop();
+      }
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      toast.error("Microphone recording is unavailable in this environment. Use Enroll From Clip/Audio File instead.");
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      const chunks: BlobPart[] = [];
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+      recordStartMsRef.current = Date.now();
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+
+      recorder.onstop = async () => {
+        const durationS = Math.max(1, Math.round(((Date.now() - recordStartMsRef.current) / 1000) * 10) / 10);
+        const mimeType = recorder.mimeType || "audio/webm";
+        const blob = new Blob(chunks, { type: mimeType });
+        stopVoiceRecordingCleanup();
+        setEnrollingVoice(true);
+        try {
+          const base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const result = typeof reader.result === "string" ? reader.result : "";
+              const commaIdx = result.indexOf(",");
+              resolve(commaIdx >= 0 ? result.slice(commaIdx + 1) : result);
+            };
+            reader.onerror = () => reject(new Error("Failed to read recorded audio"));
+            reader.readAsDataURL(blob);
+          });
+          const res = await invoke<Partial<VoiceEnrollmentStatus>>("enroll_user_voice", {
+            audioBase64: base64,
+            mimeType,
+            durationS,
+          });
+          setVoiceStatus((prev) => ({
+            ...prev,
+            enrolled: true,
+            sample_duration_s: res?.sample_duration_s ?? durationS,
+            updated_at: res?.updated_at ?? new Date().toISOString(),
+          }));
+          toast.success(`Voiceprint enrolled (${(res?.sample_duration_s ?? durationS).toFixed(1)}s sample)`);
+        } catch (e) {
+          toast.error(`Voice enrollment failed: ${e}`);
+        } finally {
+          setEnrollingVoice(false);
+        }
+      };
+
+      setRecordingVoice(true);
+      setRecordingSecondsLeft(10);
+      recorder.start();
+      toast.info("Speak naturally for up to 10 seconds to enroll your voiceprint...");
+
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordingSecondsLeft((sec) => {
+          if (sec <= 1) {
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+              mediaRecorderRef.current.stop();
+            }
+            return 0;
+          }
+          return sec - 1;
+        });
+      }, 1000);
+    } catch (e) {
+      stopVoiceRecordingCleanup();
+      toast.error(`Could not access microphone: ${e}`);
+    }
+  };
+
+  const handleEnrollVoiceFromFile = async () => {
+    if (enrollingVoice || recordingVoice) return;
+    try {
+      const picked = await openDialog({
+        multiple: false,
+        filters: [
+          {
+            name: "Audio or Video",
+            extensions: ["wav", "mp3", "m4a", "ogg", "flac", "mp4", "mkv", "mov"],
+          },
+        ],
+      });
+      if (typeof picked !== "string" || !picked.trim()) return;
+      setEnrollingVoice(true);
+      const res = await invoke<Partial<VoiceEnrollmentStatus>>("enroll_user_voice", {
+        filePath: picked.trim(),
+      });
+      setVoiceStatus((prev) => ({
+        ...prev,
+        enrolled: true,
+        sample_duration_s: res?.sample_duration_s ?? prev.sample_duration_s,
+        updated_at: res?.updated_at ?? new Date().toISOString(),
+      }));
+      toast.success("Voiceprint enrolled from selected media file");
+    } catch (e) {
+      toast.error(`File enrollment failed: ${e}`);
+    } finally {
+      setEnrollingVoice(false);
+    }
+  };
+
+  const handleClearVoiceprint = async () => {
+    if (clearingVoice) return;
+    setClearingVoice(true);
+    try {
+      await invoke("clear_user_voice").catch(() => invoke("delete_user_voice"));
+      setVoiceStatus((prev) => ({
+        ...prev,
+        enrolled: false,
+        sample_duration_s: null,
+        updated_at: null,
+      }));
+      toast.success("Voiceprint cleared");
+    } catch (e) {
+      toast.error(`Clear voiceprint failed: ${e}`);
+    } finally {
+      setClearingVoice(false);
+    }
+  };
+
+  const handleCaptionColorModeChange = async (mode: CaptionColorMode) => {
+    setVoiceStatus((prev) => ({ ...prev, caption_color_mode: mode }));
+    try {
+      await invoke("set_preference", { key: "caption_color_mode", value: mode });
+      invoke("set_clipper_config", { key: "caption_color_mode", value: mode }).catch(() => {});
+      toast.success(
+        mode === "simple"
+          ? "Caption color mode: Simple 2-Color (Me = Cyan, Others = Amber)"
+          : "Caption color mode: Squad Colors (Per Teammate)"
+      );
+    } catch (e) {
+      toast.error(`Failed to save caption mode: ${e}`);
+    }
+  };
+
+  const handleSaveCustomGlossary = async (silent = false) => {
+    if (savingGlossary) return;
+    setSavingGlossary(true);
+    const cleaned = voiceStatus.custom_glossary.trim();
+    try {
+      await invoke("set_preference", { key: "custom_glossary", value: cleaned });
+      invoke("set_clipper_config", { key: "custom_glossary", value: cleaned }).catch(() => {});
+      if (!silent) {
+        toast.success("Custom gaming glossary saved for Whisper & Qwen3");
+      }
+    } catch (e) {
+      if (!silent) toast.error(`Save glossary failed: ${e}`);
+    } finally {
+      setSavingGlossary(false);
     }
   };
 
@@ -1448,14 +1700,166 @@ export function Settings() {
       </Card>
 
       {/* Voice Profiles & Caption Colors */}
-      <Card>
+      <Card className="bg-card/90 border-border/70 shadow-sm">
         <CardHeader className="flex flex-row items-center justify-between space-y-0">
           <CardTitle>Voice Profiles &amp; Caption Colors</CardTitle>
           <Button variant="outline" size="sm" className="text-xs" onClick={handleAddSpeakerProfile}>
             + Add Speaker
           </Button>
         </CardHeader>
-        <CardContent className="space-y-3">
+        <CardContent className="space-y-4">
+          {/* My Voice Enrollment & Caption Accuracy Card */}
+          <div
+            data-testid="voice-enrollment-card"
+            className="rounded-xl border border-border/70 bg-background/60 p-3.5 space-y-3.5"
+          >
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div>
+                <p className="text-sm font-semibold">My Voice Enrollment &amp; Caption Accuracy</p>
+                <p className="text-xs text-muted-foreground">
+                  Enroll a short sample of your mic so captions reliably identify your voice vs teammates.
+                </p>
+              </div>
+              <Badge
+                data-testid="voice-enrollment-status"
+                variant={voiceStatus.enrolled ? "default" : "secondary"}
+                className={
+                  voiceStatus.enrolled
+                    ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[11px]"
+                    : "text-[11px]"
+                }
+              >
+                {voiceStatus.enrolled ? "Voiceprint Enrolled" : "Not Enrolled"}
+              </Badge>
+            </div>
+
+            {voiceStatus.enrolled && (voiceStatus.sample_duration_s != null || voiceStatus.updated_at) && (
+              <p className="text-[11px] text-muted-foreground">
+                {voiceStatus.sample_duration_s != null && (
+                  <span>Sample: {voiceStatus.sample_duration_s.toFixed(1)}s</span>
+                )}
+                {voiceStatus.sample_duration_s != null && voiceStatus.updated_at && " · "}
+                {voiceStatus.updated_at && <span>Updated: {formatDate(voiceStatus.updated_at)}</span>}
+              </p>
+            )}
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <Button
+                type="button"
+                size="sm"
+                variant={recordingVoice ? "destructive" : "default"}
+                data-testid="record-voice-sample-btn"
+                className="text-xs"
+                disabled={enrollingVoice}
+                onClick={handleRecordVoiceSample}
+              >
+                {recordingVoice
+                  ? `Stop & Enroll (${recordingSecondsLeft}s)`
+                  : enrollingVoice
+                    ? "Enrolling..."
+                    : "Record 10s Voice Sample"}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid="enroll-voice-file-btn"
+                className="text-xs"
+                disabled={enrollingVoice || recordingVoice}
+                onClick={handleEnrollVoiceFromFile}
+              >
+                Enroll From Clip/Audio File
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                data-testid="clear-voiceprint-btn"
+                className="text-xs text-destructive"
+                disabled={clearingVoice || !voiceStatus.enrolled}
+                onClick={handleClearVoiceprint}
+              >
+                {clearingVoice ? "Clearing..." : "Clear Voiceprint"}
+              </Button>
+            </div>
+
+            <Separator className="opacity-60" />
+
+            {/* Caption Color Mode */}
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium">Caption Color Mode</p>
+              <div
+                data-testid="caption-color-mode-toggle"
+                className="grid grid-cols-1 sm:grid-cols-2 gap-2"
+              >
+                <button
+                  type="button"
+                  data-testid="caption-mode-simple"
+                  aria-pressed={voiceStatus.caption_color_mode === "simple"}
+                  onClick={() => handleCaptionColorModeChange("simple")}
+                  className={`rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
+                    voiceStatus.caption_color_mode === "simple"
+                      ? "border-primary bg-primary/12 text-foreground"
+                      : "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/50"
+                  }`}
+                >
+                  <div className="text-xs font-semibold">Simple 2-Color</div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                    Me = Cyan, Everyone Else = Amber
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  data-testid="caption-mode-squad"
+                  aria-pressed={voiceStatus.caption_color_mode === "squad"}
+                  onClick={() => handleCaptionColorModeChange("squad")}
+                  className={`rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
+                    voiceStatus.caption_color_mode === "squad"
+                      ? "border-primary bg-primary/12 text-foreground"
+                      : "border-border/70 bg-muted/30 text-muted-foreground hover:bg-muted/50"
+                  }`}
+                >
+                  <div className="text-xs font-semibold">Squad Colors (Per Teammate)</div>
+                  <div className="text-[11px] text-muted-foreground mt-0.5">
+                    Distinct color per speaker profile below
+                  </div>
+                </button>
+              </div>
+            </div>
+
+            {/* Custom Gaming Glossary */}
+            <div className="space-y-1.5">
+              <p className="text-xs font-medium">Custom Gaming Glossary</p>
+              <p className="text-[11px] text-muted-foreground">
+                Comma-separated slang, callouts, and teammate names fed into Whisper initial_prompt &amp; Qwen3 proofreading.
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  data-testid="custom-glossary-input"
+                  aria-label="Custom Gaming Glossary"
+                  className="flex-1 text-xs bg-muted border border-border rounded px-2.5 py-1.5"
+                  placeholder="e.g. Baron, gank, diff, eco round, clutch, Tarkov, scav, penta"
+                  value={voiceStatus.custom_glossary}
+                  onChange={(e) =>
+                    setVoiceStatus((prev) => ({ ...prev, custom_glossary: e.target.value }))
+                  }
+                  onBlur={() => handleSaveCustomGlossary(true)}
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="text-xs"
+                  disabled={savingGlossary}
+                  onClick={() => handleSaveCustomGlossary(false)}
+                >
+                  {savingGlossary ? "Saving..." : "Save Glossary"}
+                </Button>
+              </div>
+            </div>
+          </div>
+
           <p className="text-xs text-muted-foreground">
             Customize display names and caption colors for you and your squadmates. Color-coded speakers appear in the Clip Editor and burned-in captions.
           </p>

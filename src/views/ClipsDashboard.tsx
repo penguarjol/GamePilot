@@ -1,18 +1,39 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useNavigate } from "react-router-dom";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
-import type { Clip } from "@/types";
+import type { Clip, ClipStatusCounts, MontageIntroCard, MontageIntroStyle } from "@/types";
 
 const MOOD_KEYS = ["skill", "funny", "montage", "viral"] as const;
 type MoodKey = (typeof MOOD_KEYS)[number];
 
+type GroupByMode = "status" | "game" | "video" | "theme";
+
 const DEFAULT_GAMES = ["valorant", "cs2", "fortnite", "apex", "league", "overwatch", "minecraft"];
+
+const INTRO_STYLES: ReadonlyArray<{ id: MontageIntroStyle; label: string }> = [
+  { id: "minimal_dark", label: "Minimal Dark" },
+  { id: "cinematic_glow", label: "Cinematic Glow" },
+  { id: "kinetic_impact", label: "Kinetic Impact" },
+];
+
+const INTRO_DURATIONS = [1.5, 2.0, 2.5, 3.0, 3.5, 4.0] as const;
+
+const BENTO_CARD = "bg-card/90 border-border/70 shadow-sm";
+
+function isMontageIntroStyle(value: string): value is MontageIntroStyle {
+  return value === "minimal_dark" || value === "cinematic_glow" || value === "kinetic_impact";
+}
+
+function isGroupByMode(value: string): value is GroupByMode {
+  return value === "status" || value === "game" || value === "video" || value === "theme";
+}
 
 function scoreTone(score: number): string {
   if (score >= 90) return "text-green-400";
@@ -87,12 +108,16 @@ function formatGameLabel(gameId: string | null | undefined): string {
   };
   return labels[gameId.toLowerCase()] ?? gameId
     .split(/[-_]+/)
-    .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
     .join(" ");
 }
 
 function videoBasename(path: string): string {
   return path.split(/[/\\]/).pop() || path;
+}
+
+function slugKey(raw: string): string {
+  return raw.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "group";
 }
 
 interface ThemedMontageGroup {
@@ -119,6 +144,16 @@ interface NativeMusicAsset {
   path: string;
 }
 
+interface AccordionGroup {
+  key: string;
+  testIdKey: string;
+  label: string;
+  dotClass: string;
+  clips: Clip[];
+  isPendingReview?: boolean;
+  defaultCollapsed?: boolean;
+}
+
 function buildThemedGroups(clips: Clip[], activeGameFilter: string = "All"): ThemedMontageGroup[] {
   const buckets = new Map<string, { gameId: string; theme: string; clips: Clip[] }>();
   for (const clip of clips) {
@@ -126,7 +161,6 @@ function buildThemedGroups(clips: Clip[], activeGameFilter: string = "All"): The
     const rawTheme = (clip.collection_theme ?? "").trim();
     if (!rawTheme) continue;
     const gameId = (clip.game_id ?? "").trim().toLowerCase();
-    // Never mix different games (or unknown game with a known game) in one montage
     if (!gameId) continue;
     if (activeGameFilter !== "All" && gameId !== activeGameFilter.toLowerCase()) continue;
     const key = `${gameId}::${rawTheme.toLowerCase()}`;
@@ -148,7 +182,7 @@ function buildThemedGroups(clips: Clip[], activeGameFilter: string = "All"): The
       gameId: bucket.gameId,
       gameLabel: formatGameLabel(bucket.gameId),
       theme: bucket.theme,
-      clipIds: ordered.map(c => c.id),
+      clipIds: ordered.map((c) => c.id),
       count: ordered.length,
     });
   }
@@ -160,55 +194,81 @@ function buildThemedGroups(clips: Clip[], activeGameFilter: string = "All"): The
 export function ClipsDashboard() {
   const navigate = useNavigate();
   const [clips, setClips] = useState<Clip[]>([]);
+  const [statusCounts, setStatusCounts] = useState<ClipStatusCounts | null>(null);
   const [scheduledCount, setScheduledCount] = useState<number>(0);
   const [gameFilter, setGameFilter] = useState("All");
   const [videoFilter, setVideoFilter] = useState("All");
   const [formatFilter, setFormatFilter] = useState("all");
   const [statusFilter, setStatusFilter] = useState("all");
   const [moodSort, setMoodSort] = useState<MoodKey>("viral");
-  const [groupByVideo, setGroupByVideo] = useState(false);
+  const [groupBy, setGroupBy] = useState<GroupByMode>("status");
+  const [collapsedAccordions, setCollapsedAccordions] = useState<Record<string, boolean>>({});
+  const [montageAccordionOpen, setMontageAccordionOpen] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [buildingThemeKey, setBuildingThemeKey] = useState<string | null>(null);
   const [localMusic, setLocalMusic] = useState<NativeMusicAsset[]>([]);
   const [montageMusicPath, setMontageMusicPath] = useState("");
   const [montageBeatSync, setMontageBeatSync] = useState(false);
   const [montageSpeedRamp, setMontageSpeedRamp] = useState(false);
+  const [montageIntro, setMontageIntro] = useState<MontageIntroCard>({ enabled: false });
+  const [savedIntroDraft, setSavedIntroDraft] = useState<{
+    title: string;
+    duration_s: number;
+    style: MontageIntroStyle;
+  }>({
+    title: "",
+    duration_s: 2.5,
+    style: "minimal_dark",
+  });
 
   const loadClips = useCallback(async () => {
-    try {
-      const result = await invoke<Clip[]>("list_clips", {
+    const [clipsRes, countsRes, distRes] = await Promise.allSettled([
+      invoke<Clip[]>("list_clips", {
         gameId: null,
         status: null,
         limit: 200,
-      });
-      setClips(result);
-    } catch {
+      }),
+      invoke<ClipStatusCounts>("get_clip_status_counts"),
+      invoke<Array<{ status: string }>>("get_distribution_history"),
+    ]);
+
+    if (clipsRes.status === "fulfilled") {
+      setClips(clipsRes.value);
+    } else {
       setClips([]);
     }
-    try {
-      const dist = await invoke<Array<{ status: string }>>("get_distribution_history");
-      setScheduledCount(dist.filter(d => d.status === "scheduled").length);
-    } catch {
+
+    if (countsRes.status === "fulfilled" && countsRes.value) {
+      setStatusCounts(countsRes.value);
+    } else {
+      setStatusCounts(null);
+    }
+
+    if (distRes.status === "fulfilled") {
+      setScheduledCount(distRes.value.filter((d) => d.status === "scheduled").length);
+    } else {
       setScheduledCount(0);
     }
   }, []);
 
-  useEffect(() => { loadClips(); }, [loadClips]);
+  useEffect(() => {
+    loadClips();
+  }, [loadClips]);
 
   useEffect(() => {
     invoke<{ local_music?: NativeMusicAsset[] }>("list_native_assets")
-      .then(res => setLocalMusic(Array.isArray(res?.local_music) ? res.local_music : []))
+      .then((res) => setLocalMusic(Array.isArray(res?.local_music) ? res.local_music : []))
       .catch(() => setLocalMusic([]));
   }, []);
 
   const availableGames = Array.from(
-    new Set(clips.map(c => c.game_id).filter((g): g is string => Boolean(g)))
+    new Set(clips.map((c) => c.game_id).filter((g): g is string => Boolean(g)))
   ).sort();
   const availableVideos = Array.from(
-    new Set(clips.map(c => c.source_video).filter(Boolean))
+    new Set(clips.map((c) => c.source_video).filter(Boolean))
   );
 
-  const filteredClips = clips.filter(c => {
+  const filteredClips = clips.filter((c) => {
     if (gameFilter !== "All" && (c.game_id ?? "").toLowerCase() !== gameFilter.toLowerCase()) return false;
     if (videoFilter !== "All" && c.source_video !== videoFilter) return false;
     if (statusFilter !== "all" && c.status !== statusFilter) return false;
@@ -224,9 +284,149 @@ export function ClipsDashboard() {
     return bScore - aScore;
   });
 
-  const approved = clips.filter(c => c.status === "approved").length;
-  const pending = clips.filter(c => c.status === "detected" || c.status === "scored").length;
+  const totalClipsCount = statusCounts?.total ?? clips.length;
+  const approved = statusCounts?.approved ?? clips.filter((c) => c.status === "approved").length;
+  const pending =
+    statusCounts?.pending_review ??
+    clips.filter((c) => c.status === "detected" || c.status === "scored").length;
   const themedGroups = buildThemedGroups(clips, gameFilter);
+
+  const accordionGroups = useMemo<AccordionGroup[]>(() => {
+    if (groupBy === "status") {
+      const pendingClips = sortedClips.filter((c) => c.status === "detected" || c.status === "scored");
+      const approvedClips = sortedClips.filter((c) => c.status === "approved");
+      const processedClips = sortedClips.filter((c) => c.status === "processed");
+      const postedClips = sortedClips.filter((c) => c.status === "posted");
+      const rejectedClips = sortedClips.filter((c) => c.status === "rejected");
+      const nonRejectedTotal = pendingClips.length + approvedClips.length + processedClips.length + postedClips.length;
+
+      const buckets: AccordionGroup[] = [
+        {
+          key: "status:pending_review",
+          testIdKey: "pending_review",
+          label: "Pending Review",
+          dotClass: "bg-amber-400",
+          clips: pendingClips,
+          isPendingReview: true,
+        },
+        {
+          key: "status:approved",
+          testIdKey: "approved",
+          label: "Approved",
+          dotClass: "bg-emerald-400",
+          clips: approvedClips,
+        },
+        {
+          key: "status:processed",
+          testIdKey: "processed",
+          label: "Processed",
+          dotClass: "bg-violet-400",
+          clips: processedClips,
+        },
+        {
+          key: "status:posted",
+          testIdKey: "posted",
+          label: "Posted",
+          dotClass: "bg-sky-400",
+          clips: postedClips,
+        },
+        {
+          key: "status:rejected",
+          testIdKey: "rejected",
+          label: "Rejected",
+          dotClass: "bg-rose-400",
+          clips: rejectedClips,
+          defaultCollapsed: statusFilter === "all" && nonRejectedTotal > 0,
+        },
+      ];
+      return buckets.filter((g) => g.clips.length > 0);
+    }
+
+    if (groupBy === "game") {
+      const map = new Map<string, Clip[]>();
+      for (const clip of sortedClips) {
+        const g = (clip.game_id ?? "unknown").trim().toLowerCase() || "unknown";
+        const arr = map.get(g);
+        if (arr) arr.push(clip);
+        else map.set(g, [clip]);
+      }
+      return Array.from(map.entries()).map(([gameId, items]) => ({
+        key: `game:${gameId}`,
+        testIdKey: `game-${slugKey(gameId)}`,
+        label: formatGameLabel(gameId),
+        dotClass: "bg-primary",
+        clips: items,
+      }));
+    }
+
+    if (groupBy === "video") {
+      const map = new Map<string, Clip[]>();
+      for (const clip of sortedClips) {
+        const src = clip.source_video || "Unknown Source";
+        const arr = map.get(src);
+        if (arr) arr.push(clip);
+        else map.set(src, [clip]);
+      }
+      return Array.from(map.entries()).map(([src, items]) => ({
+        key: `video:${src}`,
+        testIdKey: `video-${slugKey(videoBasename(src))}`,
+        label: videoBasename(src),
+        dotClass: "bg-sky-400",
+        clips: items,
+      }));
+    }
+
+    // groupBy === "theme"
+    const map = new Map<string, Clip[]>();
+    for (const clip of sortedClips) {
+      const theme = (clip.collection_theme ?? "").trim() || "Uncategorized";
+      const arr = map.get(theme);
+      if (arr) arr.push(clip);
+      else map.set(theme, [clip]);
+    }
+    return Array.from(map.entries()).map(([theme, items]) => ({
+      key: `theme:${theme}`,
+      testIdKey: `theme-${slugKey(theme)}`,
+      label: theme,
+      dotClass: "bg-violet-400",
+      clips: items,
+    }));
+  }, [groupBy, sortedClips, statusFilter]);
+
+  const isAccordionExpanded = (group: AccordionGroup): boolean => {
+    if (group.key in collapsedAccordions) {
+      return !collapsedAccordions[group.key];
+    }
+    return !group.defaultCollapsed;
+  };
+
+  const toggleAccordion = (group: AccordionGroup) => {
+    const currentlyExpanded = isAccordionExpanded(group);
+    setCollapsedAccordions((prev) => ({
+      ...prev,
+      [group.key]: currentlyExpanded,
+    }));
+  };
+
+  const handleToggleMontageIntro = (checked: boolean) => {
+    if (checked) {
+      setMontageIntro({
+        enabled: true,
+        title: savedIntroDraft.title,
+        duration_s: savedIntroDraft.duration_s,
+        style: savedIntroDraft.style,
+      });
+    } else {
+      if (montageIntro.enabled) {
+        setSavedIntroDraft({
+          title: montageIntro.title,
+          duration_s: montageIntro.duration_s,
+          style: montageIntro.style,
+        });
+      }
+      setMontageIntro({ enabled: false });
+    }
+  };
 
   const handleBrowseMontageMusic = async () => {
     try {
@@ -254,7 +454,10 @@ export function ClipsDashboard() {
         gameId: group.gameId,
         clipIds: group.clipIds,
         transition: "fade",
-        titleCard: montageLabel,
+        includeTitleCard: montageIntro.enabled,
+        titleCard: montageIntro.enabled ? (montageIntro.title.trim() || montageLabel) : null,
+        titleCardDurationS: montageIntro.enabled ? montageIntro.duration_s : null,
+        titleCardStyle: montageIntro.enabled ? montageIntro.style : null,
         musicPath: montageMusicPath.trim() || null,
         beatSync: montageBeatSync,
         speedRamp: montageSpeedRamp,
@@ -275,23 +478,13 @@ export function ClipsDashboard() {
     }
   };
 
-  const groupedEntries: Array<[string, Clip[]]> = groupByVideo
-    ? Object.entries(
-        sortedClips.reduce<Record<string, Clip[]>>((acc, c) => {
-          const key = c.source_video || "Unknown Source";
-          (acc[key] ??= []).push(c);
-          return acc;
-        }, {})
-      )
-    : [["", sortedClips]];
-
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Your Clips</h2>
           <p className="text-muted-foreground text-sm">
-            {clips.length} clips found. {pending} waiting for review.
+            {totalClipsCount} clips found. {pending} waiting for review.
           </p>
         </div>
         <Button disabled={submitting} onClick={async () => {
@@ -315,134 +508,178 @@ export function ClipsDashboard() {
         }}>{submitting ? "Processing..." : "Process New Video"}</Button>
       </div>
 
-      <div className="grid grid-cols-4 gap-4">
-        <Card>
+      {/* Noir Bento KPI Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
+        <Card className={BENTO_CARD}>
           <CardContent className="pt-4">
-            <div className="text-2xl font-bold">{clips.length}</div>
+            <div className="text-2xl font-bold tabular-nums">{totalClipsCount}</div>
             <div className="text-xs text-muted-foreground">Total Clips</div>
           </CardContent>
         </Card>
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardContent className="pt-4">
-            <div className="text-2xl font-bold text-green-400">{approved}</div>
+            <div className="text-2xl font-bold text-emerald-400 tabular-nums">{approved}</div>
             <div className="text-xs text-muted-foreground">Approved</div>
           </CardContent>
         </Card>
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardContent className="pt-4">
-            <div className="text-2xl font-bold text-yellow-400">{pending}</div>
+            <div data-testid="clips-pending-count" className="text-2xl font-bold text-amber-400 tabular-nums">
+              {pending}
+            </div>
             <div className="text-xs text-muted-foreground">Pending Review</div>
           </CardContent>
         </Card>
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardContent className="pt-4">
-            <div className="text-2xl font-bold text-blue-400">{scheduledCount}</div>
+            <div className="text-2xl font-bold text-sky-400 tabular-nums">{scheduledCount}</div>
             <div className="text-xs text-muted-foreground">Scheduled Posts</div>
           </CardContent>
         </Card>
       </div>
 
-      <div className="flex items-center gap-3 flex-wrap">
-        <span className="text-xs font-medium text-muted-foreground">Sort by:</span>
-        <Tabs value={moodSort} onValueChange={(v) => setMoodSort(v as MoodKey)}>
-          <TabsList>
-            {MOOD_KEYS.map(m => (
-              <TabsTrigger key={m} value={m} className="capitalize">{m}</TabsTrigger>
-            ))}
-          </TabsList>
-        </Tabs>
+      {/* Filter & Grouping Toolbar */}
+      <div className="rounded-xl border border-border/70 bg-card/80 p-3 space-y-2.5 shadow-sm">
+        <div className="flex items-center gap-2.5 flex-wrap">
+          <span className="text-xs font-medium text-muted-foreground">Sort by:</span>
+          <Tabs value={moodSort} onValueChange={(v) => setMoodSort(v as MoodKey)}>
+            <TabsList>
+              {MOOD_KEYS.map((m) => (
+                <TabsTrigger key={m} value={m} className="capitalize">{m}</TabsTrigger>
+              ))}
+            </TabsList>
+          </Tabs>
 
-        <select
-          aria-label="Filter by Source Video"
-          className="text-xs bg-muted border border-border rounded px-2 py-1.5 max-w-[240px]"
-          value={videoFilter}
-          onChange={e => setVideoFilter(e.target.value)}
-        >
-          <option value="All">All Videos ({availableVideos.length})</option>
-          {availableVideos.map(v => (
-            <option key={v} value={v}>{videoBasename(v)}</option>
-          ))}
-        </select>
-
-        <select
-          aria-label="Filter by Format"
-          className="text-xs bg-muted border border-border rounded px-2 py-1.5"
-          value={formatFilter}
-          onChange={e => setFormatFilter(e.target.value)}
-        >
-          <option value="all">All Formats</option>
-          <option value="standalone">Standalone</option>
-          <option value="montage">Montage</option>
-          <option value="compilation">Compilation</option>
-          <option value="skip">Weak / Skip</option>
-        </select>
-
-        <Button
-          variant={groupByVideo ? "default" : "outline"}
-          size="sm"
-          className="text-xs"
-          onClick={() => setGroupByVideo(g => !g)}
-        >
-          {groupByVideo ? "Grouped by Video" : "Group by Video"}
-        </Button>
-
-        <div className="ml-auto flex gap-1.5 flex-wrap">
-          <Button
-            variant={gameFilter === "All" ? "default" : "outline"}
-            size="sm"
-            onClick={() => setGameFilter("All")}
+          <select
+            aria-label="Group Clips By"
+            data-testid="clips-group-by-select"
+            className="text-xs bg-muted border border-border rounded px-2 py-1.5"
+            value={groupBy}
+            onChange={(e) => {
+              if (isGroupByMode(e.target.value)) setGroupBy(e.target.value);
+            }}
           >
-            All
+            <option value="status">Group: Status</option>
+            <option value="game">Group: Game</option>
+            <option value="video">Group: Source Video</option>
+            <option value="theme">Group: Theme</option>
+          </select>
+
+          <select
+            aria-label="Filter by Source Video"
+            className="text-xs bg-muted border border-border rounded px-2 py-1.5 max-w-[220px]"
+            value={videoFilter}
+            onChange={(e) => setVideoFilter(e.target.value)}
+          >
+            <option value="All">All Videos ({availableVideos.length})</option>
+            {availableVideos.map((v) => (
+              <option key={v} value={v}>{videoBasename(v)}</option>
+            ))}
+          </select>
+
+          <select
+            aria-label="Filter by Format"
+            className="text-xs bg-muted border border-border rounded px-2 py-1.5"
+            value={formatFilter}
+            onChange={(e) => setFormatFilter(e.target.value)}
+          >
+            <option value="all">All Formats</option>
+            <option value="standalone">Standalone</option>
+            <option value="montage">Montage</option>
+            <option value="compilation">Compilation</option>
+            <option value="skip">Weak / Skip</option>
+          </select>
+
+          <Button
+            variant={groupBy === "video" ? "default" : "outline"}
+            size="sm"
+            className="text-xs"
+            onClick={() => setGroupBy((g) => (g === "video" ? "status" : "video"))}
+          >
+            {groupBy === "video" ? "Grouped by Video" : "Group by Video"}
           </Button>
-          {(availableGames.length > 0 ? availableGames : DEFAULT_GAMES).map(g => (
+        </div>
+
+        <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-border/50">
+          <div className="flex gap-1.5 flex-wrap">
+            {["all", "detected", "scored", "approved", "rejected", "posted"].map((s) => (
+              <Button
+                key={s}
+                variant={statusFilter === s ? "default" : "ghost"}
+                size="sm"
+                onClick={() => setStatusFilter(s)}
+                className="capitalize h-7 px-2.5 text-xs"
+              >
+                {s}
+              </Button>
+            ))}
+          </div>
+
+          <div className="flex gap-1.5 flex-wrap">
             <Button
-              key={g}
-              variant={gameFilter.toLowerCase() === g.toLowerCase() ? "default" : "outline"}
+              variant={gameFilter === "All" ? "default" : "outline"}
               size="sm"
-              onClick={() => setGameFilter(g)}
+              className="h-7 px-2.5 text-xs"
+              onClick={() => setGameFilter("All")}
             >
-              {formatGameLabel(g)}
+              All
             </Button>
-          ))}
+            {(availableGames.length > 0 ? availableGames : DEFAULT_GAMES).map((g) => (
+              <Button
+                key={g}
+                variant={gameFilter.toLowerCase() === g.toLowerCase() ? "default" : "outline"}
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                onClick={() => setGameFilter(g)}
+              >
+                {formatGameLabel(g)}
+              </Button>
+            ))}
+          </div>
         </div>
       </div>
 
-      <div className="flex gap-2 flex-wrap">
-        {["all", "detected", "scored", "approved", "rejected", "posted"].map(s => (
-          <Button
-            key={s}
-            variant={statusFilter === s ? "default" : "ghost"}
-            size="sm"
-            onClick={() => setStatusFilter(s)}
-            className="capitalize"
-          >
-            {s}
-          </Button>
-        ))}
-      </div>
+      {/* Collapsible Themed Montages Ready Accordion */}
+      <Card data-testid="montage-accordion" className="border-primary/30 bg-card/90 shadow-sm overflow-hidden">
+        <button
+          type="button"
+          data-testid="montage-accordion-toggle"
+          aria-expanded={montageAccordionOpen}
+          onClick={() => setMontageAccordionOpen((open) => !open)}
+          className="w-full flex items-center justify-between gap-2 px-4 py-3 text-left hover:bg-muted/30 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="h-2 w-2 rounded-full bg-primary shrink-0" />
+            <span className="text-xs font-semibold">Themed Montages Ready</span>
+            <Badge variant="secondary" className="text-[10px] tabular-nums">
+              {themedGroups.length}
+            </Badge>
+            <span className="text-[11px] text-muted-foreground hidden sm:inline truncate">
+              1-click crossfade compilation with loudness normalization
+            </span>
+          </div>
+          {montageAccordionOpen ? (
+            <ChevronDown className="h-4 w-4 text-muted-foreground shrink-0" />
+          ) : (
+            <ChevronRight className="h-4 w-4 text-muted-foreground shrink-0" />
+          )}
+        </button>
 
-      {themedGroups.length > 0 && (
-        <Card className="border-primary/30 bg-primary/5">
-          <CardContent className="py-3 space-y-2">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="text-xs font-semibold">Themed Montages Ready</span>
-              <span className="text-[11px] text-muted-foreground">
-                1-click crossfade compilation with loudness normalization
-              </span>
-            </div>
-            <div className="flex items-center gap-2.5 flex-wrap rounded-md border border-border/60 bg-background/60 px-2.5 py-1.5 text-xs">
+        {montageAccordionOpen && (
+          <CardContent className="pt-0 pb-3.5 px-4 space-y-2.5 border-t border-border/50">
+            <div className="pt-3 flex items-center gap-2.5 flex-wrap rounded-md border border-border/60 bg-background/60 px-2.5 py-2 text-xs">
               <span className="text-[11px] font-medium text-muted-foreground shrink-0">Beat-Synced Montage:</span>
               <select
                 aria-label="Montage Music Track"
                 className="text-xs bg-muted border border-border rounded px-2 py-1 max-w-[200px]"
                 value={montageMusicPath}
-                onChange={e => setMontageMusicPath(e.target.value)}
+                onChange={(e) => setMontageMusicPath(e.target.value)}
               >
                 <option value="">No music track</option>
-                {localMusic.map(m => (
+                {localMusic.map((m) => (
                   <option key={m.path} value={m.path}>{m.name}</option>
                 ))}
-                {montageMusicPath && !localMusic.some(m => m.path === montageMusicPath) && (
+                {montageMusicPath && !localMusic.some((m) => m.path === montageMusicPath) && (
                   <option value={montageMusicPath}>{videoBasename(montageMusicPath)}</option>
                 )}
               </select>
@@ -460,7 +697,7 @@ export function ClipsDashboard() {
                   type="checkbox"
                   aria-label="Beat-Sync Montage"
                   checked={montageBeatSync}
-                  onChange={e => setMontageBeatSync(e.target.checked)}
+                  onChange={(e) => setMontageBeatSync(e.target.checked)}
                 />
                 <span>Beat-Sync to Song</span>
               </label>
@@ -469,126 +706,268 @@ export function ClipsDashboard() {
                   type="checkbox"
                   aria-label="Speed-Ramp Montage"
                   checked={montageSpeedRamp}
-                  onChange={e => setMontageSpeedRamp(e.target.checked)}
+                  onChange={(e) => setMontageSpeedRamp(e.target.checked)}
                 />
                 <span>Speed-Ramp Impacts</span>
               </label>
+              <label className="flex items-center gap-1.5 cursor-pointer text-[11px] ml-auto">
+                <input
+                  type="checkbox"
+                  data-testid="montage-intro-toggle"
+                  aria-label="Include Intro Title Card"
+                  checked={montageIntro.enabled}
+                  onChange={(e) => handleToggleMontageIntro(e.target.checked)}
+                />
+                <span className="font-medium">Include Intro Title Card</span>
+              </label>
             </div>
-            <div className="flex flex-wrap gap-2">
-              {themedGroups.map(group => {
-                const isBuilding = buildingThemeKey === group.key;
-                return (
-                  <div
-                    key={group.key}
-                    className="flex items-center gap-2 rounded-md border border-border bg-background/80 px-2.5 py-1.5 text-xs"
-                  >
-                    <Badge variant="outline" className="text-[10px] capitalize">
-                      {group.gameLabel}
-                    </Badge>
-                    <Badge variant="secondary" className="text-[11px]">
-                      {group.theme} ({group.count} clips)
-                    </Badge>
-                    <Button
-                      size="sm"
-                      variant="default"
-                      className="text-xs h-6 px-2.5"
-                      disabled={buildingThemeKey !== null}
-                      onClick={() => handleBuildMontage(group)}
-                    >
-                      {isBuilding ? "Building..." : "Build Montage"}
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          </CardContent>
-        </Card>
-      )}
 
+            {montageIntro.enabled && (
+              <div
+                data-testid="montage-intro-options"
+                className="grid grid-cols-1 sm:grid-cols-[1fr_130px_160px] gap-2 rounded-md border border-primary/25 bg-primary/5 px-3 py-2 text-xs"
+              >
+                <label className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-muted-foreground block">
+                    Intro Title Text
+                  </span>
+                  <input
+                    type="text"
+                    data-testid="montage-intro-title"
+                    aria-label="Intro Title Text"
+                    className="w-full text-xs bg-background border border-border rounded px-2 py-1"
+                    placeholder="Optional custom title (defaults to Game · Theme)"
+                    value={montageIntro.title}
+                    onChange={(e) =>
+                      setMontageIntro({
+                        ...montageIntro,
+                        title: e.target.value,
+                      })
+                    }
+                  />
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-muted-foreground block">
+                    Duration (1.5s–4s)
+                  </span>
+                  <select
+                    data-testid="montage-intro-duration"
+                    aria-label="Intro Title Duration"
+                    className="w-full text-xs bg-background border border-border rounded px-2 py-1 tabular-nums"
+                    value={montageIntro.duration_s}
+                    onChange={(e) =>
+                      setMontageIntro({
+                        ...montageIntro,
+                        duration_s: Number(e.target.value) || 2.5,
+                      })
+                    }
+                  >
+                    {INTRO_DURATIONS.map((sec) => (
+                      <option key={sec} value={sec}>{sec.toFixed(1)}s</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[10px] uppercase tracking-wider text-muted-foreground block">
+                    Style
+                  </span>
+                  <select
+                    data-testid="montage-intro-style"
+                    aria-label="Intro Title Style"
+                    className="w-full text-xs bg-background border border-border rounded px-2 py-1"
+                    value={montageIntro.style}
+                    onChange={(e) => {
+                      if (isMontageIntroStyle(e.target.value)) {
+                        setMontageIntro({
+                          ...montageIntro,
+                          style: e.target.value,
+                        });
+                      }
+                    }}
+                  >
+                    {INTRO_STYLES.map((st) => (
+                      <option key={st.id} value={st.id}>{st.label}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            )}
+
+            {themedGroups.length > 0 ? (
+              <div className="flex flex-wrap gap-2">
+                {themedGroups.map((group) => {
+                  const isBuilding = buildingThemeKey === group.key;
+                  return (
+                    <div
+                      key={group.key}
+                      className="flex items-center gap-2 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
+                    >
+                      <Badge variant="outline" className="text-[10px] capitalize">
+                        {group.gameLabel}
+                      </Badge>
+                      <Badge variant="secondary" className="text-[11px]">
+                        {group.theme} ({group.count} clips)
+                      </Badge>
+                      <Button
+                        size="sm"
+                        variant="default"
+                        className="text-xs h-6 px-2.5"
+                        disabled={buildingThemeKey !== null}
+                        onClick={() => handleBuildMontage(group)}
+                      >
+                        {isBuilding ? "Building..." : "Build Montage"}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <p className="text-[11px] text-muted-foreground">
+                Process 2+ clips with a matching game and theme to unlock 1-click themed montages.
+              </p>
+            )}
+          </CardContent>
+        )}
+      </Card>
+
+      {/* Collapsible Noir Bento Clip Accordions */}
       <div className="space-y-3">
         {sortedClips.length === 0 && (
-          <Card>
+          <Card className={BENTO_CARD}>
             <CardContent className="py-12 text-center text-muted-foreground">
               No clips match the active filters. Process a recording or adjust your filters above.
             </CardContent>
           </Card>
         )}
-        {groupedEntries.map(([groupSource, groupClips]) => (
-          <div key={groupSource || "flat"} className="space-y-3">
-            {groupByVideo && groupSource && (
-              <div className="flex items-center justify-between pt-2 border-b border-border pb-1">
-                <span className="text-xs font-semibold font-mono truncate">{videoBasename(groupSource)}</span>
-                <span className="text-xs text-muted-foreground">{groupClips.length} clip{groupClips.length !== 1 ? "s" : ""}</span>
+
+        {accordionGroups.map((group) => {
+          const expanded = isAccordionExpanded(group);
+          return (
+            <div
+              key={group.key}
+              data-testid={`clips-accordion-${group.testIdKey}`}
+              className="rounded-xl border border-border/70 bg-card/85 shadow-sm overflow-hidden"
+            >
+              <div
+                role="button"
+                tabIndex={0}
+                aria-expanded={expanded}
+                onClick={() => toggleAccordion(group)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    toggleAccordion(group);
+                  }
+                }}
+                className="flex items-center justify-between gap-2 px-4 py-2.5 bg-muted/25 hover:bg-muted/40 transition-colors cursor-pointer select-none"
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${group.dotClass}`} />
+                  <span className="text-sm font-semibold truncate">{group.label}</span>
+                  <Badge variant="secondary" className="text-[11px] tabular-nums">
+                    {group.clips.length}
+                  </Badge>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {group.isPendingReview && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="default"
+                      className="h-7 px-2.5 text-xs"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        navigate("/review");
+                      }}
+                    >
+                      Review Pending →
+                    </Button>
+                  )}
+                  {expanded ? (
+                    <ChevronDown className="h-4 w-4 text-muted-foreground" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                  )}
+                </div>
               </div>
-            )}
-            {groupClips.map(clip => {
-              const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
-              const fmt = clip.format_recommendation?.toLowerCase();
-              const fmtLabel =
-                fmt === "standalone" ? "Standalone" :
-                fmt === "montage" ? (clip.collection_theme ? `Montage · ${clip.collection_theme}` : "Montage") :
-                fmt === "compilation" ? (clip.collection_theme ? `Compilation · ${clip.collection_theme}` : "Compilation") :
-                fmt === "skip" ? "Skip" : null;
-              return (
-                <Card key={clip.id} className="cursor-pointer hover:bg-muted/50 transition-colors" onClick={() => navigate(`/editor?clipId=${clip.id}`)}>
-                  <CardContent className="py-4">
-                    <div className="flex items-start gap-4">
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2 mb-1 flex-wrap">
-                          <Badge variant="outline" className="text-xs">{formatGameLabel(clip.game_id)}</Badge>
-                          {fmtLabel && (
-                            <Badge variant={fmt === "standalone" ? "default" : "secondary"} className="text-[11px]">
-                              {fmtLabel}
-                            </Badge>
-                          )}
-                          {clip.edited_clip_path && (
-                            <Badge variant="outline" className="text-[11px] text-green-400 border-green-500/40">
-                              AI Edit
-                            </Badge>
-                          )}
-                          <span className="font-medium">{clip.title ?? "Untitled Clip"}</span>
-                          <span className="text-xs text-muted-foreground ml-auto">
-                            {clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(0)}s` : ""}
-                          </span>
-                          {statusBadge(clip.status)}
-                        </div>
-                        {clip.transcript && (
-                          <p className="text-sm text-muted-foreground truncate">{clip.transcript}</p>
-                        )}
-                        <div className="mt-2 flex items-center gap-2">
-                          <div className="w-40">
-                            <ConfidenceBar value={clip.decima_confidence ?? 0.5} />
-                          </div>
-                          <span className="text-[11px] text-muted-foreground truncate">{videoBasename(clip.source_video)}</span>
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-right shrink-0">
-                        {parsedMoods && MOOD_KEYS.map(m => (
-                          <div key={m} className="text-xs">
-                            <span className="text-muted-foreground capitalize">{m}</span>{" "}
-                            <span className={`font-semibold ${scoreTone(parsedMoods[m] ?? 0)}`}>
-                              {Math.round(parsedMoods[m] ?? 0)}
-                            </span>
-                          </div>
-                        ))}
-                        {!parsedMoods && clip.composite_score != null && (
-                          <div>
-                            <span className={`text-lg font-bold ${scoreTone(clip.composite_score)}`}>
-                              {Math.round(clip.composite_score)}
-                            </span>
-                            <div className="text-xs text-muted-foreground">
-                              {scoreLabel(clip.composite_score)}
+
+              {expanded && (
+                <div className="p-3 space-y-2.5 border-t border-border/50">
+                  {group.clips.map((clip) => {
+                    const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
+                    const fmt = clip.format_recommendation?.toLowerCase();
+                    const fmtLabel =
+                      fmt === "standalone" ? "Standalone" :
+                      fmt === "montage" ? (clip.collection_theme ? `Montage · ${clip.collection_theme}` : "Montage") :
+                      fmt === "compilation" ? (clip.collection_theme ? `Compilation · ${clip.collection_theme}` : "Compilation") :
+                      fmt === "skip" ? "Skip" : null;
+                    return (
+                      <Card
+                        key={clip.id}
+                        className="cursor-pointer bg-background/60 border-border/60 hover:bg-muted/50 transition-colors shadow-none"
+                        onClick={() => navigate(`/editor?clipId=${clip.id}`)}
+                      >
+                        <CardContent className="py-3.5">
+                          <div className="flex items-start gap-4">
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-center gap-2 mb-1 flex-wrap">
+                                <Badge variant="outline" className="text-xs">{formatGameLabel(clip.game_id)}</Badge>
+                                {fmtLabel && (
+                                  <Badge variant={fmt === "standalone" ? "default" : "secondary"} className="text-[11px]">
+                                    {fmtLabel}
+                                  </Badge>
+                                )}
+                                {clip.edited_clip_path && (
+                                  <Badge variant="outline" className="text-[11px] text-green-400 border-green-500/40">
+                                    AI Edit
+                                  </Badge>
+                                )}
+                                <span className="font-medium">{clip.title ?? "Untitled Clip"}</span>
+                                <span className="text-xs text-muted-foreground ml-auto tabular-nums">
+                                  {clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(0)}s` : ""}
+                                </span>
+                                {statusBadge(clip.status)}
+                              </div>
+                              {clip.transcript && (
+                                <p className="text-sm text-muted-foreground truncate">{clip.transcript}</p>
+                              )}
+                              <div className="mt-2 flex items-center gap-2">
+                                <div className="w-40">
+                                  <ConfidenceBar value={clip.decima_confidence ?? 0.5} />
+                                </div>
+                                <span className="text-[11px] text-muted-foreground truncate">{videoBasename(clip.source_video)}</span>
+                              </div>
+                            </div>
+                            <div className="grid grid-cols-2 gap-x-4 gap-y-1 text-right shrink-0">
+                              {parsedMoods && MOOD_KEYS.map((m) => (
+                                <div key={m} className="text-xs">
+                                  <span className="text-muted-foreground capitalize">{m}</span>{" "}
+                                  <span className={`font-semibold tabular-nums ${scoreTone(parsedMoods[m] ?? 0)}`}>
+                                    {Math.round(parsedMoods[m] ?? 0)}
+                                  </span>
+                                </div>
+                              ))}
+                              {!parsedMoods && clip.composite_score != null && (
+                                <div>
+                                  <span className={`text-lg font-bold tabular-nums ${scoreTone(clip.composite_score)}`}>
+                                    {Math.round(clip.composite_score)}
+                                  </span>
+                                  <div className="text-xs text-muted-foreground">
+                                    {scoreLabel(clip.composite_score)}
+                                  </div>
+                                </div>
+                              )}
                             </div>
                           </div>
-                        )}
-                      </div>
-                    </div>
-                  </CardContent>
-                </Card>
-              );
-            })}
-          </div>
-        ))}
+                        </CardContent>
+                      </Card>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })}
       </div>
     </div>
   );

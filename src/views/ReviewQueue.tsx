@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { useNavigate } from "react-router-dom";
+import { ChevronDown, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -8,6 +9,8 @@ import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Separator } from "@/components/ui/separator";
 import type { Clip } from "@/types";
+
+const BENTO_CARD = "bg-card/90 border-border/70 shadow-sm";
 
 const MOOD_KEYS = ["skill", "funny", "montage", "viral"] as const;
 type MoodKey = (typeof MOOD_KEYS)[number];
@@ -153,6 +156,7 @@ export function ReviewQueue() {
   const [generatingAiEdit, setGeneratingAiEdit] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [calibration, setCalibration] = useState<GameCalibration | null>(null);
+  const [calibrationOpen, setCalibrationOpen] = useState(true);
   const [skillVersion, setSkillVersion] = useState<number | null>(null);
   const [evolvingSkill, setEvolvingSkill] = useState(false);
 
@@ -175,14 +179,22 @@ export function ReviewQueue() {
 
   const loadPending = useCallback(async () => {
     try {
-      const result = await invoke<Clip[]>("list_clips", {
+      const result = await invoke<Clip[]>("list_pending_review_clips", {
         gameId: null,
-        status: null,
-        limit: 50,
+        limit: 200,
       });
-      setClips(result.filter((c) => c.status === "detected" || c.status === "scored"));
+      setClips(result);
     } catch {
-      setClips([]);
+      try {
+        const fallback = await invoke<Clip[]>("list_clips", {
+          gameId: null,
+          status: null,
+          limit: 200,
+        });
+        setClips(fallback.filter((c) => c.status === "detected" || c.status === "scored"));
+      } catch {
+        setClips([]);
+      }
     }
   }, []);
 
@@ -382,7 +394,7 @@ export function ReviewQueue() {
     return (
       <div className="space-y-6">
         <h2 className="text-2xl font-bold tracking-tight">Review</h2>
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardContent className="py-16 text-center">
             <p className="text-muted-foreground text-lg">Nothing to review. Go play.</p>
             <p className="text-muted-foreground text-sm mt-2">Clips appear here after a session is processed.</p>
@@ -396,7 +408,7 @@ export function ReviewQueue() {
     return (
       <div className="space-y-6">
         <h2 className="text-2xl font-bold tracking-tight">Review</h2>
-        <Card>
+        <Card className={BENTO_CARD}>
           <CardContent className="py-16 text-center">
             <p className="text-lg">All clips reviewed.</p>
             <Button className="mt-4" onClick={() => setCurrentIdx(0)}>Start Over</Button>
@@ -440,9 +452,9 @@ export function ReviewQueue() {
         </div>
       </div>
 
-      <div className="grid grid-cols-[1fr_330px] gap-4">
+      <div className="grid grid-cols-[1fr_340px] gap-4">
         <div className="space-y-4">
-          <Card>
+          <Card className={BENTO_CARD}>
             <CardContent className="pt-4 space-y-3">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
@@ -551,7 +563,7 @@ export function ReviewQueue() {
           <ConfidenceBar value={clip.decima_confidence ?? 0} hasRationale={Boolean(rationale)} />
 
           {rationale && (
-            <Card>
+            <Card className={BENTO_CARD}>
               <CardHeader className="py-2 px-3">
                 <CardTitle className="text-xs">AI Rationale</CardTitle>
               </CardHeader>
@@ -675,7 +687,7 @@ export function ReviewQueue() {
           )}
 
           {!rationale && (
-            <Card>
+            <Card className={BENTO_CARD}>
               <CardHeader className="py-2 px-3">
                 <CardTitle className="text-xs">Clip Feedback</CardTitle>
               </CardHeader>
@@ -737,35 +749,56 @@ export function ReviewQueue() {
             </Card>
           )}
 
-          <Card>
-            <CardHeader className="py-2 px-3 flex flex-row items-center justify-between space-y-0">
+          <Card data-testid="review-calibration-card" className={BENTO_CARD}>
+            <CardHeader
+              role="button"
+              tabIndex={0}
+              aria-expanded={calibrationOpen}
+              onClick={() => setCalibrationOpen(o => !o)}
+              onKeyDown={e => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  setCalibrationOpen(o => !o);
+                }
+              }}
+              className="py-2 px-3 flex flex-row items-center justify-between space-y-0 cursor-pointer hover:bg-muted/30 transition-colors select-none"
+            >
               <CardTitle className="text-xs">Game Skill &amp; Calibration</CardTitle>
-              <Badge variant="secondary" className="text-[10px]">
-                {formatGameLabel(clip.game_id || "generic")}{skillVersion != null ? ` v${skillVersion}` : ""}
-              </Badge>
+              <div className="flex items-center gap-1.5">
+                <Badge variant="secondary" className="text-[10px]">
+                  {formatGameLabel(clip.game_id || "generic")}{skillVersion != null ? ` v${skillVersion}` : ""}
+                </Badge>
+                {calibrationOpen ? (
+                  <ChevronDown className="h-3.5 w-3.5 text-muted-foreground" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground" />
+                )}
+              </div>
             </CardHeader>
-            <CardContent className="px-3 pb-3 space-y-2 text-xs">
-              <div className="text-[11px] text-muted-foreground tabular-nums">
-                Audio {(calibration?.signal_weights?.audio_scale ?? 1).toFixed(2)}× · Motion {(calibration?.signal_weights?.motion_scale ?? 1).toFixed(2)}× · Scene {(calibration?.signal_weights?.scene_scale ?? 1).toFixed(2)}× · Reaction {(calibration?.signal_weights?.reaction_scale ?? 1).toFixed(2)}×
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-muted-foreground">
-                  {calibration?.feedback_since_evolution ?? 0} / {calibration?.evolve_threshold || 5} reviews to auto-evolve
-                </span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="text-[11px] h-6 px-2 shrink-0"
-                  disabled={evolvingSkill}
-                  onClick={handleEvolveSkill}
-                >
-                  {evolvingSkill ? "Evolving..." : "Evolve Skill Now"}
-                </Button>
-              </div>
-            </CardContent>
+            {calibrationOpen && (
+              <CardContent className="px-3 pb-3 space-y-2 text-xs">
+                <div className="text-[11px] text-muted-foreground tabular-nums">
+                  Audio {(calibration?.signal_weights?.audio_scale ?? 1).toFixed(2)}× · Motion {(calibration?.signal_weights?.motion_scale ?? 1).toFixed(2)}× · Scene {(calibration?.signal_weights?.scene_scale ?? 1).toFixed(2)}× · Reaction {(calibration?.signal_weights?.reaction_scale ?? 1).toFixed(2)}×
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    {calibration?.feedback_since_evolution ?? 0} / {calibration?.evolve_threshold || 5} reviews to auto-evolve
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="text-[11px] h-6 px-2 shrink-0"
+                    disabled={evolvingSkill}
+                    onClick={handleEvolveSkill}
+                  >
+                    {evolvingSkill ? "Evolving..." : "Evolve Skill Now"}
+                  </Button>
+                </div>
+              </CardContent>
+            )}
           </Card>
 
-          <Card>
+          <Card className={BENTO_CARD}>
             <CardHeader className="py-2 px-3">
               <CardTitle className="text-xs">Signal Breakdown</CardTitle>
             </CardHeader>
@@ -779,7 +812,7 @@ export function ReviewQueue() {
           </Card>
 
           {clip.transcript && (
-            <Card>
+            <Card className={BENTO_CARD}>
               <CardHeader className="py-2 px-3">
                 <CardTitle className="text-xs">Transcript</CardTitle>
               </CardHeader>

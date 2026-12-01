@@ -136,14 +136,89 @@ fn is_job_cancelled(db: &Database, job_id: &str) -> bool {
         .is_some_and(|st| st == "failed")
 }
 
-fn ensure_native_asset_dirs(app_data_dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+fn ensure_native_asset_dirs(app_data_dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let stickers = app_data_dir.join("stickers");
     let sfx = app_data_dir.join("sfx");
     let music = app_data_dir.join("music");
+    let vfx = app_data_dir.join("vfx");
     let _ = std::fs::create_dir_all(&stickers);
     let _ = std::fs::create_dir_all(&sfx);
     let _ = std::fs::create_dir_all(&music);
-    (stickers, sfx, music)
+    let _ = std::fs::create_dir_all(&vfx);
+    (stickers, sfx, music, vfx)
+}
+
+fn voiceprint_file_path(app_data_dir: &std::path::Path) -> PathBuf {
+    app_data_dir.join("voiceprint_me.json")
+}
+
+fn read_voice_enrollment_status(app_data_dir: &std::path::Path, db: &Database) -> serde_json::Value {
+    let vp_path = voiceprint_file_path(app_data_dir);
+    let caption_color_mode = {
+        let v = read_string_pref(db, "caption_color_mode", "simple");
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            "simple".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let custom_glossary = read_string_pref(db, "custom_glossary", "");
+
+    if vp_path.exists() {
+        let parsed = std::fs::read_to_string(&vp_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let sample_duration_s = parsed
+            .as_ref()
+            .and_then(|v| v.get("sample_duration_s").and_then(|x| x.as_f64()));
+        let updated_at = parsed.as_ref().and_then(|v| {
+            v.get("updated_at")
+                .or_else(|| v.get("created_at"))
+                .and_then(|x| x.as_str())
+                .map(str::to_string)
+        });
+        serde_json::json!({
+            "enrolled": true,
+            "sample_duration_s": sample_duration_s,
+            "updated_at": updated_at,
+            "path": vp_path.to_string_lossy().to_string(),
+            "caption_color_mode": caption_color_mode,
+            "custom_glossary": custom_glossary,
+        })
+    } else {
+        serde_json::json!({
+            "enrolled": false,
+            "sample_duration_s": serde_json::Value::Null,
+            "updated_at": serde_json::Value::Null,
+            "path": vp_path.to_string_lossy().to_string(),
+            "caption_color_mode": caption_color_mode,
+            "custom_glossary": custom_glossary,
+        })
+    }
+}
+
+fn resolve_montage_title_card(
+    include_title_card: Option<bool>,
+    title_card: Option<&str>,
+    comp_title: &str,
+) -> Option<String> {
+    let custom = title_card
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    match include_title_card {
+        Some(false) => None,
+        Some(true) => custom.or_else(|| {
+            let fallback = comp_title.trim();
+            if fallback.is_empty() {
+                None
+            } else {
+                Some(fallback.to_string())
+            }
+        }),
+        None => custom,
+    }
 }
 
 fn load_active_brand_preset(db: &Database) -> Option<serde_json::Value> {
@@ -2629,6 +2704,22 @@ fn list_clips(
 }
 
 #[tauri::command]
+fn get_clip_status_counts(
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::clips::ClipStatusCounts, String> {
+    clipper::clips::get_clip_status_counts(&state.db)
+}
+
+#[tauri::command]
+fn list_pending_review_clips(
+    game_id: Option<String>,
+    limit: Option<i64>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<clipper::clips::Clip>, String> {
+    clipper::clips::list_pending_review_clips(&state.db, game_id.as_deref(), limit.unwrap_or(200))
+}
+
+#[tauri::command]
 fn get_clip(
     clip_id: String,
     state: tauri::State<'_, AppState>,
@@ -2937,7 +3028,26 @@ async fn execute_video_processing(
             .unwrap_or_else(|| clipper::viral::builtin_viral_benchmark(gid))
     });
 
-    let body = serde_json::json!({
+    let voiceprint_path = {
+        let p = voiceprint_file_path(&app_data_dir);
+        if p.exists() {
+            Some(p.to_string_lossy().to_string())
+        } else {
+            None
+        }
+    };
+    let caption_color_mode = {
+        let v = read_string_pref(&state.db, "caption_color_mode", "simple");
+        let trimmed = v.trim();
+        if trimmed.is_empty() {
+            "simple".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let custom_glossary = read_string_pref(&state.db, "custom_glossary", "");
+
+    let mut body = serde_json::json!({
         "video_path": video_path,
         "game_id": resolved_game_id,
         "signals": ["audio", "scene", "whisper"],
@@ -2957,7 +3067,12 @@ async fn execute_video_processing(
         "giphy_api_key": giphy_api_key,
         "brand_preset": brand_preset,
         "speaker_profiles": load_speaker_profiles(&state.db),
+        "caption_color_mode": caption_color_mode,
+        "custom_glossary": custom_glossary,
     });
+    if let (Some(vp), Some(obj)) = (voiceprint_path, body.as_object_mut()) {
+        obj.insert("voiceprint_path".to_string(), serde_json::json!(vp));
+    }
 
     let start_res = clipper::sidecar::sidecar_request(sidecar, "POST", "/detect/start", Some(body)).await;
     let task_id = match start_res.and_then(|v| {
@@ -3381,7 +3496,7 @@ fn get_clipper_config(
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
-    let (local_stickers_dir, local_sfx_dir, local_music_dir) =
+    let (local_stickers_dir, local_sfx_dir, local_music_dir, local_vfx_dir) =
         ensure_native_asset_dirs(&app_data_dir);
 
     Ok(serde_json::json!({
@@ -3402,6 +3517,7 @@ fn get_clipper_config(
         "local_stickers_dir": local_stickers_dir.to_string_lossy().to_string(),
         "local_sfx_dir": local_sfx_dir.to_string_lossy().to_string(),
         "local_music_dir": local_music_dir.to_string_lossy().to_string(),
+        "local_vfx_dir": local_vfx_dir.to_string_lossy().to_string(),
         "queue_paused": queue_paused,
         "watch_folders": watch_folders,
     }))
@@ -4998,6 +5114,9 @@ async fn build_themed_compilation(
     clip_ids: Option<Vec<String>>,
     title: Option<String>,
     title_card: Option<String>,
+    include_title_card: Option<bool>,
+    title_card_duration_s: Option<f64>,
+    title_card_style: Option<String>,
     transition: Option<String>,
     music_path: Option<String>,
     beat_sync: Option<bool>,
@@ -5096,8 +5215,16 @@ async fn build_themed_compilation(
 
     let comp_id = uuid::Uuid::new_v4().to_string();
     let comp_title = title
-        .or(title_card)
-        .filter(|s| !s.trim().is_empty())
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            title_card
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_string)
         .or_else(|| theme.as_ref().map(|t| format!("{} Montage", t)))
         .unwrap_or_else(|| "Highlight Montage".to_string());
     let output_path = comp_dir.join(format!("montage_{}.mp4", &comp_id[..8]));
@@ -5107,19 +5234,32 @@ async fn build_themed_compilation(
     let clean_music_path = music_path
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let resolved_title_card =
+        resolve_montage_title_card(include_title_card, title_card.as_deref(), &comp_title);
+    let clean_title_card_style = title_card_style
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "clip_paths": clip_paths,
         "output_path": output_path.to_string_lossy().to_string(),
         "transition": transition.unwrap_or_else(|| "fade".to_string()),
         "transition_duration": 0.35,
-        "title_card": &comp_title,
+        "title_card": resolved_title_card,
         "normalize_lufs": true,
         "music_path": clean_music_path,
         "beat_sync": beat_sync_enabled,
         "speed_ramp": speed_ramp_enabled,
         "clip_impacts_ms": clip_impacts_ms,
     });
+    if let Some(obj) = body.as_object_mut() {
+        if let Some(dur) = title_card_duration_s {
+            obj.insert("title_card_duration_s".to_string(), serde_json::json!(dur));
+        }
+        if let Some(style) = clean_title_card_style {
+            obj.insert("title_card_style".to_string(), serde_json::json!(style));
+        }
+    }
 
     let sidecar_clone = sidecar.clone();
     let res = tokio::task::spawn(async move {
@@ -5234,17 +5374,18 @@ fn list_files_with_exts(dir: &std::path::Path, exts: &[&str]) -> Vec<serde_json:
 }
 
 #[tauri::command]
-fn list_native_assets(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+async fn list_native_assets(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
     let app_data_dir = state
         .app_handle
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
-    let (stickers_dir, sfx_dir, music_dir) = ensure_native_asset_dirs(&app_data_dir);
+    let (stickers_dir, sfx_dir, music_dir, vfx_dir) = ensure_native_asset_dirs(&app_data_dir);
 
-    let local_stickers = list_files_with_exts(&stickers_dir, &["png", "gif", "webp", "jpg", "jpeg"]);
-    let local_sfx = list_files_with_exts(&sfx_dir, &["wav", "mp3", "ogg", "flac"]);
-    let local_music = list_files_with_exts(&music_dir, &["mp3", "wav", "ogg", "m4a", "flac"]);
+    let stickers_dir_str = stickers_dir.to_string_lossy().to_string();
+    let sfx_dir_str = sfx_dir.to_string_lossy().to_string();
+    let music_dir_str = music_dir.to_string_lossy().to_string();
+    let vfx_dir_str = vfx_dir.to_string_lossy().to_string();
 
     let builtin_meme_texts = serde_json::json!([
         { "id": "wait_for_it", "text": "WAIT FOR IT", "color": "#FFD700", "style": "pop" },
@@ -5257,13 +5398,51 @@ fn list_native_assets(state: tauri::State<'_, AppState>) -> Result<serde_json::V
         { "id": "gg", "text": "GG EZ", "color": "#7BED9F", "style": "bounce" },
     ]);
 
+    if let Some(sidecar) = SIDECAR_STATE.get().cloned() {
+        let query_path = format!(
+            "/assets/native?stickers_dir={}&sfx_dir={}&music_dir={}&vfx_dir={}",
+            urlencoding::encode(&stickers_dir_str),
+            urlencoding::encode(&sfx_dir_str),
+            urlencoding::encode(&music_dir_str),
+            urlencoding::encode(&vfx_dir_str),
+        );
+        if let Ok(mut res) =
+            clipper::sidecar::sidecar_request(&sidecar, "GET", &query_path, None).await
+        {
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("stickers_dir".to_string(), serde_json::json!(&stickers_dir_str));
+                obj.insert("sfx_dir".to_string(), serde_json::json!(&sfx_dir_str));
+                obj.insert("music_dir".to_string(), serde_json::json!(&music_dir_str));
+                obj.insert("vfx_dir".to_string(), serde_json::json!(&vfx_dir_str));
+                if !obj.contains_key("builtin_meme_texts") {
+                    obj.insert("builtin_meme_texts".to_string(), builtin_meme_texts.clone());
+                }
+                if !obj.contains_key("local_vfx") {
+                    let local_vfx = list_files_with_exts(
+                        &vfx_dir,
+                        &["mp4", "webm", "mov", "gif", "png", "webp"],
+                    );
+                    obj.insert("local_vfx".to_string(), serde_json::json!(local_vfx));
+                }
+            }
+            return Ok(res);
+        }
+    }
+
+    let local_stickers = list_files_with_exts(&stickers_dir, &["png", "gif", "webp", "jpg", "jpeg"]);
+    let local_sfx = list_files_with_exts(&sfx_dir, &["wav", "mp3", "ogg", "flac"]);
+    let local_music = list_files_with_exts(&music_dir, &["mp3", "wav", "ogg", "m4a", "flac"]);
+    let local_vfx = list_files_with_exts(&vfx_dir, &["mp4", "webm", "mov", "gif", "png", "webp"]);
+
     Ok(serde_json::json!({
-        "stickers_dir": stickers_dir.to_string_lossy().to_string(),
-        "sfx_dir": sfx_dir.to_string_lossy().to_string(),
-        "music_dir": music_dir.to_string_lossy().to_string(),
+        "stickers_dir": stickers_dir_str,
+        "sfx_dir": sfx_dir_str,
+        "music_dir": music_dir_str,
+        "vfx_dir": vfx_dir_str,
         "local_stickers": local_stickers,
         "local_sfx": local_sfx,
         "local_music": local_music,
+        "local_vfx": local_vfx,
         "builtin_meme_texts": builtin_meme_texts,
     }))
 }
@@ -5412,6 +5591,90 @@ fn delete_speaker_profile(
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
     delete_speaker_profile_in_db(&state.db, &speaker_id)
+}
+
+#[tauri::command]
+async fn enroll_user_voice(
+    audio_path: Option<String>,
+    audio_base64: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let sidecar = SIDECAR_STATE
+        .get()
+        .ok_or("Clip processing unavailable. Check Settings for status.")?;
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let _ = std::fs::create_dir_all(&app_data_dir);
+    let vp_path = voiceprint_file_path(&app_data_dir);
+    let vp_path_str = vp_path.to_string_lossy().to_string();
+
+    let body = serde_json::json!({
+        "audio_path": audio_path,
+        "audio_base64": audio_base64,
+        "start_ms": start_ms,
+        "end_ms": end_ms,
+        "save_path": &vp_path_str,
+    });
+
+    let sidecar_clone = sidecar.clone();
+    let res = tokio::task::spawn(async move {
+        clipper::sidecar::sidecar_request(&sidecar_clone, "POST", "/voice/enroll", Some(body)).await
+    })
+    .await
+    .map_err(|e| format!("Task error: {}", e))??;
+
+    let sample_duration_s = res.get("sample_duration_s").and_then(|v| v.as_f64());
+    let updated_at = res
+        .get("updated_at")
+        .or_else(|| res.get("created_at"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let returned_path = res
+        .get("path")
+        .or_else(|| res.get("save_path"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or(vp_path_str);
+
+    Ok(serde_json::json!({
+        "enrolled": true,
+        "sample_duration_s": sample_duration_s,
+        "updated_at": updated_at,
+        "path": returned_path,
+    }))
+}
+
+#[tauri::command]
+fn get_voice_enrollment_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    Ok(read_voice_enrollment_status(&app_data_dir, &state.db))
+}
+
+#[tauri::command]
+fn clear_user_voice(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let vp_path = voiceprint_file_path(&app_data_dir);
+    if vp_path.exists() {
+        std::fs::remove_file(&vp_path)
+            .map_err(|e| format!("Failed to remove voiceprint: {}", e))?;
+    }
+    Ok(read_voice_enrollment_status(&app_data_dir, &state.db))
 }
 
 async fn export_ready_pack_inner(
@@ -5919,6 +6182,8 @@ pub fn run() {
             scan_bloatware,
             shell_open,
             list_clips,
+            get_clip_status_counts,
+            list_pending_review_clips,
             get_clip,
             update_clip_status,
             submit_clip_feedback,
@@ -5954,6 +6219,9 @@ pub fn run() {
             list_speaker_profiles,
             save_speaker_profile,
             delete_speaker_profile,
+            enroll_user_voice,
+            get_voice_enrollment_status,
+            clear_user_voice,
             export_ready_pack,
             proxy_giphy_text,
             batch_schedule_approved,
@@ -6301,5 +6569,84 @@ mod job_lifecycle_tests {
         let err = validate_single_game_montage(&mixed).unwrap_err();
         assert!(err.contains("single game"), "unexpected error: {}", err);
         assert!(err.contains("league") && err.contains("pubg"), "unexpected error: {}", err);
+    }
+
+    #[test]
+    fn resolve_montage_title_card_honors_explicit_flag_and_omits_by_default() {
+        assert_eq!(
+            resolve_montage_title_card(Some(false), Some("Explicit Title"), "Fallback Title"),
+            None
+        );
+        assert_eq!(
+            resolve_montage_title_card(Some(false), None, "Fallback Title"),
+            None
+        );
+        assert_eq!(
+            resolve_montage_title_card(None, None, "Fallback Title"),
+            None
+        );
+        assert_eq!(
+            resolve_montage_title_card(None, Some("   "), "Fallback Title"),
+            None
+        );
+        assert_eq!(
+            resolve_montage_title_card(None, Some("E2E Montage"), "Fallback Title"),
+            Some("E2E Montage".to_string())
+        );
+        assert_eq!(
+            resolve_montage_title_card(Some(true), None, "Fallback Title"),
+            Some("Fallback Title".to_string())
+        );
+        assert_eq!(
+            resolve_montage_title_card(Some(true), Some("Custom Intro"), "Fallback Title"),
+            Some("Custom Intro".to_string())
+        );
+    }
+
+    #[test]
+    fn voice_enrollment_status_and_vfx_dir_behave_as_expected() {
+        let dir = std::env::temp_dir().join(format!("gp_vp_vfx_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+
+        let (_stickers, _sfx, _music, vfx) = ensure_native_asset_dirs(&dir);
+        assert!(vfx.is_dir(), "vfx dir should be created");
+
+        let before = read_voice_enrollment_status(&dir, &db);
+        assert_eq!(before["enrolled"], false);
+        assert_eq!(before["caption_color_mode"], "simple");
+        assert_eq!(before["custom_glossary"], "");
+
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('caption_color_mode', 'squad')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('custom_glossary', 'pentakill, baron, one-tap')",
+                [],
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            voiceprint_file_path(&dir),
+            serde_json::json!({
+                "sample_duration_s": 8.5,
+                "updated_at": "2026-12-01T18:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let after = read_voice_enrollment_status(&dir, &db);
+        assert_eq!(after["enrolled"], true);
+        assert_eq!(after["sample_duration_s"], 8.5);
+        assert_eq!(after["updated_at"], "2026-12-01T18:00:00Z");
+        assert_eq!(after["caption_color_mode"], "squad");
+        assert_eq!(after["custom_glossary"], "pentakill, baron, one-tap");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

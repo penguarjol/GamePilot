@@ -6,6 +6,7 @@ from typing import Optional
 
 _STICKER_EXTS = {".gif", ".webp", ".png"}
 _AUDIO_EXTS = {".mp3", ".wav", ".ogg"}
+_VFX_EXTS = {".mov", ".webm", ".mp4", ".gif"}
 
 
 NATIVE_MEME_TEXTS: list[dict] = [
@@ -287,8 +288,9 @@ def list_native_assets(
     stickers_dir: Optional[str] = None,
     sfx_dir: Optional[str] = None,
     music_dir: Optional[str] = None,
+    vfx_dir: Optional[str] = None,
 ) -> dict:
-    """Return zero-key built-in meme texts, badges, bundled SFX, and user local media assets."""
+    """Return zero-key built-in meme texts, badges, VFX presets, bundled SFX, and user local media assets."""
     local_stickers = _scan_dir(stickers_dir, _STICKER_EXTS, source="local")
 
     sfx_items = _scan_dir(_bundled_sfx_dir(), _AUDIO_EXTS, source="bundled")
@@ -300,14 +302,19 @@ def list_native_assets(
             sfx_items.append(item)
 
     local_music = _scan_dir(music_dir, _AUDIO_EXTS, source="local")
+    local_vfx = _scan_dir(vfx_dir, _VFX_EXTS, source="local")
 
     from processing.vfx import BUILTIN_VFX_PRESETS
 
     return {
         "meme_texts": [dict(m) for m in NATIVE_MEME_TEXTS],
         "badges": [dict(b) for b in NATIVE_BADGES],
-        "vfx_presets": [dict(v) for v in BUILTIN_VFX_PRESETS],
+        "vfx_presets": [
+            {**dict(v), "label": str(v.get("label") or v.get("name") or v.get("id") or "")}
+            for v in BUILTIN_VFX_PRESETS
+        ],
         "local_stickers": local_stickers,
         "local_sfx": sfx_items,
         "local_music": local_music,
+        "local_vfx": local_vfx,
     }

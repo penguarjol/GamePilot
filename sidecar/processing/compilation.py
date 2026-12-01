@@ -50,9 +50,72 @@ def _probe_video_geometry(video_path: str) -> tuple[int, int, float, float]:
         cap.release()
 
 
-def _write_title_card_ass(title_text: str, width: int, height: int, ass_path: Path) -> None:
+_VALID_TITLE_CARD_STYLES = {"minimal", "cinematic", "kinetic"}
+
+
+def _fmt_ass_ts(seconds: float) -> str:
+    s = max(0.0, float(seconds))
+    hrs = int(s // 3600)
+    mins = int((s % 3600) // 60)
+    secs = s % 60.0
+    return f"{hrs:d}:{mins:02d}:{secs:05.2f}"
+
+
+def _write_title_card_ass(
+    title_text: str,
+    width: int,
+    height: int,
+    ass_path: Path,
+    duration_s: float = 2.0,
+    style: str = "cinematic",
+) -> None:
     safe_title = _sanitize_ass_text(title_text.strip())
-    font_size = 64 if width >= height else 56
+    tc_dur = max(1.0, min(5.0, float(duration_s or 2.0)))
+    tc_style = str(style or "cinematic").strip().lower()
+    if tc_style not in _VALID_TITLE_CARD_STYLES:
+        tc_style = "cinematic"
+
+    dur_ms = int(round(tc_dur * 1000))
+    end_ts = _fmt_ass_ts(tc_dur)
+
+    if tc_style == "minimal":
+        font_name = "Arial"
+        font_size = 54 if width >= height else 46
+        primary = "&H00FFFFFF"
+        outline_col = "&H00000000"
+        spacing = 2
+        outline = 2
+        shadow = 0
+        anim_tag = r"\fad(200,200)"
+        display = safe_title
+    elif tc_style == "kinetic":
+        font_name = "Impact"
+        font_size = 82 if width >= height else 68
+        primary = "&H0015CCFA"
+        outline_col = "&H00000000"
+        spacing = 3
+        outline = 5
+        shadow = 2
+        anim_tag = (
+            r"\fscx165\fscy165"
+            r"\t(0,180,\fscx95\fscy95)"
+            r"\t(180,300,\fscx103\fscy103)"
+            r"\t(300,440,\fscx100\fscy100)"
+            r"\fad(80,220)"
+        )
+        display = safe_title.upper()
+    else:  # cinematic
+        font_name = "Arial"
+        font_size = 66 if width >= height else 56
+        primary = "&H00F2F7FF"
+        outline_col = "&H0005070C"
+        spacing = 6
+        outline = 3
+        shadow = 2
+        fade_ms = min(400, max(180, int(dur_ms * 0.22)))
+        anim_tag = f"\\fscx95\\fscy95\\t(0,{dur_ms},\\fscx106\\fscy106)\\fad({fade_ms},{fade_ms})"
+        display = safe_title.upper()
+
     content = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
@@ -63,10 +126,10 @@ def _write_title_card_ass(title_text: str, width: int, height: int, ass_path: Pa
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Title,Arial,{font_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,2,0,1,3,1,5,60,60,40,1\n\n"
+        f"Style: Title,{font_name},{font_size},{primary},{primary},{outline_col},&H80000000,-1,0,0,0,100,100,{spacing},0,1,{outline},{shadow},5,60,60,40,1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
-        f"Dialogue: 0,0:00:00.00,0:00:02.00,Title,,0,0,0,,{{\\fad(250,250)}}{safe_title}\n"
+        f"Dialogue: 0,0:00:00.00,{end_ts},Title,,0,0,0,,{{{anim_tag}}}{display}\n"
     )
     ass_path.write_text(content, encoding="utf-8")
 
@@ -77,18 +140,33 @@ def _generate_title_card_clip(
     height: int,
     fps: int,
     output_path: Path,
+    duration_s: float = 2.0,
+    style: str = "cinematic",
 ) -> None:
-    """Create a 2-second dark-slate title card clip matching target resolution/fps/audio."""
+    """Create a styled intro title card clip matching target resolution/fps/audio."""
+    tc_dur = max(1.0, min(5.0, float(duration_s or 2.0)))
+    tc_style = str(style or "cinematic").strip().lower()
+    if tc_style not in _VALID_TITLE_CARD_STYLES:
+        tc_style = "cinematic"
+
+    bg_color = (
+        "#09090b" if tc_style == "minimal"
+        else ("#0e0918" if tc_style == "kinetic" else "#07090f")
+    )
     ass_tmp = Path(tempfile.mktemp(suffix=".ass", prefix="gp_title_"))
     try:
-        _write_title_card_ass(title_text, width, height, ass_tmp)
-        vf = f"ass='{_escape_ffmpeg_filter_path(ass_tmp)}',format=yuv420p"
+        _write_title_card_ass(title_text, width, height, ass_tmp, duration_s=tc_dur, style=tc_style)
+        ass_filter = f"ass='{_escape_ffmpeg_filter_path(ass_tmp)}'"
+        if tc_style == "cinematic":
+            vf = f"vignette=PI/4,{ass_filter},format=yuv420p"
+        else:
+            vf = f"{ass_filter},format=yuv420p"
         last_err = ""
         for enc_args in _video_encoder_candidates("h264", high_quality=False):
             cmd = [
                 "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
-                "-f", "lavfi", "-i", f"color=c=#09090b:s={width}x{height}:d=2:r={fps}",
-                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=2",
+                "-f", "lavfi", "-i", f"color=c={bg_color}:s={width}x{height}:d={tc_dur:.3f}:r={fps}",
+                "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={tc_dur:.3f}",
                 "-vf", vf,
                 *enc_args,
                 "-pix_fmt", "yuv420p",
@@ -602,6 +680,8 @@ def build_themed_compilation(
     transition: str = "fade",
     transition_duration: float = 0.4,
     title_card: Optional[str] = None,
+    title_card_duration_s: float = 2.0,
+    title_card_style: str = "cinematic",
     normalize_lufs: bool = True,
     music_path: Optional[str] = None,
     beat_sync: bool = False,
@@ -643,11 +723,26 @@ def build_themed_compilation(
         clip_impact_s_list: list[float] = []
         did_speed_ramp = False
 
-        if title_card and str(title_card).strip():
+        clean_title = str(title_card).strip() if title_card is not None else ""
+        has_title_card = bool(clean_title)
+        tc_dur = max(1.0, min(5.0, float(title_card_duration_s or 2.0))) if has_title_card else 0.0
+        tc_style = str(title_card_style or "cinematic").strip().lower()
+        if tc_style not in _VALID_TITLE_CARD_STYLES:
+            tc_style = "cinematic"
+
+        if has_title_card:
             tc_path = tmp_dir / "00_title_card.mp4"
-            _generate_title_card_clip(str(title_card).strip(), target_w, target_h, target_fps, tc_path)
+            _generate_title_card_clip(
+                clean_title,
+                target_w,
+                target_h,
+                target_fps,
+                tc_path,
+                duration_s=tc_dur,
+                style=tc_style,
+            )
             segments.append(tc_path)
-            seg_durs.append(2.0)
+            seg_durs.append(tc_dur)
 
         for idx, clip_p in enumerate(valid_paths):
             norm_p = tmp_dir / f"seg_{idx + 1:03d}.mp4"
@@ -686,7 +781,7 @@ def build_themed_compilation(
         if did_beat_sync and beats_info is not None:
             total_est = sum(seg_durs) + 10.0
             beat_targets = _extend_beat_targets(beats_info, horizon_s=total_est)
-            cur_pos_s = 2.0 if (title_card and str(title_card).strip()) else 0.0
+            cur_pos_s = tc_dur if has_title_card else 0.0
             for list_i, seg_i in enumerate(clip_seg_indices):
                 seg_dur = seg_durs[seg_i]
                 imp_s = clip_impact_s_list[list_i]
@@ -750,6 +845,7 @@ def build_themed_compilation(
             "beat_synced": did_beat_sync,
             "bpm": round(detected_bpm, 2),
             "speed_ramped": did_speed_ramp,
+            "title_card_used": has_title_card,
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

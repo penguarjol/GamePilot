@@ -992,3 +992,185 @@ def score_clips_with_ollama(
         final_model = active_vision_model or model_name
         progress_cb(1.0, f"Scored {scored_count} / {total} clips with {final_model}")
     return clips, scored_count > 0
+
+
+def _collect_proofread_vocab(
+    game_skill: Optional[dict] = None,
+    custom_glossary: Optional[str] = None,
+) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: object) -> None:
+        txt = " ".join(str(raw or "").strip().strip("\"'").split())
+        if not txt:
+            return
+        low = txt.lower()
+        if low not in seen:
+            seen.add(low)
+            terms.append(txt)
+
+    if custom_glossary and str(custom_glossary).strip():
+        import re
+        for part in re.split(r"[,;\n|]+", str(custom_glossary)):
+            _add(part)
+
+    if isinstance(game_skill, dict):
+        for key in ("kill_keywords", "fail_keywords", "hype_keywords"):
+            raw_list = game_skill.get(key)
+            if isinstance(raw_list, (list, tuple)):
+                for item in raw_list[:12]:
+                    _add(item)
+
+    return terms[:40]
+
+
+def _is_valid_proofread_rewrite(orig_text: str, new_text: str) -> bool:
+    if not new_text or "\n" in new_text or "\r" in new_text:
+        return False
+    orig_len = len(orig_text)
+    new_len = len(new_text)
+    if orig_len == 0:
+        return False
+    max_len = max(12, int(orig_len * 2.5))
+    if new_len > max_len:
+        return False
+    if orig_len >= 10 and new_len < int(orig_len * 0.3):
+        return False
+    return True
+
+
+def proofread_caption_segments(
+    segments: list[dict],
+    game_label: str,
+    ollama_url: str,
+    model_name: str = "qwen3:8b",
+    game_skill: Optional[dict] = None,
+    custom_glossary: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
+) -> list[dict]:
+    """Proofread Whisper caption lines via local Ollama while strictly locking timestamps and speakers.
+
+    Fixes only misheard gaming slang, homophones, and punctuation/capitalization. Never adds,
+    removes, merges, or alters `start`, `end`, or `speaker_id`. Falls back cleanly on errors.
+    """
+    if not segments:
+        return []
+
+    out = [dict(seg) if isinstance(seg, dict) else seg for seg in segments]
+    if not ollama_url:
+        return out
+
+    resolved_model = _check_ollama_model(ollama_url, model_name)
+    if not resolved_model:
+        return out
+
+    from .gpu_gate import acquire_gpu_stage
+
+    base = ollama_url.rstrip("/")
+    clean_game = str(game_label or "Gaming").strip() or "Gaming"
+    vocab = _collect_proofread_vocab(game_skill=game_skill, custom_glossary=custom_glossary)
+    vocab_line = f"\nDomain glossary / terms to prefer: {', '.join(vocab)}\n" if vocab else "\n"
+
+    sys_prompt = (
+        f"You are a strict timestamp-locked gaming caption proofreader for {clean_game}.\n"
+        "RULES:\n"
+        "- Fix ONLY misheard gaming slang, homophones, game/character/item/map names, and punctuation/capitalization.\n"
+        "- NEVER add, remove, merge, split, or fabricate lines.\n"
+        "- NEVER invent extra words, commentary, or explanations.\n"
+        "- Keep every line index `i` identical to the input.\n"
+        "- If a line is already accurate, return it unchanged.\n"
+        f"{vocab_line}"
+        'Respond ONLY with valid JSON: {"lines": [{"i": 0, "text": "..."}]}'
+    )
+
+    chunk_size = 35
+    try:
+        with acquire_gpu_stage("ollama", ollama_url=ollama_url, cancel_event=cancel_event):
+            for start_idx in range(0, len(out), chunk_size):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("Cancelled by user")
+
+                chunk = out[start_idx:start_idx + chunk_size]
+                numbered: list[dict] = []
+                idx_to_global: dict[int, int] = {}
+                for local_i, seg in enumerate(chunk):
+                    if not isinstance(seg, dict):
+                        continue
+                    orig_txt = str(seg.get("text") or "").strip()
+                    if not orig_txt:
+                        continue
+                    numbered.append({"i": local_i, "text": orig_txt})
+                    idx_to_global[local_i] = start_idx + local_i
+
+                if not numbered:
+                    continue
+
+                user_prompt = (
+                    "Proofread these caption lines without changing line count or indices:\n"
+                    + json.dumps({"lines": numbered}, ensure_ascii=False)
+                )
+                payload = json.dumps({
+                    "model": resolved_model,
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    "stream": False,
+                    "think": False,
+                    "format": "json",
+                    "keep_alive": "2m",
+                    "options": {
+                        "temperature": 0.1,
+                        "num_predict": min(2048, max(256, 64 * len(numbered))),
+                    },
+                }).encode("utf-8")
+
+                req = urllib.request.Request(
+                    f"{base}/api/chat",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    body = _urlopen_cancellable(req, timeout_s=35, cancel_event=cancel_event)
+                    raw = json.loads(body.decode("utf-8"))
+                    content = raw.get("message", {}).get("content", "")
+                    if not content:
+                        continue
+                    parsed = json.loads(content)
+                except InterruptedError:
+                    raise
+                except Exception:
+                    continue
+
+                lines = parsed.get("lines") if isinstance(parsed, dict) else None
+                if not isinstance(lines, list):
+                    continue
+
+                seen_local: set[int] = set()
+                for item in lines:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_i = item.get("i")
+                    if isinstance(raw_i, bool) or raw_i is None:
+                        continue
+                    try:
+                        local_i = int(raw_i)
+                    except (TypeError, ValueError):
+                        continue
+                    if local_i not in idx_to_global or local_i in seen_local:
+                        continue
+                    seen_local.add(local_i)
+
+                    global_i = idx_to_global[local_i]
+                    orig_txt = str(out[global_i].get("text") or "").strip()
+                    new_txt = str(item.get("text") or "").strip()
+                    if _is_valid_proofread_rewrite(orig_txt, new_txt):
+                        out[global_i]["text"] = new_txt
+    except InterruptedError:
+        raise
+    except Exception:
+        return out
+
+    return out

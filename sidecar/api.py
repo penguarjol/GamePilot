@@ -67,6 +67,10 @@ class DetectRequest(BaseModel):
     giphy_api_key: Optional[str] = None
     brand_preset: Optional[dict] = None
     speaker_profiles: Optional[list[dict]] = None
+    voiceprint_path: Optional[str] = None
+    caption_color_mode: str = "simple"
+    custom_glossary: Optional[str] = None
+    proofread_captions: bool = True
 
 
 class DetectResponse(BaseModel):
@@ -113,6 +117,7 @@ class ProcessRequest(BaseModel):
     meme_text: Optional[str] = None
     meme_text_start_s: Optional[float] = None
     speaker_profiles: Optional[list[dict]] = None
+    camera_shake: bool = False
 
 
 class ProcessResponse(BaseModel):
@@ -200,6 +205,10 @@ def _detect_kwargs(req: DetectRequest, **extra) -> dict:
         "giphy_api_key": req.giphy_api_key,
         "brand_preset": req.brand_preset,
         "speaker_profiles": req.speaker_profiles,
+        "voiceprint_path": req.voiceprint_path,
+        "caption_color_mode": req.caption_color_mode,
+        "custom_glossary": req.custom_glossary,
+        "proofread_captions": req.proofread_captions,
     }
     payload.update(extra)
     return payload
@@ -388,6 +397,7 @@ async def process_clip(req: ProcessRequest):
         meme_text=req.meme_text,
         meme_text_start_s=req.meme_text_start_s,
         speaker_profiles=req.speaker_profiles,
+        camera_shake=req.camera_shake,
     )
     return ProcessResponse(**result)
 
@@ -477,6 +487,7 @@ async def render_preview_endpoint(req: ProcessRequest):
         meme_text=req.meme_text,
         meme_text_start_s=req.meme_text_start_s,
         speaker_profiles=req.speaker_profiles,
+        camera_shake=req.camera_shake,
     )
     return {"preview_path": result["output_path"], "duration_ms": result["duration_ms"]}
 
@@ -775,11 +786,21 @@ class CompileRequest(BaseModel):
     transition: str = "fade"
     transition_duration: float = 0.4
     title_card: Optional[str] = None
+    title_card_duration_s: float = 2.0
+    title_card_style: str = "cinematic"
     normalize_lufs: bool = True
     music_path: Optional[str] = None
     beat_sync: bool = False
     speed_ramp: bool = False
     clip_impacts_ms: Optional[list[int]] = None
+
+
+class VoiceEnrollRequest(BaseModel):
+    audio_path: Optional[str] = None
+    audio_base64: Optional[str] = None
+    start_ms: Optional[int] = None
+    end_ms: Optional[int] = None
+    save_path: Optional[str] = None
 
 
 class PeakThumbnailRequest(BaseModel):
@@ -862,6 +883,8 @@ async def compile_montage_endpoint(req: CompileRequest):
             transition=req.transition,
             transition_duration=req.transition_duration,
             title_card=req.title_card,
+            title_card_duration_s=req.title_card_duration_s,
+            title_card_style=req.title_card_style,
             normalize_lufs=req.normalize_lufs,
             music_path=req.music_path,
             beat_sync=req.beat_sync,
@@ -911,6 +934,7 @@ async def native_assets_endpoint(
     stickers_dir: Optional[str] = None,
     sfx_dir: Optional[str] = None,
     music_dir: Optional[str] = None,
+    vfx_dir: Optional[str] = None,
 ):
     from processing.native_assets import list_native_assets
 
@@ -918,7 +942,26 @@ async def native_assets_endpoint(
         stickers_dir=stickers_dir,
         sfx_dir=sfx_dir,
         music_dir=music_dir,
+        vfx_dir=vfx_dir,
     )
+
+
+@app.post("/voice/enroll", dependencies=[Depends(verify_token)])
+async def voice_enroll_endpoint(req: VoiceEnrollRequest):
+    import asyncio
+    from detection.diarization import extract_voiceprint
+
+    try:
+        return await asyncio.to_thread(
+            extract_voiceprint,
+            audio_path=req.audio_path,
+            audio_base64=req.audio_base64,
+            start_ms=req.start_ms,
+            end_ms=req.end_ms,
+            save_path=req.save_path,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 # ── Self-Test ────────────────────────────────────────────────────────────────

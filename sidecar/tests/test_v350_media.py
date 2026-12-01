@@ -128,7 +128,7 @@ class NativeAssetsTests(unittest.TestCase):
 
             self.assertEqual(
                 set(assets.keys()),
-                {"meme_texts", "badges", "local_stickers", "local_sfx", "local_music", "vfx_presets"},
+                {"meme_texts", "badges", "local_stickers", "local_sfx", "local_music", "vfx_presets", "local_vfx"},
             )
             self.assertEqual(len(assets["meme_texts"]), len(NATIVE_MEME_TEXTS))
             self.assertEqual(len(assets["badges"]), len(NATIVE_BADGES))

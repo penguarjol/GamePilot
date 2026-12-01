@@ -26,6 +26,16 @@ pub struct Clip {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClipStatusCounts {
+    pub total: i64,
+    pub pending_review: i64,
+    pub approved: i64,
+    pub rejected: i64,
+    pub posted: i64,
+    pub processed: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipSignal {
     pub id: String,
@@ -117,6 +127,81 @@ pub fn list_clips(db: &Database, game_id: Option<&str>, status: Option<&str>, li
         conditions.join(" AND "),
         limit,
     );
+
+    let mut stmt = conn.prepare(&query).map_err(|e| format!("DB error: {}", e))?;
+    let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
+
+    let clips = stmt
+        .query_map(param_refs.as_slice(), row_to_clip)
+        .map_err(|e| format!("Query error: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+
+    Ok(clips)
+}
+
+pub fn get_clip_status_counts(db: &Database) -> Result<ClipStatusCounts, String> {
+    let conn = db.conn()?;
+    let mut stmt = conn
+        .prepare("SELECT status, COUNT(*) FROM clips GROUP BY status")
+        .map_err(|e| format!("DB error: {}", e))?;
+
+    let mut counts = ClipStatusCounts {
+        total: 0,
+        pending_review: 0,
+        approved: 0,
+        rejected: 0,
+        posted: 0,
+        processed: 0,
+    };
+
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+        .map_err(|e| format!("Query error: {}", e))?;
+
+    for row in rows.flatten() {
+        let (status, count) = row;
+        counts.total += count;
+        match status.as_str() {
+            "detected" | "scored" => counts.pending_review += count,
+            "approved" => counts.approved += count,
+            "rejected" => counts.rejected += count,
+            "posted" => counts.posted += count,
+            "processed" => counts.processed += count,
+            _ => {}
+        }
+    }
+
+    Ok(counts)
+}
+
+pub fn list_pending_review_clips(
+    db: &Database,
+    game_id: Option<&str>,
+    limit: i64,
+) -> Result<Vec<Clip>, String> {
+    let conn = db.conn()?;
+    let clamped_limit = limit.max(1);
+    let cleaned_game = game_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let (query, params): (String, Vec<Box<dyn rusqlite::types::ToSql>>) =
+        if let Some(gid) = cleaned_game {
+            (
+                format!(
+                    "SELECT {} FROM clips WHERE status IN ('detected', 'scored') AND LOWER(game_id) = LOWER(?1) ORDER BY COALESCE(composite_score, 0) DESC, created_at DESC LIMIT ?2",
+                    CLIP_SELECT_COLS
+                ),
+                vec![Box::new(gid.to_string()), Box::new(clamped_limit)],
+            )
+        } else {
+            (
+                format!(
+                    "SELECT {} FROM clips WHERE status IN ('detected', 'scored') ORDER BY COALESCE(composite_score, 0) DESC, created_at DESC LIMIT ?1",
+                    CLIP_SELECT_COLS
+                ),
+                vec![Box::new(clamped_limit)],
+            )
+        };
 
     let mut stmt = conn.prepare(&query).map_err(|e| format!("DB error: {}", e))?;
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
@@ -259,7 +344,37 @@ pub fn infer_game_from_path(video_path: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::infer_game_from_path;
+    use super::{
+        create_clip, get_clip_status_counts, infer_game_from_path, list_pending_review_clips, Clip,
+        ClipStatusCounts,
+    };
+    use crate::db::Database;
+
+    fn make_test_clip(id: &str, game_id: Option<&str>, status: &str, score: Option<f64>) -> Clip {
+        Clip {
+            id: id.to_string(),
+            session_id: None,
+            game_id: game_id.map(str::to_string),
+            source_video: "vod.mp4".to_string(),
+            clip_path: None,
+            edited_clip_path: None,
+            start_time_ms: 0,
+            end_time_ms: 10_000,
+            duration_ms: Some(10_000),
+            status: status.to_string(),
+            composite_score: score,
+            decima_confidence: Some(0.8),
+            thumbnail_path: None,
+            title: Some(format!("Clip {}", id)),
+            transcript: None,
+            transcript_segments: None,
+            rationale: None,
+            mood_scores: None,
+            format_recommendation: None,
+            collection_theme: None,
+            created_at: String::new(),
+        }
+    }
 
     #[test]
     fn infers_game_from_medal_and_folder_paths() {
@@ -287,5 +402,49 @@ mod tests {
             infer_game_from_path(r"C:\Temp\random_recording.mp4"),
             None
         );
+    }
+
+    #[test]
+    fn pending_review_clips_and_status_counts_survive_more_than_50_approved_clips() {
+        let db = Database::open_in_memory().expect("in-memory db");
+
+        // Insert 3 pending clips first (lower scores than approved clips)
+        create_clip(&db, &make_test_clip("pend-1", Some("league"), "detected", Some(40.0))).unwrap();
+        create_clip(&db, &make_test_clip("pend-2", Some("League"), "scored", Some(72.0))).unwrap();
+        create_clip(&db, &make_test_clip("pend-3", Some("valorant"), "scored", Some(55.0))).unwrap();
+
+        // Insert 60 newer, higher-scoring approved clips + other statuses
+        for i in 0..60 {
+            create_clip(
+                &db,
+                &make_test_clip(&format!("appr-{}", i), Some("league"), "approved", Some(95.0)),
+            )
+            .unwrap();
+        }
+        create_clip(&db, &make_test_clip("rej-1", Some("league"), "rejected", Some(20.0))).unwrap();
+        create_clip(&db, &make_test_clip("post-1", Some("valorant"), "posted", Some(90.0))).unwrap();
+        create_clip(&db, &make_test_clip("proc-1", Some("cs2"), "processed", Some(80.0))).unwrap();
+
+        let counts = get_clip_status_counts(&db).unwrap();
+        assert_eq!(
+            counts,
+            ClipStatusCounts {
+                total: 66,
+                pending_review: 3,
+                approved: 60,
+                rejected: 1,
+                posted: 1,
+                processed: 1,
+            }
+        );
+
+        let all_pending = list_pending_review_clips(&db, None, 50).unwrap();
+        let pending_ids: Vec<&str> = all_pending.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(pending_ids, vec!["pend-2", "pend-3", "pend-1"]);
+
+        // Case-insensitive game filter
+        let league_pending = list_pending_review_clips(&db, Some("LEAGUE"), 50).unwrap();
+        let league_ids: Vec<&str> = league_pending.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(league_ids, vec!["pend-2", "pend-1"]);
     }
 }

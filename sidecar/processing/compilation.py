@@ -1,6 +1,7 @@
 """Highlight reel / montage compilation assembly."""
 from __future__ import annotations
 
+import hashlib
 import shutil
 import tempfile
 from pathlib import Path
@@ -423,9 +424,118 @@ def _detect_beats_numpy_fallback(wav_path: Path) -> dict:
     }
 
 
+_MUSIC_ANALYSIS_CACHE: dict[str, dict] = {}
+_MUSIC_CACHE_MAX_ENTRIES = 64
+
+
+def _hash_file_sha256(path: Path) -> str:
+    """Compute SHA-256 content hash of an audio file for in-memory beat-analysis caching."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _cache_put_music(key: str, value: dict) -> None:
+    if len(_MUSIC_ANALYSIS_CACHE) >= _MUSIC_CACHE_MAX_ENTRIES:
+        oldest_key = next(iter(_MUSIC_ANALYSIS_CACHE))
+        _MUSIC_ANALYSIS_CACHE.pop(oldest_key, None)
+    _MUSIC_ANALYSIS_CACHE[key] = dict(value)
+
+
+def prewarm_audio_models() -> bool:
+    """Prewarm librosa/scipy audio beat-tracking pipelines on sidecar startup."""
+    try:
+        import librosa
+        import numpy as np
+        from scipy import signal
+
+        sr = 22050
+        y = np.zeros(sr // 2, dtype=np.float32)
+        y[0] = 0.5
+        sos = signal.butter(4, [25.0, 220.0], btype="bandpass", fs=sr, output="sos")
+        _ = signal.sosfiltfilt(sos, y)
+        onset_env = librosa.onset.onset_strength(
+            y=y, sr=sr, fmin=25, fmax=220, n_mels=32, hop_length=256
+        )
+        _ = librosa.beat.beat_track(
+            onset_envelope=onset_env, sr=sr, hop_length=256, trim=False
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _snap_beats_to_subbass_kicks(
+    beat_times: list[float],
+    y_sub: "np.ndarray",
+    sr: int,
+    window_s: float = 0.025,
+) -> list[float]:
+    """Snap each candidate beat timestamp within ±25 ms to the local zero-phase sub-bass kick peak."""
+    import numpy as np
+
+    if not beat_times or y_sub.size == 0 or sr <= 0:
+        return beat_times
+
+    # 4 ms moving-average of |y_sub| isolates the crisp kick transient peak with zero phase lag
+    win_len = max(1, int(round(0.004 * sr)))
+    abs_sub = np.abs(y_sub).astype(np.float32)
+    if win_len > 1 and abs_sub.size >= win_len:
+        kernel = np.ones(win_len, dtype=np.float32) / float(win_len)
+        env = np.convolve(abs_sub, kernel, mode="same")
+    else:
+        env = abs_sub
+
+    noise_floor = float(np.percentile(env, 95)) * 0.15 if env.size > 16 else 0.0
+    half_win = max(1, int(round(window_s * sr)))
+    n = env.size
+
+    snapped: list[float] = []
+    for bt in beat_times:
+        center = int(round(bt * sr))
+        lo = max(0, center - half_win)
+        hi = min(n, center + half_win + 1)
+        if hi <= lo:
+            snapped.append(round(bt, 4))
+            continue
+        seg = env[lo:hi]
+        peak_i = int(np.argmax(seg))
+        if float(seg[peak_i]) > noise_floor:
+            snapped.append(round(float(lo + peak_i) / float(sr), 4))
+        else:
+            snapped.append(round(bt, 4))
+    return snapped
+
+
 def detect_music_beats(music_path: str) -> dict:
-    """Detect BPM, beat timestamps, and high-energy drop timestamps (librosa with pure-numpy fallback)."""
+    """Detect BPM, kick-snapped beat timestamps, and low-band RMS-step drop timestamps.
+
+    Uses sub-bass (25-220 Hz) mel onset strength + beat_track(trim=False) + ±25 ms zero-phase
+    sosfiltfilt kick-transient snap + in-memory SHA-256 track cache, with pure-NumPy fallback.
+    """
+    music_file = Path(str(music_path or "").strip())
+    cache_key: Optional[str] = None
+    if music_file.is_file():
+        try:
+            cache_key = f"beats:{_hash_file_sha256(music_file)}"
+            cached = _MUSIC_ANALYSIS_CACHE.get(cache_key)
+            if cached is not None:
+                return {
+                    **cached,
+                    "beat_timestamps": list(cached["beat_timestamps"]),
+                    "drop_timestamps": list(cached["drop_timestamps"]),
+                }
+        except OSError:
+            cache_key = None
+
     wav_tmp = Path(tempfile.mktemp(suffix=".wav", prefix="gp_beats_"))
+    decode_src = music_file
+    use_tmp_wav = False
     try:
         rc, err = _run_ffmpeg_drained([
             "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
@@ -433,19 +543,52 @@ def detect_music_beats(music_path: str) -> dict:
             "-vn", "-acodec", "pcm_s16le", "-ar", "22050", "-ac", "1",
             str(wav_tmp),
         ])
-        if rc != 0 or not wav_tmp.exists() or wav_tmp.stat().st_size < 100:
+        if rc == 0 and wav_tmp.exists() and wav_tmp.stat().st_size >= 100:
+            decode_src = wav_tmp
+            use_tmp_wav = True
+        elif music_file.suffix.lower() != ".wav" or not music_file.is_file():
             raise RuntimeError(f"Failed to decode audio for beat detection: {err[-250:]}")
 
         try:
             import librosa
             import numpy as np
+            from scipy import signal
 
-            y, sr = librosa.load(str(wav_tmp), sr=22050, mono=True)
+            y, sr = librosa.load(str(decode_src), sr=22050, mono=True)
             dur_s = float(len(y)) / float(sr) if sr else 0.0
-            tempo, beat_frames = librosa.beat.beat_track(y=y, sr=sr)
+            hop_length = 256
+
+            # Sub-bass 25-220 Hz onset strength + beat tracking (trim=False keeps first beat)
+            onset_env = librosa.onset.onset_strength(
+                y=y,
+                sr=sr,
+                fmin=25,
+                fmax=220,
+                n_mels=32,
+                hop_length=hop_length,
+            )
+            tempo, beat_frames = librosa.beat.beat_track(
+                onset_envelope=onset_env,
+                sr=sr,
+                hop_length=hop_length,
+                trim=False,
+            )
             bpm_raw = float(tempo[0]) if hasattr(tempo, "__len__") and len(tempo) > 0 else float(tempo)
             bpm = bpm_raw if 40.0 <= bpm_raw <= 240.0 else 120.0
-            beat_times = [round(float(t), 3) for t in librosa.frames_to_time(beat_frames, sr=sr).tolist()]
+            raw_beat_times = [
+                float(t)
+                for t in librosa.frames_to_time(beat_frames, sr=sr, hop_length=hop_length).tolist()
+            ]
+
+            # Zero-phase 25-220 Hz bandpass filter for kick-transient snapping & low-band drop detection
+            sos = signal.butter(4, [25.0, 220.0], btype="bandpass", fs=sr, output="sos")
+            if y.size > 32:
+                y_sub = signal.sosfiltfilt(sos, y).astype(np.float32)
+            else:
+                y_sub = y.astype(np.float32)
+
+            beat_times = _snap_beats_to_subbass_kicks(raw_beat_times, y_sub, sr=sr, window_s=0.025)
+            beat_times = [round(t, 3) for t in beat_times]
 
             if len(beat_times) < 2 and dur_s > 0.3:
                 period = 60.0 / bpm
@@ -455,35 +598,72 @@ def detect_music_beats(music_path: str) -> dict:
                     beat_times.append(round(t, 3))
                     t += period
 
-            # Bass-drop / high-energy onset detection via RMS + low-frequency emphasis
-            rms = librosa.feature.rms(y=y, frame_length=2048, hop_length=512)[0]
-            rms_times = librosa.frames_to_time(range(len(rms)), sr=sr, hop_length=512)
-            p85 = float(np.percentile(rms, 85)) if len(rms) > 4 else 0.0
+            # Low-band RMS-step drop detector (high sub-bass energy + sharp positive step)
+            rms = librosa.feature.rms(y=y_sub, frame_length=2048, hop_length=hop_length)[0]
+            rms_times = librosa.frames_to_time(range(len(rms)), sr=sr, hop_length=hop_length)
+            lookback = max(4, int(round(0.6 * sr / hop_length)))
+            rms_step = np.zeros_like(rms)
+            if len(rms) > lookback:
+                csum = np.concatenate([[0.0], np.cumsum(rms, dtype=np.float64)])
+                prev_mean = (csum[lookback:-1] - csum[: -(lookback + 1)]) / float(lookback)
+                rms_step[lookback:] = np.maximum(0.0, rms[lookback:] - prev_mean[: len(rms) - lookback])
+
+            p80_rms = float(np.percentile(rms, 80)) if len(rms) > 4 else 0.0
+            p85_step = float(np.percentile(rms_step, 85)) if len(rms_step) > 4 else 0.0
             drops: list[float] = []
             last_t = -1.0
             for idx in range(1, len(rms) - 1):
                 t_val = float(rms_times[idx])
                 if (
                     t_val - last_t >= 0.8
-                    and rms[idx] >= p85
-                    and rms[idx] >= rms[idx - 1]
-                    and rms[idx] >= rms[idx + 1]
+                    and rms[idx] >= p80_rms
+                    and rms_step[idx] >= p85_step
+                    and rms_step[idx] > 1e-4
+                    and rms_step[idx] >= rms_step[idx - 1]
+                    and rms_step[idx] >= rms_step[idx + 1]
                 ):
+                    # Snap drop to nearest beat within 60 ms for tight visual/audio lock
+                    if beat_times:
+                        nearest_b = min(beat_times, key=lambda b: abs(b - t_val))
+                        if abs(nearest_b - t_val) <= 0.06:
+                            t_val = nearest_b
                     drops.append(round(t_val, 3))
                     last_t = t_val
+
+            if not drops:
+                p85_rms = float(np.percentile(rms, 85)) if len(rms) > 4 else 0.0
+                last_t = -1.0
+                for idx in range(1, len(rms) - 1):
+                    t_val = float(rms_times[idx])
+                    if (
+                        t_val - last_t >= 0.8
+                        and rms[idx] >= p85_rms
+                        and rms[idx] >= rms[idx - 1]
+                        and rms[idx] >= rms[idx + 1]
+                    ):
+                        drops.append(round(t_val, 3))
+                        last_t = t_val
+
             if not drops:
                 drops = beat_times[::2] if len(beat_times) >= 2 else list(beat_times)
 
-            return {
+            result = {
                 "bpm": round(bpm, 2),
                 "beat_timestamps": beat_times,
                 "drop_timestamps": drops,
                 "duration_s": round(dur_s, 3),
             }
         except Exception:
-            return _detect_beats_numpy_fallback(wav_tmp)
+            result = _detect_beats_numpy_fallback(decode_src)
+
+        if cache_key is not None:
+            _cache_put_music(cache_key, result)
+        return result
     finally:
-        wav_tmp.unlink(missing_ok=True)
+        if use_tmp_wav:
+            wav_tmp.unlink(missing_ok=True)
+        else:
+            wav_tmp.unlink(missing_ok=True)
 
 
 def analyze_music_track(music_path: str) -> dict:
@@ -491,6 +671,20 @@ def analyze_music_track(music_path: str) -> dict:
     music_file = Path(str(music_path or "").strip())
     if not str(music_path or "").strip() or not music_file.is_file():
         raise FileNotFoundError(f"Music track not found: {music_path}")
+
+    cache_key: Optional[str] = None
+    try:
+        cache_key = f"analyze:{_hash_file_sha256(music_file)}"
+        cached = _MUSIC_ANALYSIS_CACHE.get(cache_key)
+        if cached is not None:
+            return {
+                **cached,
+                "path": str(music_file),
+                "beat_times_s": list(cached["beat_times_s"]),
+                "drop_times_s": list(cached["drop_times_s"]),
+            }
+    except OSError:
+        cache_key = None
 
     try:
         beats_info = detect_music_beats(str(music_file))
@@ -518,7 +712,7 @@ def analyze_music_track(music_path: str) -> dict:
     else:
         recommended_clip_count = 1
 
-    return {
+    analysis = {
         "path": str(music_file),
         "duration_s": duration_s,
         "bpm": bpm,
@@ -528,6 +722,9 @@ def analyze_music_track(music_path: str) -> dict:
         "recommended_clip_count": recommended_clip_count,
         "recommended_cut_len_s": recommended_cut_len_s,
     }
+    if cache_key is not None:
+        _cache_put_music(cache_key, analysis)
+    return analysis
 
 
 def _compute_speed_ramp_plan(
@@ -692,6 +889,69 @@ def _mix_music_into_montage(
         raise RuntimeError(f"Music mix compilation failed: {err[-300:]}")
 
 
+def _mix_music_and_synth_into_montage(
+    stitched_path: Path,
+    synth_wav_path: Path,
+    output_path: Path,
+    montage_dur_s: float,
+    music_path: Optional[Path] = None,
+) -> None:
+    """Mix synthesized beat FX (+ optional music ducked -4 dB) with loudnorm=I=-14:TP=-1.0."""
+    dur_trim = max(0.5, montage_dur_s)
+    if music_path is not None:
+        fc = [
+            "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[game_a]",
+            (
+                f"[1:a:0]atrim=0:{dur_trim:.3f},asetpts=PTS-STARTPTS,"
+                "aformat=sample_rates=48000:channel_layouts=stereo,volume=-4dB[mus_a]"
+            ),
+            (
+                f"[2:a:0]atrim=0:{dur_trim:.3f},asetpts=PTS-STARTPTS,"
+                "aformat=sample_rates=48000:channel_layouts=stereo[fx_a]"
+            ),
+            "[game_a][mus_a][fx_a]amix=inputs=3:duration=first:dropout_transition=2:normalize=0[mixed_a]",
+            "[mixed_a]loudnorm=I=-14:TP=-1.0:LRA=11[aout]",
+        ]
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+            "-i", str(stitched_path),
+            "-stream_loop", "-1", "-i", str(music_path),
+            "-i", str(synth_wav_path),
+            "-filter_complex", ";".join(fc),
+            "-map", "0:v:0",
+            "-map", "[aout]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+    else:
+        fc = [
+            "[0:a:0]aformat=sample_rates=48000:channel_layouts=stereo[game_a]",
+            (
+                f"[1:a:0]atrim=0:{dur_trim:.3f},asetpts=PTS-STARTPTS,"
+                "aformat=sample_rates=48000:channel_layouts=stereo[fx_a]"
+            ),
+            "[game_a][fx_a]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[mixed_a]",
+            "[mixed_a]loudnorm=I=-14:TP=-1.0:LRA=11[aout]",
+        ]
+        cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y",
+            "-i", str(stitched_path),
+            "-i", str(synth_wav_path),
+            "-filter_complex", ";".join(fc),
+            "-map", "0:v:0",
+            "-map", "[aout]",
+            "-c:v", "copy",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "192k",
+            "-movflags", "+faststart",
+            str(output_path),
+        ]
+    rc, err = _run_ffmpeg_drained(cmd)
+    if rc != 0 or not output_path.exists() or output_path.stat().st_size < 1000:
+        raise RuntimeError(f"Synth FX audio mix failed: {err[-300:]}")
+
+
 def _extend_beat_targets(beats_info: dict, horizon_s: float) -> list[float]:
     """Build a sorted list of beat/drop timestamps covering at least horizon_s seconds."""
     bpm = max(40.0, min(240.0, float(beats_info.get("bpm") or 120.0)))
@@ -731,10 +991,13 @@ def build_themed_compilation(
     beat_sync: bool = False,
     speed_ramp: bool = False,
     clip_impacts_ms: Optional[list[int]] = None,
+    spring_fx: bool = False,
+    synth_audio_fx: bool = False,
 ) -> dict:
     """Normalize heterogeneous clips to uniform resolution/fps/audio and stitch into a playable montage MP4.
 
-    Optionally applies per-clip speed ramping around clip_impacts_ms and beat-synced music alignment/mixing.
+    Optionally applies per-clip speed ramping around clip_impacts_ms, beat-synced music alignment/mixing,
+    procedural beat-locked audio synthesis (synth_audio_fx), and 60fps spring-physics beat FX (spring_fx).
     """
     valid_paths = [str(p) for p in (clip_paths or []) if p and Path(p).is_file()]
     if not valid_paths:
@@ -747,10 +1010,10 @@ def build_themed_compilation(
     did_beat_sync = False
     detected_bpm = 0.0
     beats_info: Optional[dict] = None
-    if valid_music is not None and beat_sync:
+    if valid_music is not None and (beat_sync or spring_fx or synth_audio_fx):
         beats_info = detect_music_beats(str(valid_music))
         detected_bpm = float(beats_info.get("bpm") or 0.0)
-        did_beat_sync = True
+        did_beat_sync = bool(beat_sync)
 
     first_w, first_h, first_fps, _ = _probe_video_geometry(valid_paths[0])
     if first_w > 0 and first_h > 0 and first_h > first_w:
@@ -847,8 +1110,10 @@ def build_themed_compilation(
                         seg_durs[seg_i] = new_dur
                 cur_pos_s = eff_start_pos + seg_durs[seg_i]
 
-        stitch_target = (tmp_dir / "stitched_pre_music.mp4") if valid_music is not None else dst
-        stitch_lufs = normalize_lufs if valid_music is None else False
+        needs_post_audio = (valid_music is not None) or bool(synth_audio_fx)
+        needs_post_video = bool(spring_fx)
+        stitch_target = (tmp_dir / "stitched_pre_post.mp4") if (needs_post_audio or needs_post_video) else dst
+        stitch_lufs = normalize_lufs if not needs_post_audio else False
 
         used_xfade = False
         if len(segments) >= 2 and trans_mode != "cut" and float(transition_duration or 0.0) > 0.05:
@@ -864,18 +1129,107 @@ def build_themed_compilation(
         if not used_xfade:
             _stitch_with_concat_filter(segments, stitch_target, normalize_lufs=stitch_lufs)
 
-        if valid_music is not None:
-            try:
-                stitched_dur = _probe_duration_s(str(stitch_target))
-            except Exception:
-                stitched_dur = sum(seg_durs)
-            _mix_music_into_montage(
-                stitched_path=stitch_target,
+        try:
+            stitched_dur = _probe_duration_s(str(stitch_target))
+        except Exception:
+            stitched_dur = sum(seg_durs)
+
+        # Compute beat, drop, and cut timelines when synth_audio_fx or spring_fx is enabled
+        beat_times_full: list[float] = []
+        drop_times_full: list[float] = []
+        cut_times_s: list[float] = []
+        if synth_audio_fx or spring_fx:
+            cum_t = 0.0
+            for idx_s, d_s in enumerate(seg_durs):
+                if idx_s > 0:
+                    cut_times_s.append(round(max(0.05, cum_t - (est_td if used_xfade else 0.0)), 3))
+                cum_t = max(0.0, cum_t - (est_td if (used_xfade and idx_s > 0) else 0.0)) + d_s
+
+            if beats_info is not None:
+                beat_times_full = [
+                    t for t in _extend_beat_targets(beats_info, horizon_s=stitched_dur)
+                    if t < stitched_dur
+                ]
+                raw_drops = [float(t) for t in (beats_info.get("drop_timestamps") or [])]
+                if raw_drops:
+                    drop_info = {
+                        "bpm": beats_info.get("bpm") or 120.0,
+                        "duration_s": beats_info.get("duration_s") or stitched_dur,
+                        "beat_timestamps": [],
+                        "drop_timestamps": raw_drops,
+                    }
+                    drop_times_full = [
+                        t for t in _extend_beat_targets(drop_info, horizon_s=stitched_dur)
+                        if t < stitched_dur
+                    ]
+                else:
+                    drop_times_full = beat_times_full[::4]
+            else:
+                # Default 120 BPM grid when no music track is supplied
+                t_b = 0.5
+                while t_b < stitched_dur:
+                    beat_times_full.append(round(t_b, 3))
+                    t_b += 0.5
+                drop_times_full = beat_times_full[3::4]
+
+        did_synth_audio_fx = False
+        did_spring_fx = False
+        current_video = stitch_target
+
+        if synth_audio_fx:
+            from .audio_synth import render_beat_synth_track
+
+            synth_wav = tmp_dir / "beat_synth_fx.wav"
+            render_beat_synth_track(
+                duration_s=stitched_dur,
+                beat_times_s=beat_times_full,
+                drop_times_s=drop_times_full,
+                cut_times_s=cut_times_s,
+                out_wav_path=synth_wav,
+            )
+            audio_out = (tmp_dir / "mixed_audio_pre_spring.mp4") if needs_post_video else dst
+            _mix_music_and_synth_into_montage(
+                stitched_path=current_video,
+                synth_wav_path=synth_wav,
+                output_path=audio_out,
+                montage_dur_s=stitched_dur,
                 music_path=valid_music,
-                output_path=dst,
+            )
+            current_video = audio_out
+            did_synth_audio_fx = True
+        elif valid_music is not None:
+            audio_out = (tmp_dir / "mixed_music_pre_spring.mp4") if needs_post_video else dst
+            _mix_music_into_montage(
+                stitched_path=current_video,
+                music_path=valid_music,
+                output_path=audio_out,
                 montage_dur_s=stitched_dur,
                 normalize_lufs=normalize_lufs,
             )
+            current_video = audio_out
+
+        if spring_fx:
+            from .spring_overlay import apply_spring_beat_fx_to_video, render_edge_card_png
+
+            card_png_path: Optional[str] = None
+            if has_title_card:
+                png_tmp = tmp_dir / "spring_title_card.png"
+                card_png_path = render_edge_card_png(
+                    title=clean_title,
+                    subtitle=f"{len(valid_paths)} HIGHLIGHTS",
+                    out_png_path=png_tmp,
+                    width=target_w,
+                    height=target_h,
+                )
+            apply_spring_beat_fx_to_video(
+                input_video=str(current_video),
+                output_video=str(dst),
+                beat_times_s=beat_times_full,
+                drop_times_s=drop_times_full,
+                title_card_png=card_png_path,
+                card_duration_s=tc_dur if has_title_card else 2.2,
+            )
+            did_spring_fx = True
 
         try:
             final_dur_s = _probe_duration_s(str(dst))
@@ -890,9 +1244,14 @@ def build_themed_compilation(
             "bpm": round(detected_bpm, 2),
             "speed_ramped": did_speed_ramp,
             "title_card_used": has_title_card,
+            "spring_fx_applied": did_spring_fx,
+            "synth_audio_fx_applied": did_synth_audio_fx,
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+create_compilation = build_themed_compilation
 
 
 def compile_clips(

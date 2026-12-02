@@ -459,6 +459,13 @@ async def run_detection(
             # Cluster & merge raw detections with Game Skill, learned weights, telemetry, and 2s hook trim
             _check_cancel()
             from .clustering import chain_adjacent_clips, cluster_candidates
+            audio_1hz: Optional[dict] = None
+            if shared_wav is not None and shared_wav.exists():
+                try:
+                    from .format_profiles import extract_1hz_audio_features
+                    audio_1hz = await asyncio.to_thread(extract_1hz_audio_features, shared_wav)
+                except Exception:
+                    audio_1hz = None
             _emit("scoring", 0.68, "Clustering highlights & measuring gameplay motion...", active_device, len(raw_candidates))
             clips = await asyncio.to_thread(
                 cluster_candidates,
@@ -469,6 +476,7 @@ async def run_detection(
                 feedback_context,
                 game_skill=parsed_skill,
                 telemetry_events=telemetry_events,
+                audio_1hz=audio_1hz,
             )
             _attach_speaker_ids_to_clips(clips, transcript_segments)
 

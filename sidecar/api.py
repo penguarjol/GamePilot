@@ -161,6 +161,12 @@ _start_time = time.time()
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     start_parent_watchdog(PARENT_PID)
+    try:
+        import threading
+        from processing.compilation import prewarm_audio_models
+        threading.Thread(target=prewarm_audio_models, daemon=True, name="librosa-prewarm").start()
+    except Exception:
+        pass
     yield
 
 
@@ -808,6 +814,8 @@ class CompileRequest(BaseModel):
     beat_sync: bool = False
     speed_ramp: bool = False
     clip_impacts_ms: Optional[list[int]] = None
+    spring_fx: bool = False
+    synth_audio_fx: bool = False
 
 
 class VoiceEnrollRequest(BaseModel):
@@ -929,6 +937,8 @@ async def compile_montage_endpoint(req: CompileRequest):
             beat_sync=req.beat_sync,
             speed_ramp=req.speed_ramp,
             clip_impacts_ms=req.clip_impacts_ms,
+            spring_fx=req.spring_fx,
+            synth_audio_fx=req.synth_audio_fx,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -1111,6 +1121,123 @@ async def ranker_train_endpoint(req: RankerTrainRequest):
         raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+class VodBenchmarkRequest(BaseModel):
+    db_path: Optional[str] = None
+    game_id: Optional[str] = None
+    creator_handles: Optional[list[str]] = None
+
+
+class VodOptimizeRequest(BaseModel):
+    db_path: Optional[str] = None
+    game_id: str = "league"
+    current_skill_md: Optional[str] = None
+
+
+class ProfileFormatsRequest(BaseModel):
+    video_path: str
+    game_id: Optional[str] = None
+    formats: Optional[list[str]] = None
+    top_k: int = Field(default=10, ge=1, le=50)
+
+
+@app.post("/eval/vod-benchmark", dependencies=[Depends(verify_token)])
+async def eval_vod_benchmark_endpoint(req: VodBenchmarkRequest):
+    import asyncio
+    from eval.vod_benchmark import evaluate_local_vods, fetch_twitch_clips, run_signal_diff_forensics
+
+    def _run() -> dict:
+        local = evaluate_local_vods(db_path=req.db_path, game_id=req.game_id)
+        forensics = run_signal_diff_forensics(db_path=req.db_path, game_id=req.game_id)
+        handles = [h.strip() for h in (req.creator_handles or []) if h and h.strip()]
+        creator_clips: list[dict] = []
+        for h in handles[:5]:
+            res = fetch_twitch_clips(channel_login=h, first=5, timeout_s=6.0)
+            if res.get("clips"):
+                creator_clips.append({"handle": h, "clips": res["clips"][:5]})
+
+        overall = local.get("overall") or {}
+        by_game = local.get("by_game") or {}
+        by_format = [
+            {
+                "format": g,
+                "game_id": g,
+                "tiou_02": float(st.get("recall_tiou_02", st.get("tiou_02", 0.0))),
+                "tiou_03": float(st.get("recall_tiou_03", st.get("tiou_03", 0.0))),
+                "top1_peak_hit_rate": float(st.get("top1_peak_hit_rate", 0.0)),
+                "sample_count": int(st.get("total_gt", st.get("n_vods", 0))),
+            }
+            for g, st in by_game.items()
+        ]
+        return {
+            "game_id": req.game_id or "all",
+            "creator_handles": handles,
+            "creator_clips": creator_clips,
+            "overall": {
+                "tiou_02": float(overall.get("recall_tiou_02", overall.get("tiou_02", 0.0))),
+                "tiou_03": float(overall.get("recall_tiou_03", overall.get("tiou_03", 0.0))),
+                "top1_peak_hit_rate": float(overall.get("top1_peak_hit_rate", 0.0)),
+                "vods_evaluated": int(overall.get("n_vods", 0)),
+                "segments_evaluated": int(overall.get("total_gt", 0)),
+            },
+            "by_format": by_format,
+            "forensics": forensics,
+            "local_report": local,
+        }
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/eval/vod-optimize", dependencies=[Depends(verify_token)])
+async def eval_vod_optimize_endpoint(req: VodOptimizeRequest):
+    import asyncio
+    from detection.game_skills import get_preset_game_skill, parse_game_skill
+    from eval.vod_benchmark import propose_skill_update_from_forensics, run_signal_diff_forensics
+
+    def _run() -> dict:
+        forensics = run_signal_diff_forensics(db_path=req.db_path, game_id=req.game_id)
+        current_skill = (
+            parse_game_skill(req.current_skill_md)
+            if req.current_skill_md
+            else get_preset_game_skill(req.game_id).get("parsed", {})
+        )
+        proposal = propose_skill_update_from_forensics(forensics, current_skill=current_skill)
+        proposal.setdefault("game_id", req.game_id)
+        return proposal
+
+    return await asyncio.to_thread(_run)
+
+
+@app.post("/detection/profile-formats", dependencies=[Depends(verify_token)])
+async def profile_formats_endpoint(req: ProfileFormatsRequest):
+    import asyncio
+    import tempfile
+    from detection.audio import detect_audio_peaks, extract_audio_wav
+    from detection.format_profiles import extract_1hz_audio_features, profile_vod_all_formats
+    from detection.game_skills import get_preset_game_skill
+
+    def _run() -> dict:
+        with tempfile.TemporaryDirectory(prefix="gp_fmt_") as td:
+            wav_p = Path(td) / "audio.wav"
+            extract_audio_wav(req.video_path, wav_p)
+            aud_1hz = extract_1hz_audio_features(wav_p)
+            peaks_res = detect_audio_peaks(req.video_path, wav_path=wav_p)
+            peaks = peaks_res.get("peaks", []) if isinstance(peaks_res, dict) else []
+            skill = get_preset_game_skill(req.game_id or "generic").get("parsed")
+            return profile_vod_all_formats(
+                audio_1hz=aud_1hz,
+                duration_s=float(aud_1hz.get("duration_s", 0.0)),
+                audio_peaks=peaks,
+                game_skill=skill,
+                formats=req.formats,
+                top_k=req.top_k,
+            )
+
+    try:
+        return await asyncio.to_thread(_run)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
 
 
 # ── Self-Test ────────────────────────────────────────────────────────────────

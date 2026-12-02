@@ -342,6 +342,154 @@ pub fn update_clip_status(db: &Database, clip_id: &str, status: &str) -> Result<
     Ok(())
 }
 
+pub fn update_clip_metadata(
+    db: &Database,
+    clip_id: &str,
+    title: Option<String>,
+    game_id: Option<String>,
+    collection_theme: Option<String>,
+    status: Option<String>,
+) -> Result<Clip, String> {
+    {
+        let conn = db.conn()?;
+        let mut sets: Vec<String> = Vec::new();
+        let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+
+        if let Some(t) = title {
+            sets.push(format!("title = ?{}", params.len() + 1));
+            params.push(Box::new(t));
+        }
+        if let Some(g) = game_id {
+            sets.push(format!("game_id = ?{}", params.len() + 1));
+            params.push(Box::new(g));
+        }
+        if let Some(theme) = collection_theme {
+            sets.push(format!("collection_theme = ?{}", params.len() + 1));
+            params.push(Box::new(theme));
+        }
+        if let Some(st) = status {
+            sets.push(format!("status = ?{}", params.len() + 1));
+            params.push(Box::new(st));
+        }
+
+        if !sets.is_empty() {
+            let id_idx = params.len() + 1;
+            params.push(Box::new(clip_id.to_string()));
+            let sql = format!("UPDATE clips SET {} WHERE id = ?{}", sets.join(", "), id_idx);
+            let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+                params.iter().map(|p| p.as_ref()).collect();
+            let changed = conn
+                .execute(&sql, param_refs.as_slice())
+                .map_err(|e| format!("Failed to update clip metadata: {}", e))?;
+            if changed == 0 {
+                return Err(format!("Clip not found: {}", clip_id));
+            }
+        }
+    }
+    get_clip(db, clip_id)
+}
+
+fn delete_clip_rows_and_collect_files(
+    conn: &rusqlite::Connection,
+    targets: &[(String, Option<String>, Option<String>, Option<String>)],
+    delete_files: bool,
+) -> Result<usize, String> {
+    let mut deleted = 0usize;
+    let mut files_to_remove: Vec<std::path::PathBuf> = Vec::new();
+
+    for (cid, cpath, epath, tpath) in targets {
+        conn.execute("DELETE FROM clip_signals WHERE clip_id = ?1", rusqlite::params![cid])
+            .map_err(|e| format!("Failed to delete clip_signals: {}", e))?;
+        conn.execute("DELETE FROM clip_scores WHERE clip_id = ?1", rusqlite::params![cid])
+            .map_err(|e| format!("Failed to delete clip_scores: {}", e))?;
+        conn.execute("DELETE FROM clip_feedback WHERE clip_id = ?1", rusqlite::params![cid])
+            .map_err(|e| format!("Failed to delete clip_feedback: {}", e))?;
+        conn.execute("DELETE FROM distribution_log WHERE clip_id = ?1", rusqlite::params![cid])
+            .map_err(|e| format!("Failed to delete distribution_log: {}", e))?;
+        conn.execute("DELETE FROM compositions WHERE clip_id = ?1", rusqlite::params![cid])
+            .map_err(|e| format!("Failed to delete compositions: {}", e))?;
+        let _ = conn.execute(
+            "DELETE FROM clip_feature_snapshots WHERE clip_id = ?1",
+            rusqlite::params![cid],
+        );
+        let n = conn
+            .execute("DELETE FROM clips WHERE id = ?1", rusqlite::params![cid])
+            .map_err(|e| format!("Failed to delete clip: {}", e))?;
+        deleted += n;
+
+        if delete_files {
+            for maybe_path in [cpath, epath, tpath] {
+                if let Some(p) = maybe_path {
+                    let trimmed = p.trim();
+                    if !trimmed.is_empty() {
+                        files_to_remove.push(std::path::PathBuf::from(trimmed));
+                    }
+                }
+            }
+        }
+    }
+
+    if delete_files {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for path in files_to_remove {
+            let key = path.to_string_lossy().to_lowercase();
+            if seen.insert(key) && path.is_file() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    Ok(deleted)
+}
+
+/// Delete multiple clips by ID (and all child rows), optionally removing clip/edited/thumbnail files from disk.
+pub fn delete_clips_bulk(
+    db: &Database,
+    clip_ids: &[String],
+    delete_files: bool,
+) -> Result<usize, String> {
+    if clip_ids.is_empty() {
+        return Ok(0);
+    }
+    let conn = db.conn()?;
+    let mut targets: Vec<(String, Option<String>, Option<String>, Option<String>)> = Vec::new();
+    for cid in clip_ids {
+        if let Ok(row) = conn.query_row(
+            "SELECT id, clip_path, edited_clip_path, thumbnail_path FROM clips WHERE id = ?1",
+            rusqlite::params![cid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        ) {
+            targets.push(row);
+        }
+    }
+    delete_clip_rows_and_collect_files(&conn, &targets, delete_files)
+}
+
+/// Delete all clips associated with a `source_video`, preserving `status = 'approved'` when `keep_approved` is true.
+pub fn delete_clips_by_source_video(
+    db: &Database,
+    source_video: &str,
+    keep_approved: bool,
+) -> Result<usize, String> {
+    let conn = db.conn()?;
+    let sql = if keep_approved {
+        "SELECT id, clip_path, edited_clip_path, thumbnail_path FROM clips WHERE source_video = ?1 AND status != 'approved'"
+    } else {
+        "SELECT id, clip_path, edited_clip_path, thumbnail_path FROM clips WHERE source_video = ?1"
+    };
+    let mut stmt = conn.prepare(sql).map_err(|e| format!("DB error: {}", e))?;
+    let targets: Vec<(String, Option<String>, Option<String>, Option<String>)> = stmt
+        .query_map(rusqlite::params![source_video], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .map_err(|e| format!("Query error: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    delete_clip_rows_and_collect_files(&conn, &targets, true)
+}
+
 pub fn store_clip_signal(db: &Database, signal: &ClipSignal) -> Result<(), String> {
     let conn = db.conn()?;
     conn.execute(
@@ -651,5 +799,132 @@ mod tests {
         assert_eq!(by_id["medal-rat"].medal_event_count, Some(2));
         assert_eq!(by_id["medal-sig"].medal_event_count, Some(1));
         assert_eq!(by_id["no-medal"].medal_event_count, None);
+    }
+
+    #[test]
+    fn updates_clip_metadata_selectively() {
+        use super::update_clip_metadata;
+
+        let db = Database::open_in_memory().unwrap();
+        create_clip(&db, &make_test_clip("meta-1", Some("league"), "scored", Some(75.0))).unwrap();
+
+        let updated = update_clip_metadata(
+            &db,
+            "meta-1",
+            Some("Baron Steal Clutch".to_string()),
+            Some("valorant".to_string()),
+            Some("clutch_plays".to_string()),
+            Some("approved".to_string()),
+        )
+        .unwrap();
+
+        assert_eq!(updated.title.as_deref(), Some("Baron Steal Clutch"));
+        assert_eq!(updated.game_id.as_deref(), Some("valorant"));
+        assert_eq!(updated.collection_theme.as_deref(), Some("clutch_plays"));
+        assert_eq!(updated.status, "approved");
+
+        // Partial update preserves untouched fields
+        let partial = update_clip_metadata(
+            &db,
+            "meta-1",
+            Some("Renamed Title".to_string()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(partial.title.as_deref(), Some("Renamed Title"));
+        assert_eq!(partial.game_id.as_deref(), Some("valorant"));
+        assert_eq!(partial.collection_theme.as_deref(), Some("clutch_plays"));
+        assert_eq!(partial.status, "approved");
+
+        // Missing clip returns Err
+        assert!(update_clip_metadata(&db, "does-not-exist", Some("X".to_string()), None, None, None).is_err());
+    }
+
+    #[test]
+    fn deletes_clips_bulk_with_and_without_disk_files() {
+        use super::{delete_clips_bulk, store_clip_signal, ClipSignal};
+
+        let db = Database::open_in_memory().unwrap();
+        let tmp_dir = std::env::temp_dir().join(format!("gp_clips_bulk_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let f1_clip = tmp_dir.join("c1.mp4");
+        let f1_edit = tmp_dir.join("c1_edit.mp4");
+        let f1_thumb = tmp_dir.join("c1.jpg");
+        let f2_clip = tmp_dir.join("c2.mp4");
+        std::fs::write(&f1_clip, b"video1").unwrap();
+        std::fs::write(&f1_edit, b"edit1").unwrap();
+        std::fs::write(&f1_thumb, b"thumb1").unwrap();
+        std::fs::write(&f2_clip, b"video2").unwrap();
+
+        let mut c1 = make_test_clip("bulk-1", Some("league"), "scored", Some(80.0));
+        c1.clip_path = Some(f1_clip.to_string_lossy().to_string());
+        c1.edited_clip_path = Some(f1_edit.to_string_lossy().to_string());
+        c1.thumbnail_path = Some(f1_thumb.to_string_lossy().to_string());
+        create_clip(&db, &c1).unwrap();
+        store_clip_signal(&db, &ClipSignal {
+            id: "s-bulk-1".to_string(),
+            clip_id: "bulk-1".to_string(),
+            signal_type: "audio".to_string(),
+            signal_value: 0.9,
+            signal_data: None,
+            timestamp_ms: 1000,
+        }).unwrap();
+
+        let mut c2 = make_test_clip("bulk-2", Some("league"), "scored", Some(70.0));
+        c2.clip_path = Some(f2_clip.to_string_lossy().to_string());
+        create_clip(&db, &c2).unwrap();
+
+        // Delete bulk-1 WITH files
+        let n1 = delete_clips_bulk(&db, &["bulk-1".to_string()], true).unwrap();
+        assert_eq!(n1, 1);
+        assert!(get_clip(&db, "bulk-1").is_err());
+        assert!(!f1_clip.exists());
+        assert!(!f1_edit.exists());
+        assert!(!f1_thumb.exists());
+
+        // Delete bulk-2 WITHOUT files
+        let n2 = delete_clips_bulk(&db, &["bulk-2".to_string()], false).unwrap();
+        assert_eq!(n2, 1);
+        assert!(get_clip(&db, "bulk-2").is_err());
+        assert!(f2_clip.exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn deletes_clips_by_source_video_respecting_keep_approved() {
+        use super::delete_clips_by_source_video;
+
+        let db = Database::open_in_memory().unwrap();
+        let mut c1 = make_test_clip("src-1", Some("league"), "scored", Some(60.0));
+        c1.source_video = "match_a.mp4".to_string();
+        let mut c2 = make_test_clip("src-2", Some("league"), "approved", Some(95.0));
+        c2.source_video = "match_a.mp4".to_string();
+        let mut c3 = make_test_clip("src-3", Some("league"), "rejected", Some(20.0));
+        c3.source_video = "match_a.mp4".to_string();
+        let mut other = make_test_clip("src-other", Some("league"), "scored", Some(70.0));
+        other.source_video = "match_b.mp4".to_string();
+
+        create_clip(&db, &c1).unwrap();
+        create_clip(&db, &c2).unwrap();
+        create_clip(&db, &c3).unwrap();
+        create_clip(&db, &other).unwrap();
+
+        // keep_approved = true removes scored + rejected, keeps approved and other source
+        let removed_non_approved = delete_clips_by_source_video(&db, "match_a.mp4", true).unwrap();
+        assert_eq!(removed_non_approved, 2);
+        assert!(get_clip(&db, "src-1").is_err());
+        assert!(get_clip(&db, "src-3").is_err());
+        assert!(get_clip(&db, "src-2").is_ok());
+        assert!(get_clip(&db, "src-other").is_ok());
+
+        // keep_approved = false removes remaining approved clip for match_a.mp4
+        let removed_all = delete_clips_by_source_video(&db, "match_a.mp4", false).unwrap();
+        assert_eq!(removed_all, 1);
+        assert!(get_clip(&db, "src-2").is_err());
+        assert!(get_clip(&db, "src-other").is_ok());
     }
 }

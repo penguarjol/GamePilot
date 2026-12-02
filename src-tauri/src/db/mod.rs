@@ -52,6 +52,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN transcript_segments TEXT", []);
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN format_recommendation TEXT", []);
         let _ = conn.execute("ALTER TABLE clips ADD COLUMN collection_theme TEXT", []);
+        let _ = conn.execute("ALTER TABLE distribution_log ADD COLUMN postiz_post_id TEXT", []);
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS game_events (

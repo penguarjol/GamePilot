@@ -3057,6 +3057,47 @@ fn update_clip_status(
 }
 
 #[tauri::command]
+fn update_clip_metadata(
+    clip_id: String,
+    title: Option<String>,
+    game_id: Option<String>,
+    collection_theme: Option<String>,
+    status: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::clips::Clip, String> {
+    clipper::clips::update_clip_metadata(
+        &state.db,
+        &clip_id,
+        title,
+        game_id,
+        collection_theme,
+        status,
+    )
+}
+
+#[tauri::command]
+fn delete_clips_bulk(
+    clip_ids: Vec<String>,
+    delete_files: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<usize, String> {
+    clipper::clips::delete_clips_bulk(&state.db, &clip_ids, delete_files.unwrap_or(false))
+}
+
+#[tauri::command]
+fn delete_clips_by_source_video(
+    source_video: String,
+    keep_approved: Option<bool>,
+    state: tauri::State<'_, AppState>,
+) -> Result<usize, String> {
+    clipper::clips::delete_clips_by_source_video(
+        &state.db,
+        &source_video,
+        keep_approved.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
 fn submit_clip_feedback(
     feedback_json: String,
     state: tauri::State<'_, AppState>,
@@ -4551,6 +4592,35 @@ fn clear_completed_jobs(state: tauri::State<'_, AppState>) -> Result<u64, String
     Ok(count as u64)
 }
 
+fn clear_processing_queue_inner(db: &db::Database, scope: &str) -> Result<usize, String> {
+    let conn = db.conn()?;
+    let count = match scope.trim().to_lowercase().as_str() {
+        "queued" => conn.execute("DELETE FROM processing_jobs WHERE status = 'queued'", []),
+        "completed" => conn.execute(
+            "DELETE FROM processing_jobs WHERE status IN ('done', 'completed')",
+            [],
+        ),
+        "failed" => conn.execute("DELETE FROM processing_jobs WHERE status = 'failed'", []),
+        "all" => conn.execute("DELETE FROM processing_jobs", []),
+        other => {
+            return Err(format!(
+                "Invalid processing queue scope '{}'. Expected 'queued', 'completed', 'failed', or 'all'.",
+                other
+            ));
+        }
+    }
+    .map_err(|e| format!("DB error: {}", e))?;
+    Ok(count)
+}
+
+#[tauri::command]
+fn clear_processing_queue(
+    scope: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<usize, String> {
+    clear_processing_queue_inner(&state.db, &scope)
+}
+
 #[tauri::command]
 async fn restart_sidecar_cmd() -> Result<(), String> {
     let state = SIDECAR_STATE.get().ok_or("Clip processing is initializing. Try again in a moment.")?;
@@ -4640,7 +4710,7 @@ fn get_clip_signals(clip_id: String, state: tauri::State<'_, AppState>) -> Resul
 fn get_distribution_history(state: tauri::State<'_, AppState>) -> Result<Vec<serde_json::Value>, String> {
     let conn = state.db.conn()?;
     let mut stmt = conn.prepare(
-        "SELECT dl.id, dl.clip_id, dl.platform, dl.status, dl.scheduled_at, dl.posted_at, dl.engagement_data, c.title \
+        "SELECT dl.id, dl.clip_id, dl.platform, dl.status, dl.scheduled_at, dl.posted_at, dl.engagement_data, c.title, dl.postiz_post_id \
          FROM distribution_log dl LEFT JOIN clips c ON c.id = dl.clip_id \
          ORDER BY COALESCE(dl.posted_at, dl.scheduled_at) DESC LIMIT 100"
     ).map_err(|e| format!("DB error: {}", e))?;
@@ -4654,6 +4724,7 @@ fn get_distribution_history(state: tauri::State<'_, AppState>) -> Result<Vec<ser
             "posted_at": row.get::<_, Option<String>>(5)?,
             "engagement_data": row.get::<_, Option<String>>(6)?,
             "clip_title": row.get::<_, Option<String>>(7)?,
+            "postiz_post_id": row.get::<_, Option<String>>(8)?,
         }))
     }).map_err(|e| format!("Query error: {}", e))?
     .filter_map(|r| r.ok())
@@ -4676,6 +4747,73 @@ async fn schedule_post(
         rusqlite::params![id, clip_id, platform, status, scheduled_at],
     ).map_err(|e| format!("DB error: {}", e))?;
     Ok(id)
+}
+
+#[tauri::command]
+async fn delete_distribution_entry(
+    entry_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let existing = {
+        let conn = state.db.conn()?;
+        clipper::distribution::get_distribution_entry(&conn, &entry_id)?
+    };
+    let mut postiz_deleted = false;
+    if let Some(ref entry) = existing {
+        if let Some(ref pid) = entry.postiz_post_id {
+            let api_key = read_string_pref(&state.db, "postiz_api_key", "");
+            if !api_key.trim().is_empty() && !pid.trim().is_empty() {
+                let postiz_url =
+                    read_string_pref(&state.db, "postiz_url", "https://api.postiz.com");
+                match clipper::distribution::delete_postiz_post(&postiz_url, &api_key, pid).await {
+                    Ok(()) => postiz_deleted = true,
+                    Err(e) => {
+                        log::warn!(
+                            "Best-effort Postiz DELETE failed for entry {} (postiz_post_id={}): {}",
+                            entry_id,
+                            pid,
+                            e
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let deleted = {
+        let conn = state.db.conn()?;
+        clipper::distribution::delete_distribution_entry(&conn, &entry_id)?
+    };
+    Ok(serde_json::json!({
+        "deleted": deleted,
+        "postiz_deleted": postiz_deleted,
+    }))
+}
+
+#[tauri::command]
+fn update_distribution_entry(
+    entry_id: String,
+    scheduled_at: Option<String>,
+    status: Option<String>,
+    platform: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::distribution::DistributionEntry, String> {
+    let conn = state.db.conn()?;
+    clipper::distribution::update_distribution_entry(
+        &conn,
+        &entry_id,
+        scheduled_at,
+        status,
+        platform,
+    )
+}
+
+#[tauri::command]
+fn clear_distribution_queue(
+    scope: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<usize, String> {
+    let conn = state.db.conn()?;
+    clipper::distribution::clear_distribution_queue(&conn, &scope)
 }
 
 #[tauri::command]
@@ -5161,10 +5299,11 @@ async fn publish_clip_to_postiz(
     };
 
     if let Ok(conn) = state.db.conn() {
-        for target in &targets {
+        for (idx, target) in targets.iter().enumerate() {
             let entry_id = uuid::Uuid::new_v4().to_string();
+            let pz_id = clipper::distribution::extract_postiz_post_id(&post_result, idx);
             let _ = conn.execute(
-                "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, posted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, posted_at, postiz_post_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 rusqlite::params![
                     entry_id,
                     &clip.id,
@@ -5172,6 +5311,7 @@ async fn publish_clip_to_postiz(
                     status_str,
                     schedule_date,
                     posted_at,
+                    pz_id,
                 ],
             );
         }
@@ -5334,11 +5474,12 @@ async fn post_to_postiz(
     // Log to distribution_log
     let entry_id = uuid::Uuid::new_v4().to_string();
     let status_str = if post_type == "now" { "posted" } else { "scheduled" };
+    let pz_id = clipper::distribution::extract_postiz_post_id(&result, 0);
     if let Ok(conn) = state.db.conn() {
         conn.execute(
-            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, posted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, posted_at, postiz_post_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![entry_id, clip_title, platform, status_str, schedule_date,
-                if post_type == "now" { Some(chrono::Utc::now().to_rfc3339()) } else { None }],
+                if post_type == "now" { Some(chrono::Utc::now().to_rfc3339()) } else { None }, pz_id],
         ).ok();
     }
 
@@ -6016,6 +6157,63 @@ async fn run_offline_eval_harness(
 }
 
 #[tauri::command]
+async fn run_vod_benchmark(
+    game_id: Option<String>,
+    creator_handles: Option<Vec<String>>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let cleaned_game = game_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(clipper::skills::sanitize_game_id);
+
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let db_path = app_data_dir.join("gamepilot.db");
+
+    let sidecar = SIDECAR_STATE
+        .get()
+        .ok_or_else(|| "Sidecar is not running; cannot run VOD benchmark.".to_string())?;
+
+    let body = serde_json::json!({
+        "db_path": db_path.to_string_lossy().to_string(),
+        "game_id": cleaned_game,
+        "creator_handles": creator_handles,
+    });
+
+    clipper::sidecar::sidecar_request(sidecar, "POST", "/eval/vod-benchmark", Some(body)).await
+}
+
+#[tauri::command]
+async fn run_vod_optimize(
+    game_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let safe_id = clipper::skills::sanitize_game_id(&game_id);
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let db_path = app_data_dir.join("gamepilot.db");
+
+    let sidecar = SIDECAR_STATE
+        .get()
+        .ok_or_else(|| "Sidecar is not running; cannot run VOD optimizer.".to_string())?;
+
+    let body = serde_json::json!({
+        "db_path": db_path.to_string_lossy().to_string(),
+        "game_id": safe_id,
+    });
+
+    clipper::sidecar::sidecar_request(sidecar, "POST", "/eval/vod-optimize", Some(body)).await
+}
+
+#[tauri::command]
 fn get_game_calibration(
     game_id: String,
     state: tauri::State<'_, AppState>,
@@ -6194,6 +6392,8 @@ async fn build_themed_compilation(
     music_path: Option<String>,
     beat_sync: Option<bool>,
     speed_ramp: Option<bool>,
+    spring_fx: Option<bool>,
+    synth_audio_fx: Option<bool>,
     state: tauri::State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let sidecar = SIDECAR_STATE.get().ok_or("Clip processing unavailable. Check Settings for status.")?;
@@ -6323,6 +6523,8 @@ async fn build_themed_compilation(
         "music_path": clean_music_path,
         "beat_sync": beat_sync_enabled,
         "speed_ramp": speed_ramp_enabled,
+        "spring_fx": spring_fx.unwrap_or(false),
+        "synth_audio_fx": synth_audio_fx.unwrap_or(false),
         "clip_impacts_ms": clip_impacts_ms,
     });
     if let Some(obj) = body.as_object_mut() {
@@ -7030,12 +7232,13 @@ async fn batch_schedule_approved(
             )
             .await;
 
-            if post_res.is_ok() {
+            if let Ok(ref post_val) = post_res {
                 if let Ok(conn) = state.db.conn() {
-                    for t in tgts {
+                    for (idx, t) in tgts.iter().enumerate() {
+                        let pz_id = clipper::distribution::extract_postiz_post_id(post_val, idx);
                         let _ = conn.execute(
-                            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at) VALUES (?1, ?2, ?3, 'scheduled', ?4)",
-                            rusqlite::params![uuid::Uuid::new_v4().to_string(), &clip.id, &t.identifier, &sched_iso],
+                            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, postiz_post_id) VALUES (?1, ?2, ?3, 'scheduled', ?4, ?5)",
+                            rusqlite::params![uuid::Uuid::new_v4().to_string(), &clip.id, &t.identifier, &sched_iso, pz_id],
                         );
                     }
                 }
@@ -7265,6 +7468,9 @@ pub fn run() {
             save_clip_edited_path,
             get_clip,
             update_clip_status,
+            update_clip_metadata,
+            delete_clips_bulk,
+            delete_clips_by_source_video,
             submit_clip_feedback,
             get_feedback_summary,
             get_ai_feedback_dashboard,
@@ -7290,6 +7496,8 @@ pub fn run() {
             revert_game_skill,
             get_game_skill_history,
             run_offline_eval_harness,
+            run_vod_benchmark,
+            run_vod_optimize,
             get_game_calibration,
             sync_game_viral_benchmarks,
             get_telemetry_status,
@@ -7316,6 +7524,7 @@ pub fn run() {
             set_clipper_config,
             delete_processing_job,
             clear_completed_jobs,
+            clear_processing_queue,
             restart_sidecar_cmd,
             connect_sidecar,
             save_composition,
@@ -7323,6 +7532,9 @@ pub fn run() {
             get_clip_signals,
             get_distribution_history,
             schedule_post,
+            delete_distribution_entry,
+            update_distribution_entry,
+            clear_distribution_queue,
             export_clip,
             get_clip_audio_tracks,
             render_clip_preview,
@@ -8082,5 +8294,37 @@ mod job_lifecycle_tests {
         assert_eq!(sig_count, 0, "deleted pending clip signals must be removed");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_processing_queue_respects_all_scopes() {
+        let db = db::Database::open_in_memory().expect("in-memory db");
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, status) VALUES ('j1', 'a.mp4', 'queued')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, status) VALUES ('j2', 'b.mp4', 'done')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, status) VALUES ('j3', 'c.mp4', 'failed')",
+                [],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO processing_jobs (id, source_video, status) VALUES ('j4', 'd.mp4', 'detecting')",
+                [],
+            ).unwrap();
+        }
+
+        assert_eq!(clear_processing_queue_inner(&db, "queued").unwrap(), 1);
+        assert_eq!(clear_processing_queue_inner(&db, "completed").unwrap(), 1);
+        assert_eq!(clear_processing_queue_inner(&db, "failed").unwrap(), 1);
+        assert!(clear_processing_queue_inner(&db, "invalid").is_err());
+
+        // Only 'detecting' remains; "all" clears it
+        assert_eq!(clear_processing_queue_inner(&db, "all").unwrap(), 1);
     }
 }

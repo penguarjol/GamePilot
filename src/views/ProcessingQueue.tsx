@@ -3,11 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useNavigate } from "react-router-dom";
+import { RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
+import { clearProcessingQueue } from "@/lib/tauri";
 import type { Clip } from "@/types";
 
 interface Job {
@@ -132,6 +134,9 @@ export function ProcessingQueue() {
   const [queuePaused, setQueuePaused] = useState<boolean>(false);
   const [autoPausedByGame, setAutoPausedByGame] = useState<boolean>(false);
   const [recentClips, setRecentClips] = useState<Clip[]>([]);
+  const [confirmClearScope, setConfirmClearScope] = useState<"queued" | "completed" | "failed" | null>(null);
+  const [clearingScope, setClearingScope] = useState<boolean>(false);
+  const [reprocessingJobId, setReprocessingJobId] = useState<string | null>(null);
 
   const loadRecentClips = useCallback(async () => {
     try {
@@ -371,25 +376,44 @@ export function ProcessingQueue() {
     } catch (e) { toast.error(`Delete failed: ${e}`); }
   };
 
-  const clearCompleted = async () => {
+  const handleClearQueueScope = async (scope: "queued" | "completed" | "failed") => {
+    if (confirmClearScope !== scope) {
+      setConfirmClearScope(scope);
+      return;
+    }
+    setClearingScope(true);
     try {
-      const count = await invoke<number>("clear_completed_jobs");
-      toast.success(`Cleared ${count} job${count !== 1 ? "s" : ""}`);
-      loadJobs();
-    } catch (e) { toast.error(`Clear failed: ${e}`); }
+      const count = await clearProcessingQueue(scope);
+      setConfirmClearScope(null);
+      toast.success(`Cleared ${count} ${scope} job${count !== 1 ? "s" : ""}`);
+      await loadJobs();
+    } catch (e) {
+      toast.error(`Clear ${scope} failed: ${e}`);
+    } finally {
+      setClearingScope(false);
+    }
   };
 
-  const retryJob = async (job: Job) => {
+  const reprocessJob = async (job: Job) => {
+    if (reprocessingJobId) return;
+    setReprocessingJobId(job.id);
     try {
-      toast.info("Retrying...");
-      const promise = invoke("process_video_file", { videoPath: job.source_video, gameId: job.game_id });
+      const filename = job.source_video.split(/[/\\]/).pop() || job.source_video;
+      toast.info(`Reprocessing: ${filename}`);
+      const promise = invoke<Record<string, unknown>>("process_video_file", {
+        videoPath: job.source_video,
+        gameId: job.game_id,
+        skillId: selectedSkill,
+      });
       setTimeout(() => { loadJobs(); }, 250);
-      await promise;
-      toast.success("Retry complete");
-      loadJobs();
+      const res = await promise;
+      toast.success(`Reprocess complete. Found ${res?.candidates ?? 0} highlight clips.`);
+      await loadJobs();
     } catch (e) {
-      toast.error(`Retry failed: ${e}`);
-      loadJobs();
+      toast.error(`Reprocess failed: ${e}`);
+      await loadJobs();
+    } finally {
+      setReprocessingJobId(null);
     }
   };
 
@@ -534,7 +558,43 @@ export function ProcessingQueue() {
 
       {queuedJobs.length > 0 && (
         <div className="space-y-3">
-          <h3 className="text-sm font-semibold text-muted-foreground">Queued ({queuedJobs.length})</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-muted-foreground">Queued ({queuedJobs.length})</h3>
+            {confirmClearScope === "queued" ? (
+              <div className="flex items-center gap-1">
+                <Button
+                  data-testid="clear-queued-confirm-btn"
+                  variant="destructive"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={clearingScope}
+                  onClick={() => handleClearQueueScope("queued")}
+                >
+                  {clearingScope ? "Clearing..." : `Confirm Clear Queued (${queuedJobs.length})`}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={clearingScope}
+                  onClick={() => setConfirmClearScope(null)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button
+                data-testid="clear-queued-btn"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                disabled={clearingScope}
+                onClick={() => handleClearQueueScope("queued")}
+              >
+                Clear Queued
+              </Button>
+            )}
+          </div>
           {queuedJobs.map(job => {
             const gameSkill = job.game_id ? gameSkillsById[job.game_id.toLowerCase()] : undefined;
             return (
@@ -574,9 +634,42 @@ export function ProcessingQueue() {
 
       {completedJobs.length > 0 && (
         <div className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-sm font-semibold text-muted-foreground">Completed</h3>
-            <Button variant="ghost" size="sm" onClick={clearCompleted}>Clear All</Button>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-muted-foreground">Completed ({completedJobs.length})</h3>
+            {confirmClearScope === "completed" ? (
+              <div className="flex items-center gap-1">
+                <Button
+                  data-testid="clear-completed-confirm-btn"
+                  variant="destructive"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={clearingScope}
+                  onClick={() => handleClearQueueScope("completed")}
+                >
+                  {clearingScope ? "Clearing..." : `Confirm Clear Completed (${completedJobs.length})`}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={clearingScope}
+                  onClick={() => setConfirmClearScope(null)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button
+                data-testid="clear-completed-btn"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                disabled={clearingScope}
+                onClick={() => handleClearQueueScope("completed")}
+              >
+                Clear Completed
+              </Button>
+            )}
           </div>
           {completedJobs.map(job => {
             const gameSkill = job.game_id ? gameSkillsById[job.game_id.toLowerCase()] : undefined;
@@ -606,6 +699,17 @@ export function ProcessingQueue() {
                     </div>
                     <div className="flex items-center gap-2 text-xs shrink-0">
                       <span className="text-green-400">{formatJobCountLabel(job)}</span>
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        data-testid={`reprocess-job-btn-${job.id}`}
+                        className="h-7 px-2 text-xs gap-1"
+                        disabled={reprocessingJobId !== null}
+                        onClick={() => reprocessJob(job)}
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        {reprocessingJobId === job.id ? "Reprocessing..." : "Reprocess"}
+                      </Button>
                       <Button variant="ghost" size="sm" onClick={() => navigate("/clips")}>View Clips</Button>
                       <Button variant="ghost" size="sm" onClick={() => deleteJob(job.id)}>Remove</Button>
                     </div>
@@ -619,7 +723,43 @@ export function ProcessingQueue() {
 
       {failedJobs.length > 0 && (
         <div className="space-y-3">
-          <h3 className="text-sm font-semibold text-red-400">Failed</h3>
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-red-400">Failed ({failedJobs.length})</h3>
+            {confirmClearScope === "failed" ? (
+              <div className="flex items-center gap-1">
+                <Button
+                  data-testid="clear-failed-jobs-confirm-btn"
+                  variant="destructive"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={clearingScope}
+                  onClick={() => handleClearQueueScope("failed")}
+                >
+                  {clearingScope ? "Clearing..." : `Confirm Clear Failed (${failedJobs.length})`}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={clearingScope}
+                  onClick={() => setConfirmClearScope(null)}
+                >
+                  Cancel
+                </Button>
+              </div>
+            ) : (
+              <Button
+                data-testid="clear-failed-jobs-btn"
+                variant="outline"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                disabled={clearingScope}
+                onClick={() => handleClearQueueScope("failed")}
+              >
+                Clear Failed
+              </Button>
+            )}
+          </div>
           {failedJobs.map(job => (
             <Card key={job.id} className="border-red-500/20">
               <CardContent className="py-3">
@@ -629,7 +769,17 @@ export function ProcessingQueue() {
                     <p className="text-xs text-red-400 mt-0.5">{job.error ?? "Unknown error"}</p>
                   </div>
                   <div className="flex gap-1 shrink-0">
-                    <Button variant="outline" size="sm" onClick={() => retryJob(job)}>Retry</Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      data-testid={`reprocess-job-btn-${job.id}`}
+                      className="gap-1"
+                      disabled={reprocessingJobId !== null}
+                      onClick={() => reprocessJob(job)}
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      {reprocessingJobId === job.id ? "Reprocessing..." : "Reprocess"}
+                    </Button>
                     <Button variant="ghost" size="sm" onClick={() => deleteJob(job.id)}>Remove</Button>
                   </div>
                 </div>

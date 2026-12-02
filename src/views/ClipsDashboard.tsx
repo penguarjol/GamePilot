@@ -2,12 +2,17 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useNavigate } from "react-router-dom";
-import { ChevronDown, ChevronRight, Music, Loader2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Loader2, Music, Pencil, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
+import {
+  createCompilation,
+  deleteClipsBulk,
+  updateClipMetadata,
+} from "@/lib/tauri";
 import type { Clip, ClipStatusCounts, MontageIntroCard, MontageIntroStyle } from "@/types";
 
 const MOOD_KEYS = ["skill", "funny", "montage", "viral"] as const;
@@ -137,16 +142,6 @@ interface ThemedMontageGroup {
   theme: string;
   clipIds: string[];
   count: number;
-}
-
-interface CompilationResult {
-  clip_id: string;
-  output_path: string;
-  clips_used: number;
-  duration_ms: number;
-  beat_synced?: boolean;
-  bpm?: number;
-  speed_ramped?: boolean;
 }
 
 interface NativeMusicAsset {
@@ -293,9 +288,18 @@ export function ClipsDashboard() {
   const [montageMusicPath, setMontageMusicPath] = useState("");
   const [montageBeatSync, setMontageBeatSync] = useState(false);
   const [montageSpeedRamp, setMontageSpeedRamp] = useState(false);
+  const [montageSpringFx, setMontageSpringFx] = useState(true);
+  const [montageSynthAudioFx, setMontageSynthAudioFx] = useState(true);
   const [musicAnalysis, setMusicAnalysis] = useState<NormalizedMusicAnalysis | null>(null);
   const [analyzingMusic, setAnalyzingMusic] = useState(false);
   const [montageIntro, setMontageIntro] = useState<MontageIntroCard>({ enabled: false });
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [editingClipId, setEditingClipId] = useState<string | null>(null);
+  const [editTitleDraft, setEditTitleDraft] = useState("");
+  const [editThemeDraft, setEditThemeDraft] = useState("");
+  const [savingEdit, setSavingEdit] = useState(false);
   const [savedIntroDraft, setSavedIntroDraft] = useState<{
     title: string;
     duration_s: number;
@@ -357,6 +361,8 @@ export function ClipsDashboard() {
 
     let active = true;
     setMontageBeatSync(true);
+    setMontageSpringFx(true);
+    setMontageSynthAudioFx(true);
     setAnalyzingMusic(true);
 
     invoke<MontageMusicAnalysisResponse>("analyze_montage_music", { musicPath: trimmed })
@@ -570,6 +576,91 @@ export function ClipsDashboard() {
     }
   };
 
+  const toggleSelectClip = (clipId: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(clipId)) next.delete(clipId);
+      else next.add(clipId);
+      return next;
+    });
+    setConfirmBulkDelete(false);
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setConfirmBulkDelete(false);
+  };
+
+  const handleBulkStatusUpdate = async (status: "scored" | "approved", label: string) => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    setBulkBusy(true);
+    try {
+      await Promise.all(ids.map((id) => updateClipMetadata(id, { status })));
+      toast.success(`${label} ${ids.length} clip${ids.length !== 1 ? "s" : ""}`);
+      clearSelection();
+      await loadClips();
+    } catch (e) {
+      toast.error(`Bulk update failed: ${e}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0 || bulkBusy) return;
+    if (!confirmBulkDelete) {
+      setConfirmBulkDelete(true);
+      return;
+    }
+    setBulkBusy(true);
+    try {
+      const removed = await deleteClipsBulk(ids, true);
+      toast.success(`Deleted ${removed} clip${removed !== 1 ? "s" : ""}`);
+      clearSelection();
+      await loadClips();
+    } catch (e) {
+      toast.error(`Bulk delete failed: ${e}`);
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleStartRename = (clip: Clip) => {
+    setEditingClipId(clip.id);
+    setEditTitleDraft(clip.title ?? "");
+    setEditThemeDraft(clip.collection_theme ?? "");
+  };
+
+  const handleSaveRename = async (clipId: string) => {
+    if (savingEdit) return;
+    setSavingEdit(true);
+    try {
+      await updateClipMetadata(clipId, {
+        title: editTitleDraft.trim() || undefined,
+        collectionTheme: editThemeDraft.trim(),
+      });
+      setClips((prev) =>
+        prev.map((c) =>
+          c.id === clipId
+            ? {
+                ...c,
+                title: editTitleDraft.trim() || c.title,
+                collection_theme: editThemeDraft.trim() || null,
+              }
+            : c
+        )
+      );
+      setEditingClipId(null);
+      toast.success("Clip metadata updated");
+    } catch (e) {
+      toast.error(`Update failed: ${e}`);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   const handleBuildMontage = async (group: ThemedMontageGroup) => {
     if (buildingThemeKey) return;
     setBuildingThemeKey(group.key);
@@ -577,7 +668,7 @@ export function ClipsDashboard() {
     toast.info(`Building "${montageLabel}" montage from ${group.count} clips...`);
     try {
       const trimmedMusic = montageMusicPath.trim();
-      const res = await invoke<CompilationResult>("build_themed_compilation", {
+      const res = await createCompilation({
         theme: group.theme,
         gameId: group.gameId,
         clipIds: group.clipIds,
@@ -589,11 +680,15 @@ export function ClipsDashboard() {
         musicPath: trimmedMusic || null,
         beatSync: trimmedMusic ? true : montageBeatSync,
         speedRamp: montageSpeedRamp,
+        springFx: trimmedMusic ? montageSpringFx : false,
+        synthAudioFx: trimmedMusic ? montageSynthAudioFx : false,
       });
       const secs = Math.round((res?.duration_ms ?? 0) / 1000);
       const extras = [
         res?.beat_synced ? (res.bpm ? `beat-synced ${Math.round(res.bpm)} BPM` : "beat-synced") : "",
         res?.speed_ramped ? "speed-ramped" : "",
+        res?.spring_fx ? "spring FX" : "",
+        res?.synth_audio_fx ? "synth beat FX" : "",
       ].filter(Boolean).join(", ");
       toast.success(
         `Montage ready: "${montageLabel}" (${res?.clips_used ?? group.count} clips${secs > 0 ? `, ${secs}s` : ""}${extras ? ` · ${extras}` : ""})`
@@ -900,6 +995,30 @@ export function ClipsDashboard() {
                   />
                   <span>Speed-Ramp Impacts</span>
                 </label>
+                {montageMusicPath.trim() && (
+                  <>
+                    <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                      <input
+                        type="checkbox"
+                        data-testid="montage-spring-fx-toggle"
+                        aria-label="Spring Physics Beat FX"
+                        checked={montageSpringFx}
+                        onChange={(e) => setMontageSpringFx(e.target.checked)}
+                      />
+                      <span>Spring Physics Beat FX</span>
+                    </label>
+                    <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                      <input
+                        type="checkbox"
+                        data-testid="montage-synth-audio-fx-toggle"
+                        aria-label="Synth Beat Risers & Drops"
+                        checked={montageSynthAudioFx}
+                        onChange={(e) => setMontageSynthAudioFx(e.target.checked)}
+                      />
+                      <span>Synth Beat Risers &amp; Drops</span>
+                    </label>
+                  </>
+                )}
                 <label className="flex items-center gap-1.5 cursor-pointer text-[11px] ml-auto">
                   <input
                     type="checkbox"
@@ -1119,14 +1238,36 @@ export function ClipsDashboard() {
                       fmt === "montage" ? (clip.collection_theme ? `Montage · ${clip.collection_theme}` : "Montage") :
                       fmt === "compilation" ? (clip.collection_theme ? `Compilation · ${clip.collection_theme}` : "Compilation") :
                       fmt === "skip" ? "Skip" : null;
+                    const isSelected = selectedIds.has(clip.id);
+                    const isEditing = editingClipId === clip.id;
                     return (
                       <Card
                         key={clip.id}
-                        className="cursor-pointer bg-background/60 border-border/60 hover:bg-muted/50 transition-colors shadow-none"
-                        onClick={() => navigate(`/editor?clipId=${clip.id}`)}
+                        data-testid={`clip-card-${clip.id}`}
+                        className={`cursor-pointer bg-background/60 transition-colors shadow-none ${
+                          isSelected
+                            ? "border-primary/70 ring-1 ring-primary/40 bg-primary/5"
+                            : "border-border/60 hover:bg-muted/50"
+                        }`}
+                        onClick={() => {
+                          if (!isEditing) navigate(`/editor?clipId=${clip.id}`);
+                        }}
                       >
                         <CardContent className="py-3.5">
-                          <div className="flex items-start gap-4">
+                          <div className="flex items-start gap-3">
+                            <div
+                              className="pt-1 shrink-0"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <input
+                                type="checkbox"
+                                data-testid={`clip-select-${clip.id}`}
+                                aria-label={`Select ${clip.title ?? "clip"}`}
+                                checked={isSelected}
+                                onChange={() => toggleSelectClip(clip.id)}
+                                className="h-4 w-4 rounded border-border accent-primary cursor-pointer"
+                              />
+                            </div>
                             <div className="flex-1 min-w-0">
                               <div className="flex items-center gap-2 mb-1 flex-wrap">
                                 <Badge variant="outline" className="text-xs">{formatGameLabel(clip.game_id)}</Badge>
@@ -1149,12 +1290,84 @@ export function ClipsDashboard() {
                                     Medal: {medalCount} {medalCount === 1 ? "event" : "events"}
                                   </Badge>
                                 )}
-                                <span className="font-medium">{clip.title ?? "Untitled Clip"}</span>
+                                {!isEditing && (
+                                  <>
+                                    <span className="font-medium">{clip.title ?? "Untitled Clip"}</span>
+                                    <button
+                                      type="button"
+                                      data-testid={`clip-rename-btn-${clip.id}`}
+                                      aria-label={`Rename ${clip.title ?? "clip"}`}
+                                      title="Edit title & theme"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleStartRename(clip);
+                                      }}
+                                      className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
+                                    >
+                                      <Pencil className="h-3 w-3" />
+                                    </button>
+                                  </>
+                                )}
                                 <span className="text-xs text-muted-foreground ml-auto tabular-nums">
                                   {clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(0)}s` : ""}
                                 </span>
                                 {statusBadge(clip.status)}
                               </div>
+                              {isEditing && (
+                                <div
+                                  className="my-2 flex items-center gap-2 flex-wrap rounded-md border border-primary/40 bg-muted/40 p-2"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="text"
+                                    data-testid="clip-rename-title-input"
+                                    aria-label="Clip Title"
+                                    placeholder="Clip title"
+                                    value={editTitleDraft}
+                                    onChange={(e) => setEditTitleDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") handleSaveRename(clip.id);
+                                      if (e.key === "Escape") setEditingClipId(null);
+                                    }}
+                                    className="text-xs bg-background border border-border rounded px-2 py-1 min-w-[180px] flex-1"
+                                  />
+                                  <input
+                                    type="text"
+                                    data-testid="clip-rename-theme-input"
+                                    aria-label="Collection Theme"
+                                    placeholder="Collection theme (optional)"
+                                    value={editThemeDraft}
+                                    onChange={(e) => setEditThemeDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Enter") handleSaveRename(clip.id);
+                                      if (e.key === "Escape") setEditingClipId(null);
+                                    }}
+                                    className="text-xs bg-background border border-border rounded px-2 py-1 min-w-[140px]"
+                                  />
+                                  <Button
+                                    type="button"
+                                    size="sm"
+                                    data-testid="clip-rename-save-btn"
+                                    className="h-7 px-2.5 text-xs gap-1"
+                                    disabled={savingEdit}
+                                    onClick={() => handleSaveRename(clip.id)}
+                                  >
+                                    <Check className="h-3 w-3" />
+                                    {savingEdit ? "Saving..." : "Save"}
+                                  </Button>
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs gap-1"
+                                    disabled={savingEdit}
+                                    onClick={() => setEditingClipId(null)}
+                                  >
+                                    <X className="h-3 w-3" />
+                                    Cancel
+                                  </Button>
+                                </div>
+                              )}
                               {clip.transcript && (
                                 <p className="text-sm text-muted-foreground truncate">{clip.transcript}</p>
                               )}
@@ -1196,6 +1409,90 @@ export function ClipsDashboard() {
           );
         })}
       </div>
+
+      {/* Floating Bulk Action Bar */}
+      {selectedIds.size > 0 && (
+        <div
+          data-testid="clips-bulk-action-bar"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 flex-wrap rounded-xl border border-primary/40 bg-card/95 backdrop-blur-md px-4 py-2.5 shadow-xl"
+        >
+          <Badge variant="secondary" className="text-xs tabular-nums mr-1">
+            {selectedIds.size} selected
+          </Badge>
+          <Button
+            type="button"
+            size="sm"
+            variant="default"
+            data-testid="bulk-approve-btn"
+            className="h-7 px-2.5 text-xs"
+            disabled={bulkBusy}
+            onClick={() => handleBulkStatusUpdate("approved", "Approved")}
+          >
+            Approve Selected
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="bulk-move-review-btn"
+            className="h-7 px-2.5 text-xs"
+            disabled={bulkBusy}
+            onClick={() => handleBulkStatusUpdate("scored", "Moved to Review")}
+          >
+            Move to Review
+          </Button>
+          {confirmBulkDelete ? (
+            <div className="flex items-center gap-1">
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                data-testid="bulk-delete-confirm-btn"
+                className="h-7 px-2.5 text-xs gap-1"
+                disabled={bulkBusy}
+                onClick={handleBulkDelete}
+              >
+                <Trash2 className="h-3 w-3" />
+                {bulkBusy ? "Deleting..." : `Confirm Delete (${selectedIds.size})`}
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                className="h-7 px-2 text-xs"
+                disabled={bulkBusy}
+                onClick={() => setConfirmBulkDelete(false)}
+              >
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive"
+              data-testid="bulk-delete-btn"
+              className="h-7 px-2.5 text-xs gap-1"
+              disabled={bulkBusy}
+              onClick={handleBulkDelete}
+            >
+              <Trash2 className="h-3 w-3" />
+              Delete Selected
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="bulk-clear-selection-btn"
+            className="h-7 px-2 text-xs"
+            disabled={bulkBusy}
+            onClick={clearSelection}
+          >
+            Clear Selection
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

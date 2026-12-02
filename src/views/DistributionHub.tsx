@@ -2,12 +2,18 @@ import { useState, useEffect, useCallback } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useNavigate } from "react-router-dom";
+import { CalendarClock, Check, Trash2, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
 import { Switch } from "@/components/ui/switch";
+import {
+  clearDistributionQueue,
+  deleteDistributionEntry,
+  updateDistributionEntry,
+} from "@/lib/tauri";
 import type { Clip } from "@/types";
 
 interface ViralBenchmarks {
@@ -106,6 +112,14 @@ function defaultScheduleInput(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+function toDatetimeLocalInput(raw: string | null): string {
+  if (!raw) return defaultScheduleInput();
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) return defaultScheduleInput();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${parsed.getFullYear()}-${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())}T${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+}
+
 function buildDefaultCaption(clip: Clip | null): string {
   if (!clip) return "";
   let summary = "";
@@ -159,6 +173,13 @@ export function DistributionHub() {
   const [generatingThumbnails, setGeneratingThumbnails] = useState(false);
   const [thumbnailVariants, setThumbnailVariants] = useState<ViralThumbnailVariant[]>([]);
   const [activeThumbnailPath, setActiveThumbnailPath] = useState<string | null>(null);
+
+  const [reschedulingId, setReschedulingId] = useState<string | null>(null);
+  const [rescheduleValue, setRescheduleValue] = useState<string>(defaultScheduleInput);
+  const [savingReschedule, setSavingReschedule] = useState(false);
+  const [confirmClearScope, setConfirmClearScope] = useState<"scheduled" | "failed" | null>(null);
+  const [clearingScope, setClearingScope] = useState(false);
+  const [excludedBatchIds, setExcludedBatchIds] = useState<Set<string>>(() => new Set());
 
   const refreshStatus = useCallback(async (urlToCheck: string, keyToCheck: string) => {
     setChecking(true);
@@ -422,16 +443,36 @@ export function DistributionHub() {
     toast.success("Inserted hook into caption");
   };
 
+  const approvedClips = clips.filter(c => c.status === "approved");
+  const batchClips = approvedClips.filter(c => !excludedBatchIds.has(c.id));
+  const approvedClipsCount = batchClips.length;
+
+  const handleExcludeFromBatch = (clipId: string) => {
+    setExcludedBatchIds(prev => {
+      const next = new Set(prev);
+      next.add(clipId);
+      return next;
+    });
+  };
+
+  const handleRestoreBatchClips = () => {
+    setExcludedBatchIds(new Set());
+  };
+
   const handleBatchScheduleApproved = async () => {
     if (!status?.api_reachable || selectedChannels.length === 0) {
       toast.error("Connect Postiz and select at least one channel first.");
+      return;
+    }
+    if (batchClips.length === 0) {
+      toast.info("No clips remaining in the Ready-to-Post batch list.");
       return;
     }
     const targets = status.integrations
       .filter(ch => selectedChannels.includes(ch.id))
       .map(ch => ({ integration_id: ch.id, identifier: ch.identifier }));
     setBatchScheduling(true);
-    toast.info(`Batch-scheduling approved clips every ${batchCadenceHours}h...`);
+    toast.info(`Batch-scheduling ${batchClips.length} approved clip${batchClips.length !== 1 ? "s" : ""} every ${batchCadenceHours}h...`);
     try {
       const res = await invoke<BatchScheduleResult>("batch_schedule_approved", {
         mode: "postiz",
@@ -440,6 +481,7 @@ export function DistributionHub() {
         postizUrl: postizUrl.trim(),
         apiKey: postizKey.trim(),
         targets,
+        clipIds: batchClips.map(c => c.id),
       });
       const count = res.processed ?? res.scheduled ?? 0;
       const failed = res.failed ?? 0;
@@ -453,6 +495,60 @@ export function DistributionHub() {
       toast.error(`Batch schedule failed: ${e}`);
     } finally {
       setBatchScheduling(false);
+    }
+  };
+
+  const handleRemoveEntry = async (entryId: string) => {
+    try {
+      await deleteDistributionEntry(entryId);
+      setHistory(prev => prev.filter(e => e.id !== entryId));
+      if (reschedulingId === entryId) setReschedulingId(null);
+      toast.success("Distribution entry removed");
+    } catch (e) {
+      toast.error(`Failed to remove entry: ${e}`);
+    }
+  };
+
+  const handleStartReschedule = (entry: DistEntry) => {
+    setReschedulingId(entry.id);
+    setRescheduleValue(toDatetimeLocalInput(entry.scheduled_at));
+  };
+
+  const handleSaveReschedule = async (entryId: string) => {
+    const parsed = new Date(rescheduleValue);
+    if (Number.isNaN(parsed.getTime())) {
+      toast.error("Pick a valid reschedule date and time.");
+      return;
+    }
+    setSavingReschedule(true);
+    try {
+      const iso = parsed.toISOString();
+      await updateDistributionEntry(entryId, { scheduledAt: iso, status: "scheduled" });
+      setReschedulingId(null);
+      toast.success("Post rescheduled");
+      await loadData();
+    } catch (e) {
+      toast.error(`Reschedule failed: ${e}`);
+    } finally {
+      setSavingReschedule(false);
+    }
+  };
+
+  const handleClearQueue = async (scope: "scheduled" | "failed") => {
+    if (confirmClearScope !== scope) {
+      setConfirmClearScope(scope);
+      return;
+    }
+    setClearingScope(true);
+    try {
+      const count = await clearDistributionQueue(scope);
+      setConfirmClearScope(null);
+      toast.success(`Cleared ${count} ${scope} ${count === 1 ? "entry" : "entries"}`);
+      await loadData();
+    } catch (e) {
+      toast.error(`Clear ${scope} failed: ${e}`);
+    } finally {
+      setClearingScope(false);
     }
   };
 
@@ -520,9 +616,8 @@ export function DistributionHub() {
     }
   };
 
-  const approvedClipsCount = clips.filter(c => c.status === "approved").length;
-
   const scheduled = history.filter(h => h.status === "scheduled");
+  const failedEntries = history.filter(h => h.status === "failed");
   const posted = history.filter(h => h.status === "posted");
   const drafts = history.filter(h => h.status === "draft");
 
@@ -1017,15 +1112,59 @@ export function DistributionHub() {
                 </div>
 
                 {/* Batch Schedule All Approved (Postiz) */}
-                <div className="rounded-md bg-muted/40 border border-border/60 p-2.5 space-y-2">
+                <div data-testid="ready-to-post-batch" className="rounded-md bg-muted/40 border border-border/60 p-2.5 space-y-2">
                   <div className="flex items-center justify-between gap-2 flex-wrap">
                     <div>
-                      <p className="text-xs font-medium">Batch Schedule Approved Clips ({approvedClipsCount})</p>
+                      <p className="text-xs font-medium">
+                        Ready to Post Batch ({approvedClipsCount}{excludedBatchIds.size > 0 ? ` of ${approvedClips.length}` : ""})
+                      </p>
                       <p className="text-[11px] text-muted-foreground">
-                        Queue all approved clips across selected Postiz channels on a steady cadence.
+                        Queue approved clips across selected Postiz channels on a steady cadence. Remove any clip below before scheduling.
                       </p>
                     </div>
+                    {excludedBatchIds.size > 0 && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={handleRestoreBatchClips}
+                      >
+                        Restore {excludedBatchIds.size} removed
+                      </Button>
+                    )}
                   </div>
+                  {batchClips.length > 0 && (
+                    <div className="max-h-32 overflow-y-auto space-y-1 pr-1">
+                      {batchClips.map(clip => (
+                        <div
+                          key={clip.id}
+                          data-testid={`batch-clip-row-${clip.id}`}
+                          className="flex items-center justify-between gap-2 rounded bg-background/70 border border-border/50 px-2 py-1 text-[11px]"
+                        >
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {clip.game_id && (
+                              <Badge variant="outline" className="text-[10px] h-4 px-1 shrink-0 capitalize">
+                                {clip.game_id}
+                              </Badge>
+                            )}
+                            <span className="truncate">{clip.title ?? "Untitled Clip"}</span>
+                          </div>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            data-testid={`batch-remove-${clip.id}`}
+                            aria-label={`Remove ${clip.title ?? "clip"} from batch`}
+                            className="h-5 w-5 p-0 text-muted-foreground hover:text-destructive shrink-0"
+                            onClick={() => handleExcludeFromBatch(clip.id)}
+                          >
+                            <X className="h-3 w-3" />
+                          </Button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                   <div className="flex items-center gap-2 flex-wrap">
                     <select
                       aria-label="Batch Schedule Cadence"
@@ -1148,23 +1287,239 @@ export function DistributionHub() {
         </CardContent>
       </Card>
 
+      {/* Distribution Queue Controls */}
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <h3 className="text-sm font-semibold text-muted-foreground">
+          Distribution Queue &amp; History ({history.length})
+        </h3>
+        <div className="flex items-center gap-2 flex-wrap">
+          {confirmClearScope === "scheduled" ? (
+            <div className="flex items-center gap-1">
+              <Button
+                data-testid="clear-scheduled-confirm-btn"
+                variant="destructive"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                disabled={clearingScope}
+                onClick={() => handleClearQueue("scheduled")}
+              >
+                {clearingScope ? "Clearing..." : `Confirm Clear Scheduled (${scheduled.length})`}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={clearingScope}
+                onClick={() => setConfirmClearScope(null)}
+              >
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <Button
+              data-testid="clear-scheduled-btn"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              disabled={scheduled.length === 0 || clearingScope}
+              onClick={() => handleClearQueue("scheduled")}
+            >
+              Clear Scheduled ({scheduled.length})
+            </Button>
+          )}
+          {confirmClearScope === "failed" ? (
+            <div className="flex items-center gap-1">
+              <Button
+                data-testid="clear-failed-confirm-btn"
+                variant="destructive"
+                size="sm"
+                className="h-7 px-2.5 text-xs"
+                disabled={clearingScope}
+                onClick={() => handleClearQueue("failed")}
+              >
+                {clearingScope ? "Clearing..." : `Confirm Clear Failed (${failedEntries.length})`}
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={clearingScope}
+                onClick={() => setConfirmClearScope(null)}
+              >
+                Cancel
+              </Button>
+            </div>
+          ) : (
+            <Button
+              data-testid="clear-failed-btn"
+              variant="outline"
+              size="sm"
+              className="h-7 px-2.5 text-xs"
+              disabled={failedEntries.length === 0 || clearingScope}
+              onClick={() => handleClearQueue("failed")}
+            >
+              Clear Failed ({failedEntries.length})
+            </Button>
+          )}
+        </div>
+      </div>
+
       {/* Scheduled Queue */}
       {scheduled.length > 0 && (
         <div className="space-y-2.5">
           <h3 className="text-sm font-semibold text-muted-foreground">Scheduled ({scheduled.length})</h3>
-          {scheduled.map(entry => (
-            <Card key={entry.id}>
-              <CardContent className="py-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 min-w-0">
-                    <Badge variant="outline" className="capitalize">{entry.platform}</Badge>
-                    <span className="text-sm truncate">{entry.clip_title ?? entry.clip_id}</span>
+          {scheduled.map(entry => {
+            const isRescheduling = reschedulingId === entry.id;
+            return (
+              <Card key={entry.id} data-testid={`dist-scheduled-row-${entry.id}`}>
+                <CardContent className="py-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Badge variant="outline" className="capitalize">{entry.platform}</Badge>
+                      <span className="text-sm truncate">{entry.clip_title ?? entry.clip_id}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-xs text-muted-foreground mr-1">{entry.scheduled_at ?? "Pending"}</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid={`dist-reschedule-btn-${entry.id}`}
+                        className="h-7 px-2 text-xs gap-1"
+                        onClick={() => (isRescheduling ? setReschedulingId(null) : handleStartReschedule(entry))}
+                      >
+                        <CalendarClock className="h-3 w-3" />
+                        Reschedule
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid={`dist-remove-btn-${entry.id}`}
+                        className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive gap-1"
+                        onClick={() => handleRemoveEntry(entry.id)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Remove
+                      </Button>
+                    </div>
                   </div>
-                  <span className="text-xs text-muted-foreground shrink-0">{entry.scheduled_at ?? "Pending"}</span>
-                </div>
-              </CardContent>
-            </Card>
-          ))}
+                  {isRescheduling && (
+                    <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-border/50">
+                      <input
+                        type="datetime-local"
+                        aria-label="Reschedule Date Time"
+                        data-testid={`dist-reschedule-input-${entry.id}`}
+                        className="text-xs bg-muted border border-border rounded px-2 py-1"
+                        value={rescheduleValue}
+                        onChange={e => setRescheduleValue(e.target.value)}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid={`dist-reschedule-save-${entry.id}`}
+                        className="h-7 px-2.5 text-xs gap-1"
+                        disabled={savingReschedule}
+                        onClick={() => handleSaveReschedule(entry.id)}
+                      >
+                        <Check className="h-3 w-3" />
+                        {savingReschedule ? "Saving..." : "Save"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={savingReschedule}
+                        onClick={() => setReschedulingId(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Failed Queue */}
+      {failedEntries.length > 0 && (
+        <div className="space-y-2.5">
+          <h3 className="text-sm font-semibold text-red-400">Failed ({failedEntries.length})</h3>
+          {failedEntries.map(entry => {
+            const isRescheduling = reschedulingId === entry.id;
+            return (
+              <Card key={entry.id} data-testid={`dist-failed-row-${entry.id}`} className="border-red-500/25">
+                <CardContent className="py-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Badge variant="destructive" className="capitalize">{entry.platform}</Badge>
+                      <span className="text-sm truncate">{entry.clip_title ?? entry.clip_id}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid={`dist-reschedule-btn-${entry.id}`}
+                        className="h-7 px-2 text-xs gap-1"
+                        onClick={() => (isRescheduling ? setReschedulingId(null) : handleStartReschedule(entry))}
+                      >
+                        <CalendarClock className="h-3 w-3" />
+                        Reschedule
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid={`dist-remove-btn-${entry.id}`}
+                        className="h-7 px-2 text-xs text-muted-foreground hover:text-destructive gap-1"
+                        onClick={() => handleRemoveEntry(entry.id)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Remove
+                      </Button>
+                    </div>
+                  </div>
+                  {isRescheduling && (
+                    <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-border/50">
+                      <input
+                        type="datetime-local"
+                        aria-label="Reschedule Date Time"
+                        data-testid={`dist-reschedule-input-${entry.id}`}
+                        className="text-xs bg-muted border border-border rounded px-2 py-1"
+                        value={rescheduleValue}
+                        onChange={e => setRescheduleValue(e.target.value)}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        data-testid={`dist-reschedule-save-${entry.id}`}
+                        className="h-7 px-2.5 text-xs gap-1"
+                        disabled={savingReschedule}
+                        onClick={() => handleSaveReschedule(entry.id)}
+                      >
+                        <Check className="h-3 w-3" />
+                        {savingReschedule ? "Saving..." : "Save"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        disabled={savingReschedule}
+                        onClick={() => setReschedulingId(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            );
+          })}
         </div>
       )}
 
@@ -1172,17 +1527,76 @@ export function DistributionHub() {
       {drafts.length > 0 && (
         <div className="space-y-2.5">
           <h3 className="text-sm font-semibold text-muted-foreground">Saved Drafts ({drafts.length})</h3>
-          {drafts.map(entry => (
-            <Card key={entry.id} className="bg-muted/30">
-              <CardContent className="py-2.5 flex items-center justify-between text-xs">
-                <div className="flex items-center gap-2">
-                  <Badge variant="secondary" className="capitalize">{entry.platform}</Badge>
-                  <span>{entry.clip_title ?? entry.clip_id}</span>
-                </div>
-                <span className="text-muted-foreground">Draft in Postiz</span>
-              </CardContent>
-            </Card>
-          ))}
+          {drafts.map(entry => {
+            const isRescheduling = reschedulingId === entry.id;
+            return (
+              <Card key={entry.id} className="bg-muted/30">
+                <CardContent className="py-2.5 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Badge variant="secondary" className="capitalize">{entry.platform}</Badge>
+                      <span className="truncate">{entry.clip_title ?? entry.clip_id}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span className="text-muted-foreground mr-1">Draft in Postiz</span>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid={`dist-reschedule-btn-${entry.id}`}
+                        className="h-6 px-2 text-[11px] gap-1"
+                        onClick={() => (isRescheduling ? setReschedulingId(null) : handleStartReschedule(entry))}
+                      >
+                        <CalendarClock className="h-3 w-3" />
+                        Reschedule
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        data-testid={`dist-remove-btn-${entry.id}`}
+                        className="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive gap-1"
+                        onClick={() => handleRemoveEntry(entry.id)}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Remove
+                      </Button>
+                    </div>
+                  </div>
+                  {isRescheduling && (
+                    <div className="flex items-center gap-2 flex-wrap pt-1 border-t border-border/50">
+                      <input
+                        type="datetime-local"
+                        aria-label="Reschedule Date Time"
+                        className="text-xs bg-muted border border-border rounded px-2 py-1"
+                        value={rescheduleValue}
+                        onChange={e => setRescheduleValue(e.target.value)}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        className="h-6 px-2 text-[11px] gap-1"
+                        disabled={savingReschedule}
+                        onClick={() => handleSaveReschedule(entry.id)}
+                      >
+                        <Check className="h-3 w-3" />
+                        Save
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 px-2 text-[11px]"
+                        onClick={() => setReschedulingId(null)}
+                      >
+                        Cancel
+                      </Button>
+                    </div>
+                  )}
+                </CardContent>
+              </Card>
+            );
+          })}
         </div>
       )}
 
@@ -1199,12 +1613,14 @@ export function DistributionHub() {
                   <th className="text-left px-3 py-2 text-xs font-medium">Posted</th>
                   <th className="text-right px-3 py-2 text-xs font-medium">Views</th>
                   <th className="text-right px-3 py-2 text-xs font-medium">Likes</th>
+                  <th className="text-right px-3 py-2 text-xs font-medium">Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {posted.map(entry => {
                   let views = 0, likes = 0;
                   try { const d = JSON.parse(entry.engagement_data || "{}"); views = d.views || 0; likes = d.likes || 0; } catch {}
+                  const isRescheduling = reschedulingId === entry.id;
                   return (
                     <tr key={entry.id} className="border-t border-border/50">
                       <td className="px-3 py-2 text-xs">{entry.clip_title ?? entry.clip_id}</td>
@@ -1212,6 +1628,60 @@ export function DistributionHub() {
                       <td className="px-3 py-2 text-xs text-muted-foreground">{entry.posted_at ?? "-"}</td>
                       <td className="px-3 py-2 text-xs text-right">{views.toLocaleString()}</td>
                       <td className="px-3 py-2 text-xs text-right">{likes.toLocaleString()}</td>
+                      <td className="px-3 py-2 text-xs text-right">
+                        {isRescheduling ? (
+                          <div className="inline-flex items-center gap-1 justify-end">
+                            <input
+                              type="datetime-local"
+                              aria-label="Reschedule Date Time"
+                              className="text-[11px] bg-muted border border-border rounded px-1.5 py-0.5"
+                              value={rescheduleValue}
+                              onChange={e => setRescheduleValue(e.target.value)}
+                            />
+                            <Button
+                              type="button"
+                              size="sm"
+                              className="h-6 px-2 text-[11px]"
+                              disabled={savingReschedule}
+                              onClick={() => handleSaveReschedule(entry.id)}
+                            >
+                              Save
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-6 px-1.5 text-[11px]"
+                              onClick={() => setReschedulingId(null)}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1 justify-end">
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              data-testid={`dist-reschedule-btn-${entry.id}`}
+                              className="h-6 px-2 text-[11px]"
+                              onClick={() => handleStartReschedule(entry)}
+                            >
+                              Reschedule
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              data-testid={`dist-remove-btn-${entry.id}`}
+                              className="h-6 px-2 text-[11px] text-muted-foreground hover:text-destructive"
+                              onClick={() => handleRemoveEntry(entry.id)}
+                            >
+                              Remove
+                            </Button>
+                          </div>
+                        )}
+                      </td>
                     </tr>
                   );
                 })}

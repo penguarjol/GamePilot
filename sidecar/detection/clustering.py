@@ -819,6 +819,8 @@ def cluster_candidates(
     max_clips: int = 16,
     game_skill: Optional[dict] = None,
     telemetry_events: Optional[list[dict]] = None,
+    audio_1hz: Optional[dict] = None,
+    target_format: Optional[str] = None,
 ) -> list[dict]:
     """Merge nearby raw signal detections into ranked, non-overlapping highlight clips."""
     combined_raw = list(raw_candidates or [])
@@ -836,7 +838,7 @@ def cluster_candidates(
                 combined_raw.append(tc)
                 existing_tel.add(key)
 
-    if not combined_raw:
+    if not combined_raw and not audio_1hz:
         return []
 
     eff_pre_pad_ms = (
@@ -1012,7 +1014,7 @@ def cluster_candidates(
         clip_entry["rationale"] = build_structured_rationale(clip_entry)
         merged.append(clip_entry)
 
-    if not merged and clusters:
+    if not merged and clusters and not audio_1hz:
         best_cluster = max(clusters, key=lambda cl: (len(cl), max(float(c.get("confidence", 0.0)) for c in cl)))
         return cluster_candidates(
             best_cluster,
@@ -1028,7 +1030,31 @@ def cluster_candidates(
             max_clips=max_clips,
             game_skill=game_skill,
             telemetry_events=None,
+            audio_1hz=None,
+            target_format=target_format,
         )
+
+    if audio_1hz is not None:
+        from detection.format_profiles import detect_format_candidates
+
+        dur_s = (
+            float(duration_ms) / 1000.0
+            if duration_ms > 0
+            else float(audio_1hz.get("duration_s") or len(audio_1hz.get("rms_1hz") or []))
+        )
+        audio_peaks = [c for c in combined_raw if c.get("signal") == "audio"]
+        scene_cuts = [c for c in combined_raw if c.get("signal") == "scene"]
+        fmt_cands = detect_format_candidates(
+            audio_1hz=audio_1hz,
+            duration_s=dur_s,
+            audio_peaks=audio_peaks,
+            scene_cuts=scene_cuts,
+            target_format=target_format,
+            game_skill=game_skill,
+        )
+        if fmt_cands:
+            merged = soft_nms_clips(merged + fmt_cands, sigma=0.65, score_threshold=10.0)
+            return merged[:eff_max_clips]
 
     merged.sort(key=lambda c: (c["composite_score"], c["confidence"], len(c["signals"])), reverse=True)
     return merged[:eff_max_clips]

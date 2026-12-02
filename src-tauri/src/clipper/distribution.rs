@@ -697,6 +697,173 @@ pub async fn share_clip_via_discord_webhook(
     Ok(serde_json::json!({ "attached_video": false }))
 }
 
+/// Extract a Postiz post ID from a Postiz API `POST /posts` JSON response.
+/// Handles array responses (`[{"postId": "..."}]` or `[{"id": "..."}]`) and object responses.
+pub fn extract_postiz_post_id(resp: &serde_json::Value, idx: usize) -> Option<String> {
+    let candidate = if let Some(arr) = resp.as_array() {
+        arr.get(idx).or_else(|| arr.first())
+    } else {
+        Some(resp)
+    }?;
+
+    for key in ["postId", "id"] {
+        if let Some(s) = candidate.get(key).and_then(|v| v.as_str()) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Best-effort DELETE of a scheduled/draft post in Postiz via Public API v1.
+pub async fn delete_postiz_post(
+    postiz_url: &str,
+    api_key: &str,
+    postiz_post_id: &str,
+) -> Result<(), String> {
+    let key = api_key.trim();
+    let pid = postiz_post_id.trim();
+    if key.is_empty() || pid.is_empty() {
+        return Ok(());
+    }
+    let api_base = normalize_postiz_api_base(postiz_url);
+    let url = format!("{}/posts/{}", api_base, pid);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let resp = client
+        .delete(&url)
+        .header("Authorization", key)
+        .send()
+        .await
+        .map_err(|e| format!("Failed to delete Postiz post {}: {}", pid, e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(format!("Postiz DELETE {} returned {}: {}", pid, status, text));
+    }
+    Ok(())
+}
+
+fn row_to_distribution_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<DistributionEntry> {
+    Ok(DistributionEntry {
+        id: row.get(0)?,
+        clip_id: row.get(1)?,
+        platform: row.get(2)?,
+        post_id: row.get(3)?,
+        status: row.get(4)?,
+        scheduled_at: row.get(5)?,
+        posted_at: row.get(6)?,
+        postiz_post_id: row.get(7)?,
+        engagement_data: row.get(8)?,
+    })
+}
+
+const DIST_SELECT_COLS: &str =
+    "id, clip_id, platform, post_id, status, scheduled_at, posted_at, postiz_post_id, engagement_data";
+
+pub fn get_distribution_entry(
+    conn: &rusqlite::Connection,
+    entry_id: &str,
+) -> Result<Option<DistributionEntry>, String> {
+    let sql = format!("SELECT {} FROM distribution_log WHERE id = ?1", DIST_SELECT_COLS);
+    match conn.query_row(&sql, rusqlite::params![entry_id], row_to_distribution_entry) {
+        Ok(entry) => Ok(Some(entry)),
+        Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+        Err(e) => Err(format!("DB error fetching distribution entry: {}", e)),
+    }
+}
+
+pub fn delete_distribution_entry(
+    conn: &rusqlite::Connection,
+    entry_id: &str,
+) -> Result<usize, String> {
+    conn.execute(
+        "DELETE FROM distribution_log WHERE id = ?1",
+        rusqlite::params![entry_id],
+    )
+    .map_err(|e| format!("Failed to delete distribution entry: {}", e))
+}
+
+pub fn update_distribution_entry(
+    conn: &rusqlite::Connection,
+    entry_id: &str,
+    scheduled_at: Option<String>,
+    status: Option<String>,
+    platform: Option<String>,
+) -> Result<DistributionEntry, String> {
+    let mut sets: Vec<String> = Vec::new();
+    let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+
+    if let Some(sched) = scheduled_at {
+        sets.push(format!("scheduled_at = ?{}", params.len() + 1));
+        params.push(Box::new(sched));
+    }
+    if let Some(st) = status {
+        sets.push(format!("status = ?{}", params.len() + 1));
+        params.push(Box::new(st));
+    }
+    if let Some(plat) = platform {
+        sets.push(format!("platform = ?{}", params.len() + 1));
+        params.push(Box::new(plat));
+    }
+
+    if !sets.is_empty() {
+        let id_idx = params.len() + 1;
+        params.push(Box::new(entry_id.to_string()));
+        let sql = format!(
+            "UPDATE distribution_log SET {} WHERE id = ?{}",
+            sets.join(", "),
+            id_idx
+        );
+        let param_refs: Vec<&dyn rusqlite::types::ToSql> =
+            params.iter().map(|p| p.as_ref()).collect();
+        let changed = conn
+            .execute(&sql, param_refs.as_slice())
+            .map_err(|e| format!("Failed to update distribution entry: {}", e))?;
+        if changed == 0 {
+            return Err(format!("Distribution entry not found: {}", entry_id));
+        }
+    }
+
+    get_distribution_entry(conn, entry_id)?
+        .ok_or_else(|| format!("Distribution entry not found: {}", entry_id))
+}
+
+pub fn clear_distribution_queue(
+    conn: &rusqlite::Connection,
+    scope: &str,
+) -> Result<usize, String> {
+    let deleted = match scope.trim().to_lowercase().as_str() {
+        "scheduled" => conn.execute(
+            "DELETE FROM distribution_log WHERE status IN ('scheduled', 'pending', 'draft')",
+            [],
+        ),
+        "failed" => conn.execute(
+            "DELETE FROM distribution_log WHERE status = 'failed'",
+            [],
+        ),
+        "posted" => conn.execute(
+            "DELETE FROM distribution_log WHERE status = 'posted'",
+            [],
+        ),
+        "all" => conn.execute("DELETE FROM distribution_log", []),
+        other => {
+            return Err(format!(
+                "Invalid distribution queue scope '{}'. Expected 'scheduled', 'failed', 'posted', or 'all'.",
+                other
+            ));
+        }
+    }
+    .map_err(|e| format!("Failed to clear distribution queue: {}", e))?;
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,5 +973,105 @@ services:\n  postiz:\n    environment:\n      JWT_SECRET: \"keep-this-secret-123
   organizationId                      Text       \n\
   postId                              Text       \n";
         assert!(find_conflicting_temporal_text_attributes(clean).is_empty());
+    }
+
+    #[test]
+    fn distribution_crud_and_clear_queue_work() {
+        let db = crate::db::Database::open_in_memory().expect("in-memory db");
+        let conn = db.conn().unwrap();
+
+        // Insert a parent clip (FK constraint)
+        conn.execute(
+            "INSERT INTO clips (id, source_video, start_time_ms, end_time_ms, status) VALUES ('clip-1', 'vod.mp4', 0, 10000, 'approved')",
+            [],
+        )
+        .unwrap();
+
+        // Insert entries across scopes including postiz_post_id
+        conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at, postiz_post_id) VALUES ('d1', 'clip-1', 'tiktok', 'scheduled', '2026-12-10T18:00:00Z', 'pz-101')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at) VALUES ('d2', 'clip-1', 'youtube', 'failed', '2026-12-09T18:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status, posted_at) VALUES ('d3', 'clip-1', 'instagram', 'posted', '2026-12-08T18:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status, scheduled_at) VALUES ('d4', 'clip-1', 'x', 'scheduled', '2026-12-11T18:00:00Z')",
+            [],
+        )
+        .unwrap();
+
+        // Get + verify postiz_post_id
+        let d1 = get_distribution_entry(&conn, "d1").unwrap().unwrap();
+        assert_eq!(d1.postiz_post_id.as_deref(), Some("pz-101"));
+        assert_eq!(d1.platform, "tiktok");
+
+        // Update entry fields
+        let updated = update_distribution_entry(
+            &conn,
+            "d1",
+            Some("2026-12-12T20:00:00Z".to_string()),
+            Some("scheduled".to_string()),
+            Some("youtube".to_string()),
+        )
+        .unwrap();
+        assert_eq!(updated.scheduled_at.as_deref(), Some("2026-12-12T20:00:00Z"));
+        assert_eq!(updated.platform, "youtube");
+        assert_eq!(updated.postiz_post_id.as_deref(), Some("pz-101"));
+
+        // Delete single entry
+        assert_eq!(delete_distribution_entry(&conn, "d1").unwrap(), 1);
+        assert!(get_distribution_entry(&conn, "d1").unwrap().is_none());
+
+        // Clear failed
+        assert_eq!(clear_distribution_queue(&conn, "failed").unwrap(), 1);
+        assert!(get_distribution_entry(&conn, "d2").unwrap().is_none());
+
+        // Clear scheduled
+        assert_eq!(clear_distribution_queue(&conn, "scheduled").unwrap(), 1);
+        assert!(get_distribution_entry(&conn, "d4").unwrap().is_none());
+
+        // Posted still survives until cleared
+        assert!(get_distribution_entry(&conn, "d3").unwrap().is_some());
+        assert_eq!(clear_distribution_queue(&conn, "posted").unwrap(), 1);
+        assert!(get_distribution_entry(&conn, "d3").unwrap().is_none());
+
+        // Invalid scope returns Err
+        assert!(clear_distribution_queue(&conn, "bogus").is_err());
+
+        // Clear all
+        conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status) VALUES ('d5', 'clip-1', 'tiktok', 'scheduled')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO distribution_log (id, clip_id, platform, status) VALUES ('d6', 'clip-1', 'youtube', 'posted')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(clear_distribution_queue(&conn, "all").unwrap(), 2);
+    }
+
+    #[test]
+    fn extracts_postiz_post_id_from_array_and_object() {
+        let arr = serde_json::json!([
+            { "postId": "p-first", "integration": "int-1" },
+            { "id": "p-second", "integration": "int-2" }
+        ]);
+        assert_eq!(extract_postiz_post_id(&arr, 0).as_deref(), Some("p-first"));
+        assert_eq!(extract_postiz_post_id(&arr, 1).as_deref(), Some("p-second"));
+        assert_eq!(extract_postiz_post_id(&arr, 9).as_deref(), Some("p-first"));
+
+        let obj = serde_json::json!({ "id": "p-obj" });
+        assert_eq!(extract_postiz_post_id(&obj, 0).as_deref(), Some("p-obj"));
     }
 }

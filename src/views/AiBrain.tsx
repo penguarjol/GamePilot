@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   Activity,
+  AlertTriangle,
   Brain,
   CheckCircle2,
   Cpu,
@@ -9,6 +10,7 @@ import {
   History,
   MessageSquareText,
   Play,
+  Radar,
   RefreshCw,
   RotateCcw,
   Scale,
@@ -22,6 +24,12 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
+import {
+  runVodBenchmark,
+  runVodOptimize,
+  type VodBenchmarkResult,
+  type VodOptimizeProposal,
+} from "@/lib/tauri";
 
 interface GameSkillInfo {
   game_id: string;
@@ -299,6 +307,23 @@ function formatMetric(val: number | null | undefined, digits = 3, suffix = ""): 
   return `${val.toFixed(digits)}${suffix}`;
 }
 
+function formatRatioPct(val: number | null | undefined): string {
+  if (typeof val !== "number" || !Number.isFinite(val)) return "—";
+  const pct = val <= 1 && val >= 0 ? val * 100 : val;
+  return `${pct.toFixed(1)}%`;
+}
+
+function defaultCreatorHandlesForGame(gameId: string): string {
+  switch (gameId.toLowerCase()) {
+    case "league":
+      return "caedrel, doublelift";
+    case "pubg":
+      return "tgltn";
+    default:
+      return "caedrel, doublelift, tgltn";
+  }
+}
+
 const BENTO_CARD = "bg-card/90 border-border/70 shadow-sm";
 
 function formatGameLabel(gameId: string): string {
@@ -461,6 +486,17 @@ export function AiBrain() {
   const [runningBacktest, setRunningBacktest] = useState<boolean>(false);
   const [offlineEval, setOfflineEval] = useState<OfflineEvalReport | null>(null);
 
+  const [vodCreatorHandles, setVodCreatorHandles] = useState<string>(() =>
+    defaultCreatorHandlesForGame("")
+  );
+  const [vodHandlesTouched, setVodHandlesTouched] = useState<boolean>(false);
+  const [runningVodBenchmark, setRunningVodBenchmark] = useState<boolean>(false);
+  const [vodBenchmark, setVodBenchmark] = useState<VodBenchmarkResult | null>(null);
+  const [runningVodOptimize, setRunningVodOptimize] = useState<boolean>(false);
+  const [vodProposal, setVodProposal] = useState<VodOptimizeProposal | null>(null);
+  const [vodProposalDraft, setVodProposalDraft] = useState<string>("");
+  const [applyingVodProposal, setApplyingVodProposal] = useState<boolean>(false);
+
   const loadMetadata = useCallback(async () => {
     const [skillsRes, pendingRes] = await Promise.all([
       invoke<GameSkillInfo[]>("list_game_skills").catch(() => []),
@@ -488,7 +524,10 @@ export function AiBrain() {
 
   useEffect(() => {
     loadDashboard(selectedGame);
-  }, [selectedGame, loadDashboard]);
+    if (!vodHandlesTouched) {
+      setVodCreatorHandles(defaultCreatorHandlesForGame(selectedGame));
+    }
+  }, [selectedGame, loadDashboard, vodHandlesTouched]);
 
   const gameOptions = useMemo(() => {
     const map = new Map<string, string>();
@@ -599,6 +638,71 @@ export function AiBrain() {
     } finally {
       setRunningBacktest(false);
     }
+  };
+
+  const handleRunVodBenchmark = async () => {
+    if (runningVodBenchmark) return;
+    setRunningVodBenchmark(true);
+    try {
+      const handles = vodCreatorHandles
+        .split(",")
+        .map((h) => h.trim().replace(/^@+/, ""))
+        .filter(Boolean);
+      const res = await runVodBenchmark(
+        selectedGame || undefined,
+        handles.length > 0 ? handles : undefined
+      );
+      setVodBenchmark(res);
+      toast.success("Creator VOD benchmark complete");
+    } catch (e) {
+      toast.error(`VOD benchmark failed: ${e}`);
+    } finally {
+      setRunningVodBenchmark(false);
+    }
+  };
+
+  const handleProposeVodSkillUpdate = async () => {
+    if (runningVodOptimize) return;
+    setRunningVodOptimize(true);
+    try {
+      const res = await runVodOptimize(revisionTargetGameId);
+      setVodProposal(res);
+      const md = res.proposed_markdown ?? res.proposed_content ?? res.content ?? "";
+      setVodProposalDraft(md);
+      toast.success(
+        `VOD Skill update proposal ready for ${formatGameLabel(revisionTargetGameId)} — review before applying`
+      );
+    } catch (e) {
+      toast.error(`VOD skill proposal failed: ${e}`);
+    } finally {
+      setRunningVodOptimize(false);
+    }
+  };
+
+  const handleApproveVodProposal = async () => {
+    if (!vodProposal || applyingVodProposal) return;
+    setApplyingVodProposal(true);
+    try {
+      const targetId = vodProposal.game_id || revisionTargetGameId;
+      await invoke("apply_agentic_skill_proposal", {
+        gameId: targetId,
+        proposedMarkdown: vodProposalDraft,
+      });
+      toast.success(`Applied VOD-calibrated skill update for ${formatGameLabel(targetId)}`);
+      setVodProposal(null);
+      setVodProposalDraft("");
+      await Promise.all([loadMetadata(), loadDashboard(selectedGame)]);
+    } catch (e) {
+      toast.error(`Failed to apply VOD skill update: ${e}`);
+    } finally {
+      setApplyingVodProposal(false);
+    }
+  };
+
+  const handleDiscardVodProposal = () => {
+    setVodProposal(null);
+    setVodProposalDraft("");
+    toast.info("VOD skill proposal discarded — active skill unchanged");
   };
 
   const handleRunRevision = async () => {
@@ -1497,6 +1601,360 @@ export function AiBrain() {
             <p className="text-xs text-muted-foreground">
               Click &ldquo;Run Offline Backtest&rdquo; to evaluate Baseline vs. Calibrated Ranker OOF ROC-AUC, PR-AUC, Brier Score, and Score Separation.
             </p>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Creator VOD Benchmark & Multi-Format Forensics */}
+      <Card data-testid="vod-benchmark-card" className={BENTO_CARD}>
+        <CardHeader className="pb-3 flex flex-wrap flex-row items-center justify-between gap-3 space-y-0">
+          <div>
+            <CardTitle className="text-base font-semibold flex items-center gap-2">
+              <Radar className="h-4 w-4 text-violet-400" />
+              Creator VOD Benchmark &amp; Multi-Format Forensics
+              <Badge variant="outline" className="text-[11px]">
+                {selectedGame ? formatGameLabel(selectedGame) : "All Games"}
+              </Badge>
+            </CardTitle>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              Benchmarks highlight localization (tIoU@0.2, tIoU@0.3, #1 Peak hit rate) against top creator VODs and isolates missed vs. false-positive signals.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              data-testid="run-vod-benchmark-btn"
+              variant="outline"
+              size="sm"
+              onClick={handleRunVodBenchmark}
+              disabled={runningVodBenchmark}
+              className="gap-1.5"
+            >
+              {runningVodBenchmark ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
+              {runningVodBenchmark ? "Running Benchmark..." : "Run VOD Benchmark"}
+            </Button>
+            <Button
+              data-testid="propose-vod-skill-update-btn"
+              size="sm"
+              onClick={handleProposeVodSkillUpdate}
+              disabled={runningVodOptimize}
+              className="gap-1.5"
+            >
+              {runningVodOptimize ? (
+                <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              {runningVodOptimize ? "Proposing Update..." : "Propose Skill Update"}
+            </Button>
+          </div>
+        </CardHeader>
+
+        <CardContent className="space-y-4">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+            <label
+              htmlFor="vod-creator-handles"
+              className="text-xs font-medium text-muted-foreground shrink-0"
+            >
+              Creator Handles:
+            </label>
+            <input
+              id="vod-creator-handles"
+              type="text"
+              data-testid="vod-creator-handles-input"
+              aria-label="Creator Handles"
+              value={vodCreatorHandles}
+              onChange={(e) => {
+                setVodCreatorHandles(e.target.value);
+                setVodHandlesTouched(true);
+              }}
+              placeholder="caedrel, doublelift, tgltn"
+              className="flex-1 h-8 rounded-md border border-border bg-background px-2.5 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+            />
+            {vodHandlesTouched && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-[11px]"
+                onClick={() => {
+                  setVodHandlesTouched(false);
+                  setVodCreatorHandles(defaultCreatorHandlesForGame(selectedGame));
+                }}
+              >
+                Reset Default
+              </Button>
+            )}
+          </div>
+
+          {vodBenchmark ? (
+            (() => {
+              const overallTiou02 = vodBenchmark.overall?.tiou_02 ?? vodBenchmark.tiou_02;
+              const overallTiou03 = vodBenchmark.overall?.tiou_03 ?? vodBenchmark.tiou_03;
+              const overallPeak1 =
+                vodBenchmark.overall?.top1_peak_hit_rate ??
+                vodBenchmark.overall?.peak1_hit_rate ??
+                vodBenchmark.top1_peak_hit_rate ??
+                vodBenchmark.peak1_hit_rate;
+              const formatRows =
+                vodBenchmark.by_format ?? vodBenchmark.by_game ?? vodBenchmark.results ?? [];
+              const missedSignals =
+                vodBenchmark.forensics?.missed_signals ?? vodBenchmark.missed_signals ?? [];
+              const falsePositives =
+                vodBenchmark.forensics?.false_positives ?? vodBenchmark.false_positives ?? [];
+              const forensicsSummary = vodBenchmark.forensics?.summary ?? vodBenchmark.summary;
+
+              return (
+                <div data-testid="vod-benchmark-results" className="space-y-4">
+                  {/* Overall KPI Strip */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <div className="rounded-lg border border-border/60 bg-background/60 p-3">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        tIoU@0.2
+                      </p>
+                      <p className="mt-1 text-xl font-bold tabular-nums text-cyan-300">
+                        {formatRatioPct(overallTiou02)}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-border/60 bg-background/60 p-3">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        tIoU@0.3
+                      </p>
+                      <p className="mt-1 text-xl font-bold tabular-nums text-violet-300">
+                        {formatRatioPct(overallTiou03)}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-border/60 bg-background/60 p-3">
+                      <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                        #1 Peak Hit Rate
+                      </p>
+                      <p className="mt-1 text-xl font-bold tabular-nums text-emerald-400">
+                        {formatRatioPct(overallPeak1)}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Per-Format / Per-Game Table */}
+                  {formatRows.length > 0 && (
+                    <div className="rounded-lg border border-border/60 overflow-hidden">
+                      <table className="w-full text-xs">
+                        <thead className="bg-muted/40">
+                          <tr>
+                            <th className="text-left px-3 py-2 font-medium text-muted-foreground">Format / Game</th>
+                            <th className="text-right px-3 py-2 font-medium text-muted-foreground">tIoU@0.2</th>
+                            <th className="text-right px-3 py-2 font-medium text-muted-foreground">tIoU@0.3</th>
+                            <th className="text-right px-3 py-2 font-medium text-muted-foreground">#1 Peak</th>
+                            <th className="text-right px-3 py-2 font-medium text-muted-foreground">Samples</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {formatRows.map((row, idx) => (
+                            <tr key={`${row.format ?? row.game_id ?? "row"}-${idx}`} className="border-t border-border/40">
+                              <td className="px-3 py-2 font-medium">
+                                {[row.format, row.game_id ? formatGameLabel(row.game_id) : null, row.creator_handle ? `@${row.creator_handle}` : null]
+                                  .filter(Boolean)
+                                  .join(" · ") || `Bucket ${idx + 1}`}
+                              </td>
+                              <td className="px-3 py-2 text-right tabular-nums text-cyan-300">
+                                {formatRatioPct(row.tiou_02)}
+                              </td>
+                              <td className="px-3 py-2 text-right tabular-nums text-violet-300">
+                                {formatRatioPct(row.tiou_03)}
+                              </td>
+                              <td className="px-3 py-2 text-right tabular-nums text-emerald-400">
+                                {formatRatioPct(row.top1_peak_hit_rate ?? row.peak1_hit_rate)}
+                              </td>
+                              <td className="px-3 py-2 text-right tabular-nums text-muted-foreground">
+                                {row.sample_count ?? "—"}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+
+                  {/* Missed vs False-Positive Signal Forensics */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+                          <AlertTriangle className="h-3.5 w-3.5" />
+                          Missed Peak Signals ({missedSignals.length})
+                        </span>
+                      </div>
+                      {missedSignals.length > 0 ? (
+                        <ul className="space-y-1.5 text-[11px]">
+                          {missedSignals.map((item, idx) => (
+                            <li key={idx} className="rounded bg-background/60 px-2 py-1.5 border border-border/50">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono font-medium text-foreground">
+                                  {item.signal ?? item.label ?? "unknown_signal"}
+                                </span>
+                                {typeof item.count === "number" && (
+                                  <Badge variant="outline" className="text-[10px] tabular-nums">
+                                    ×{item.count}
+                                  </Badge>
+                                )}
+                              </div>
+                              {item.reason && (
+                                <p className="text-muted-foreground mt-0.5">{item.reason}</p>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-[11px] text-muted-foreground">No missed signals reported.</p>
+                      )}
+                    </div>
+
+                    <div className="rounded-lg border border-rose-500/30 bg-rose-500/5 p-3 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-semibold text-rose-300 flex items-center gap-1.5">
+                          <XCircle className="h-3.5 w-3.5" />
+                          False-Positive Triggers ({falsePositives.length})
+                        </span>
+                      </div>
+                      {falsePositives.length > 0 ? (
+                        <ul className="space-y-1.5 text-[11px]">
+                          {falsePositives.map((item, idx) => (
+                            <li key={idx} className="rounded bg-background/60 px-2 py-1.5 border border-border/50">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-mono font-medium text-foreground">
+                                  {item.signal ?? item.label ?? "unknown_trigger"}
+                                </span>
+                                {typeof item.count === "number" && (
+                                  <Badge variant="outline" className="text-[10px] tabular-nums">
+                                    ×{item.count}
+                                  </Badge>
+                                )}
+                              </div>
+                              {item.reason && (
+                                <p className="text-muted-foreground mt-0.5">{item.reason}</p>
+                              )}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <p className="text-[11px] text-muted-foreground">No false-positive triggers reported.</p>
+                      )}
+                    </div>
+                  </div>
+
+                  {forensicsSummary && (
+                    <p className="text-xs text-muted-foreground">{forensicsSummary}</p>
+                  )}
+                </div>
+              );
+            })()
+          ) : (
+            <p className="text-xs text-muted-foreground">
+              Click &ldquo;Run VOD Benchmark&rdquo; to evaluate creator VOD peak localization and signal forensics across formats.
+            </p>
+          )}
+
+          {/* VOD Skill Update Diff Preview & Human Approval Gate */}
+          {vodProposal && (
+            <div
+              data-testid="vod-skill-proposal-gate"
+              className="space-y-3 rounded-xl border border-violet-500/40 bg-background/70 p-4"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <FileDiff className="h-4 w-4 text-violet-400" />
+                  <h3 className="text-sm font-semibold">
+                    VOD-Calibrated Skill Proposal ({formatGameLabel(vodProposal.game_id || revisionTargetGameId)})
+                  </h3>
+                </div>
+                <Badge
+                  variant="outline"
+                  className="border-amber-500/40 bg-amber-500/10 text-amber-300 text-[11px]"
+                >
+                  Human Approval Gate — Review Diff Before Applying
+                </Badge>
+              </div>
+
+              {(vodProposal.changes_summary || vodProposal.summary || vodProposal.rationale) && (
+                <p className="text-xs text-muted-foreground">
+                  {vodProposal.changes_summary ?? vodProposal.summary ?? vodProposal.rationale}
+                </p>
+              )}
+
+              {vodProposal.metrics_delta && (
+                <div className="flex flex-wrap gap-2 text-[11px] tabular-nums">
+                  {typeof vodProposal.metrics_delta.tiou_02_after === "number" && (
+                    <Badge variant="secondary">
+                      tIoU@0.2: {formatRatioPct(vodProposal.metrics_delta.tiou_02_before)} →{" "}
+                      {formatRatioPct(vodProposal.metrics_delta.tiou_02_after)}
+                    </Badge>
+                  )}
+                  {typeof vodProposal.metrics_delta.tiou_03_after === "number" && (
+                    <Badge variant="secondary">
+                      tIoU@0.3: {formatRatioPct(vodProposal.metrics_delta.tiou_03_before)} →{" "}
+                      {formatRatioPct(vodProposal.metrics_delta.tiou_03_after)}
+                    </Badge>
+                  )}
+                  {typeof vodProposal.metrics_delta.top1_peak_after === "number" && (
+                    <Badge variant="secondary">
+                      #1 Peak: {formatRatioPct(vodProposal.metrics_delta.top1_peak_before)} →{" "}
+                      {formatRatioPct(vodProposal.metrics_delta.top1_peak_after)}
+                    </Badge>
+                  )}
+                </div>
+              )}
+
+              {vodProposal.diff_preview && (
+                <pre className="rounded-lg border border-border/60 bg-card/80 p-3 text-[11px] font-mono overflow-x-auto whitespace-pre-wrap text-foreground/90">
+                  {vodProposal.diff_preview}
+                </pre>
+              )}
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="vod-proposed-skill-markdown"
+                  className="text-xs font-medium text-muted-foreground"
+                >
+                  Proposed Skill Markdown (editable before applying)
+                </label>
+                <textarea
+                  id="vod-proposed-skill-markdown"
+                  data-testid="vod-proposal-markdown"
+                  value={vodProposalDraft}
+                  onChange={(e) => setVodProposalDraft(e.target.value)}
+                  rows={8}
+                  className="w-full rounded-lg border border-border bg-background px-3 py-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="discard-vod-proposal-btn"
+                  disabled={applyingVodProposal}
+                  onClick={handleDiscardVodProposal}
+                  className="gap-1.5"
+                >
+                  <XCircle className="h-3.5 w-3.5" />
+                  Discard
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="approve-vod-proposal-btn"
+                  disabled={applyingVodProposal || !vodProposalDraft.trim()}
+                  onClick={handleApproveVodProposal}
+                  className="gap-1.5"
+                >
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {applyingVodProposal ? "Applying..." : "Approve & Apply VOD Skill Update"}
+                </Button>
+              </div>
+            </div>
           )}
         </CardContent>
       </Card>

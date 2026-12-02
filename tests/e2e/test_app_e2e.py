@@ -351,6 +351,18 @@ def main() -> None:
                 f"run_btn={has_rev_btn}, approve_proposal_btn={proposal_ready}",
             )
 
+            # 2e. Route /ai-brain (v3.6.0 Creator VOD Benchmark & Multi-Format Forensics panel)
+            has_vod_card = page.locator("[data-testid='vod-benchmark-card']").count() > 0
+            vod_handles_inp = page.locator("[data-testid='vod-creator-handles-input']")
+            has_vod_handles = vod_handles_inp.count() > 0 and "caedrel" in (vod_handles_inp.first.input_value() or "").lower()
+            has_vod_bench_btn = page.locator("[data-testid='run-vod-benchmark-btn']").count() > 0
+            has_vod_prop_btn = page.locator("[data-testid='propose-vod-skill-update-btn']").count() > 0
+            record(
+                "Route /ai-brain (v3.6.0 Creator VOD Benchmark & Forensics panel)",
+                has_vod_card and has_vod_handles and has_vod_bench_btn and has_vod_prop_btn,
+                f"card={has_vod_card}, seeded_handles={has_vod_handles}, run_btn={has_vod_bench_btn}, propose_btn={has_vod_prop_btn}",
+            )
+
             # 3. Audit individual Game & System views + CPU <= 100% sanity!
             # 3a. League view: normalized CPU% <= 100% on every process
             page.locator("nav a", has_text="League").first.click()
@@ -804,6 +816,38 @@ def main() -> None:
                     f"default_off={intro_default_off}, reveals_inputs={intro_reveals_inputs}",
                 )
 
+                # 6d. v3.6.0 Clips multi-select bulk bar + inline rename pencil + Montage FX toggles
+                first_select = page.locator("[data-testid^='clip-select-']").first
+                bulk_bar_ok = False
+                if first_select.count() > 0:
+                    first_select.check()
+                    time.sleep(0.2)
+                    bulk_bar_ok = (
+                        page.locator("[data-testid='clips-bulk-action-bar']").count() > 0
+                        and page.locator("[data-testid='bulk-approve-btn']").count() > 0
+                        and page.locator("[data-testid='bulk-move-review-btn']").count() > 0
+                        and page.locator("[data-testid='bulk-delete-btn']").count() > 0
+                        and page.locator("[data-testid='bulk-clear-selection-btn']").count() > 0
+                    )
+                    page.locator("[data-testid='bulk-clear-selection-btn']").first.click()
+                    time.sleep(0.15)
+                rename_ok = False
+                first_rename = page.locator("[data-testid^='clip-rename-btn-']").first
+                if first_rename.count() > 0:
+                    first_rename.click()
+                    time.sleep(0.2)
+                    rename_ok = (
+                        page.locator("[data-testid='clip-rename-title-input']").count() > 0
+                        and page.locator("[data-testid='clip-rename-theme-input']").count() > 0
+                    )
+                    page.locator("[data-testid='clip-rename-title-input']").first.press("Escape")
+                    time.sleep(0.15)
+                record(
+                    "Clips / v3.6.0 multi-select bulk action bar & inline rename",
+                    bulk_bar_ok and rename_ok,
+                    f"bulk_bar={bulk_bar_ok}, inline_rename={rename_ok}",
+                )
+
                 # 7. Review view: AI Edit / Original, AI Inspector (Prompt & Raw Output), Agree/Disagree, AND LAST-CLIP REVIEW!
                 page.locator("nav a", has_text="Review").first.click()
                 time.sleep(1.2)
@@ -1180,7 +1224,15 @@ def main() -> None:
                 q_jobs = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_processing_jobs')") or []
                 queued_matches = [j for j in q_jobs if j.get("source_video") in (str(q_vid1), str(q_vid2)) and j.get("status") == "queued"]
                 queued_ui_ok = "Queued" in page.locator("main").inner_text() and "queued_vis_1.mp4" in page.locator("main").inner_text()
+                has_clear_queued = page.locator("[data-testid='clear-queued-btn']").count() > 0
+                has_clear_completed = page.locator("[data-testid='clear-completed-btn']").count() > 0
+                has_reprocess_btn = page.locator("[data-testid^='reprocess-job-btn-']").count() > 0
                 record("Processing / All batch queued items appear visibly in Queued section", len(queued_matches) == 2 and queued_ui_ok, f"queued_db={len(queued_matches)}, ui_visible={queued_ui_ok}")
+                record(
+                    "Processing / v3.6.0 Clear Queued, Clear Completed & Reprocess controls",
+                    has_clear_queued and (has_clear_completed or has_reprocess_btn),
+                    f"clear_queued={has_clear_queued}, clear_completed={has_clear_completed}, reprocess={has_reprocess_btn}",
+                )
                 for qj in queued_matches:
                     page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('cancel_processing_job', { jobId: jid })", qj.get("id"))
                     page.evaluate("(jid) => window.__TAURI_INTERNALS__.invoke('delete_processing_job', { jobId: jid })", qj.get("id"))
@@ -1324,6 +1376,17 @@ def main() -> None:
                         "Posting / Postiz uploads real MP4 bytes & schedules 3 channels",
                         pub_ok and mp4_uploaded and schema_ok,
                         f"mp4_bytes={up0.get('size', 0)}, ftyp={up0.get('has_mp4_ftyp')}, channels={len(posts_arr)}",
+                    )
+
+                    # v3.6.0 Posting CRUD controls: Clear Scheduled, Clear Failed, per-row Reschedule & Remove
+                    has_clear_sched = page.locator("[data-testid='clear-scheduled-btn']").count() > 0
+                    has_clear_fail = page.locator("[data-testid='clear-failed-btn']").count() > 0
+                    has_row_resched = page.locator("[data-testid^='dist-reschedule-btn-']").count() > 0
+                    has_row_remove = page.locator("[data-testid^='dist-remove-btn-']").count() > 0
+                    record(
+                        "Posting / v3.6.0 Clear Scheduled/Failed & per-row Reschedule/Remove controls",
+                        has_clear_sched and has_clear_fail and has_row_resched and has_row_remove,
+                        f"clear_sched={has_clear_sched}, clear_fail={has_clear_fail}, resched={has_row_resched}, remove={has_row_remove}",
                     )
                 finally:
                     postiz_srv.shutdown()

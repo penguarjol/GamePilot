@@ -2,8 +2,13 @@
 per-game skill parameters, learned feedback weights, telemetry anchors, and 2-second hook trimming."""
 from __future__ import annotations
 
+import bisect
+import json
+import math
 import re
-from typing import Optional
+from typing import Any, Optional
+
+import numpy as np
 
 _DB_RE = re.compile(r"\((-?\d+(?:\.\d+)?)\s*dB\)")
 
@@ -76,6 +81,281 @@ def _fmt_time(ms: int) -> str:
     if hrs > 0:
         return f"{hrs:d}:{mins:02d}:{rem:02d}"
     return f"{mins:02d}:{rem:02d}"
+
+
+def _interval_start(iv: Any) -> float:
+    if isinstance(iv, dict):
+        if "start_ms" in iv:
+            return float(iv["start_ms"])
+        if "start_time_ms" in iv:
+            return float(iv["start_time_ms"])
+        return float(iv.get("start", 0.0))
+    return float(iv[0])
+
+
+def _interval_end(iv: Any) -> float:
+    if isinstance(iv, dict):
+        if "end_ms" in iv:
+            return float(iv["end_ms"])
+        if "end_time_ms" in iv:
+            return float(iv["end_time_ms"])
+        return float(iv.get("end", _interval_start(iv)))
+    return float(iv[1])
+
+
+def find_overlapping_intervals(
+    sorted_intervals: list[Any],
+    start_ms: float,
+    end_ms: float,
+) -> list[Any]:
+    """O(log M + k) bisect-based lookup for intervals overlapping `[start_ms, end_ms]`.
+
+    Requires `sorted_intervals` to be sorted in ascending order by interval start.
+    Supports dicts with `start_ms`/`end_ms`, `start_time_ms`/`end_time_ms`, or
+    `start`/`end`, as well as `(start, end, ...)` tuples.
+    """
+    if not sorted_intervals or end_ms < start_ms:
+        return []
+
+    hi = bisect.bisect_right(sorted_intervals, float(end_ms), key=_interval_start)
+    if hi == 0:
+        return []
+
+    lo = bisect.bisect_left(sorted_intervals, float(start_ms), key=_interval_start)
+    left = lo
+    misses = 0
+    while left > 0:
+        prev_end = _interval_end(sorted_intervals[left - 1])
+        if prev_end >= start_ms:
+            left -= 1
+            misses = 0
+        else:
+            misses += 1
+            if misses > 16:
+                break
+            left -= 1
+
+    out: list[Any] = []
+    for idx in range(left, hi):
+        iv = sorted_intervals[idx]
+        if _interval_end(iv) >= start_ms and _interval_start(iv) <= end_ms:
+            out.append(iv)
+    return out
+
+
+def detect_pelt_changepoints(
+    signal_matrix: np.ndarray,
+    penalty: float = 3.0,
+    min_size: int = 3,
+) -> list[int]:
+    """Pure-NumPy O(N) PELT changepoint detector on a multivariate 1 Hz signal matrix.
+
+    Typical 6-channel columns:
+    `[audio_z, vocal_excitement, flow_action, scene_cut, speech_density, telemetry_impulse]`.
+    Returns sorted internal changepoint indices `0 < cp < N`.
+    """
+    arr = np.asarray(signal_matrix, dtype=np.float64)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.ndim != 2:
+        return []
+
+    n, d = arr.shape
+    min_seg = max(1, int(min_size))
+    if n < 2 * min_seg or d == 0:
+        return []
+
+    # Standardize active channels so all modalities contribute on comparable scale
+    normed = np.zeros_like(arr, dtype=np.float64)
+    for col in range(d):
+        c = arr[:, col]
+        std = float(np.std(c))
+        if std > 1e-6:
+            normed[:, col] = (c - float(np.mean(c))) / std
+        else:
+            normed[:, col] = 0.0
+
+    # O(1) prefix sums for multivariate L2 mean-shift segment cost
+    csum = np.zeros((n + 1, d), dtype=np.float64)
+    csum2 = np.zeros((n + 1, d), dtype=np.float64)
+    csum[1:] = np.cumsum(normed, axis=0)
+    csum2[1:] = np.cumsum(normed * normed, axis=0)
+
+    def _seg_cost(s: int, t: int) -> float:
+        length = t - s
+        if length <= 1:
+            return 0.0
+        sum_x = csum[t] - csum[s]
+        sum_x2 = csum2[t] - csum2[s]
+        cost = float(np.sum(sum_x2 - (sum_x * sum_x) / float(length)))
+        return max(0.0, cost)
+
+    eff_penalty = float(penalty) * max(1.0, float(d) * 0.5)
+    f_cost = np.full(n + 1, np.inf, dtype=np.float64)
+    prev_cp = np.full(n + 1, -1, dtype=np.int64)
+    f_cost[0] = -eff_penalty
+
+    candidates: list[int] = [0]
+    for t in range(min_seg, n + 1):
+        best_val = np.inf
+        best_s = 0
+        costs_at_t: list[tuple[int, float]] = []
+
+        for s in candidates:
+            if t - s < min_seg:
+                continue
+            seg_c = _seg_cost(s, t)
+            base_val = f_cost[s] + seg_c
+            cand_val = base_val + eff_penalty
+            costs_at_t.append((s, base_val))
+            if cand_val < best_val:
+                best_val = cand_val
+                best_s = s
+
+        f_cost[t] = best_val
+        prev_cp[t] = best_s
+
+        # Exact PELT pruning for L2 cost (K = 0): keep s only if F[s] + C(s, t) <= F[t]
+        next_candidates = [s for s, base_val in costs_at_t if base_val <= best_val + 1e-9]
+        # Add newly eligible changepoint `t - min_seg + 1` for future steps t' >= t + 1
+        new_cand = t - min_seg + 1
+        if new_cand >= min_seg and np.isfinite(f_cost[new_cand]) and new_cand not in next_candidates:
+            next_candidates.append(new_cand)
+        candidates = next_candidates
+
+    changepoints: list[int] = []
+    cur = int(prev_cp[n])
+    while cur > 0:
+        changepoints.append(cur)
+        cur = int(prev_cp[cur])
+    changepoints.reverse()
+    return changepoints
+
+
+def snap_window_to_boundaries(
+    start_ms: int,
+    end_ms: int,
+    changepoints_ms: list[int],
+    transcript_segments: Optional[list[dict]],
+    duration_ms: int,
+    max_snap_ms: int = 3000,
+) -> tuple[int, int]:
+    """Snap clip `[start_ms, end_ms]` to nearby PELT changepoints or Whisper sentence edges."""
+    s = max(0, int(start_ms))
+    e = max(s + 1000, int(end_ms))
+    if duration_ms > 0:
+        e = min(int(duration_ms), e)
+        s = min(s, max(0, e - 1000))
+
+    start_anchors: list[int] = [int(cp) for cp in (changepoints_ms or [])]
+    end_anchors: list[int] = [int(cp) for cp in (changepoints_ms or [])]
+
+    for seg in transcript_segments or []:
+        seg_s = int(round(float(seg.get("start", 0.0)) * 1000.0))
+        seg_e = int(round(float(seg.get("end", 0.0)) * 1000.0))
+        start_anchors.append(seg_s)
+        end_anchors.append(seg_e)
+
+    def _nearest(target: int, anchors: list[int]) -> int:
+        best = target
+        best_dist = max_snap_ms + 1
+        for a in anchors:
+            dist = abs(a - target)
+            if dist < best_dist:
+                best_dist = dist
+                best = a
+        return best
+
+    snapped_s = _nearest(s, start_anchors) if start_anchors else s
+    snapped_e = _nearest(e, end_anchors) if end_anchors else e
+
+    if duration_ms > 0:
+        snapped_s = max(0, min(int(duration_ms) - 1000, snapped_s))
+        snapped_e = max(snapped_s + 1000, min(int(duration_ms), snapped_e))
+    else:
+        snapped_s = max(0, snapped_s)
+        snapped_e = max(snapped_s + 1000, snapped_e)
+
+    return int(snapped_s), int(snapped_e)
+
+
+def soft_nms_clips(
+    clips: list[dict],
+    sigma: float = 0.5,
+    score_threshold: float = 15.0,
+) -> list[dict]:
+    """1D Gaussian Soft-NMS over clip temporal windows (`score *= exp(-tIoU^2 / sigma)`)."""
+    if not clips:
+        return []
+
+    eff_sigma = max(1e-6, float(sigma))
+    pool: list[dict] = [dict(c) for c in clips]
+    kept: list[dict] = []
+
+    while pool:
+        best_idx = max(
+            range(len(pool)),
+            key=lambda i: (float(pool[i].get("composite_score", 0.0)), float(pool[i].get("confidence", 0.0))),
+        )
+        best = pool.pop(best_idx)
+        best_score = float(best.get("composite_score", 0.0))
+        if best_score < score_threshold:
+            break
+        kept.append(best)
+
+        b_start = int(best.get("start_time_ms", 0))
+        b_end = int(best.get("end_time_ms", b_start + int(best.get("duration_ms", 1000))))
+
+        surviving: list[dict] = []
+        for cand in pool:
+            c_start = int(cand.get("start_time_ms", 0))
+            c_end = int(cand.get("end_time_ms", c_start + int(cand.get("duration_ms", 1000))))
+            inter = max(0, min(b_end, c_end) - max(b_start, c_start))
+            if inter > 0:
+                union = max(1, max(b_end, c_end) - min(b_start, c_start))
+                tiou = float(inter) / float(union)
+                decay = math.exp(-(tiou * tiou) / eff_sigma)
+                new_score = round(float(cand.get("composite_score", 0.0)) * decay, 3)
+                cand["composite_score"] = new_score
+            if float(cand.get("composite_score", 0.0)) >= score_threshold:
+                surviving.append(cand)
+        pool = surviving
+
+    kept.sort(key=lambda c: (float(c.get("composite_score", 0.0)), float(c.get("confidence", 0.0))), reverse=True)
+    return kept
+
+
+def build_structured_rationale(clip: dict) -> str:
+    """Build or update a structured JSON rationale preserving OCR, visual_state,
+    and telemetry_events even when Ollama is offline."""
+    raw = clip.get("rationale")
+    payload: dict[str, Any] = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except Exception:
+            payload = {"summary": raw}
+    elif isinstance(raw, dict):
+        payload = dict(raw)
+
+    telemetry = clip.get("telemetry_events") or []
+    medal_events = [
+        ev for ev in telemetry
+        if isinstance(ev, dict) and str(ev.get("source") or "").lower() == "medal"
+    ]
+
+    payload.setdefault("source", "offline_heuristic")
+    if clip.get("signal_summary") and "signal_summary" not in payload:
+        payload["signal_summary"] = clip["signal_summary"]
+    payload["ocr_text"] = str(clip.get("ocr_text") or payload.get("ocr_text") or "")
+    payload["ocr_flags"] = clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else (payload.get("ocr_flags") or {})
+    payload["visual_state"] = clip.get("visual_state") if isinstance(clip.get("visual_state"), dict) else (payload.get("visual_state") or {})
+    payload["telemetry_events"] = telemetry if telemetry else (payload.get("telemetry_events") or [])
+    if medal_events or "medal_events" not in payload:
+        payload["medal_events"] = medal_events
+    return json.dumps(payload)
 
 
 def _extract_transcript_window(
@@ -699,7 +979,11 @@ def cluster_candidates(
             if c.get("signal") == "telemetry"
         ]
 
-        merged.append({
+        clip_ocr_text = next((str(c.get("ocr_text")) for c in cluster if c.get("ocr_text")), "")
+        clip_ocr_flags = next((c.get("ocr_flags") for c in cluster if isinstance(c.get("ocr_flags"), dict)), {})
+        clip_visual_state = next((c.get("visual_state") for c in cluster if isinstance(c.get("visual_state"), dict)), {})
+
+        clip_entry = {
             "timestamp_ms": peak_ts,
             "start_time_ms": int(start_ms),
             "end_time_ms": int(end_ms),
@@ -718,11 +1002,15 @@ def cluster_candidates(
             "transcript_segments": win_segments,
             "extended_transcript": ext_transcript or None,
             "telemetry_events": clip_telemetry,
-            "rationale": None,
+            "ocr_text": clip_ocr_text,
+            "ocr_flags": clip_ocr_flags,
+            "visual_state": clip_visual_state,
             "signal": "+".join(sorted(distinct_signals)) or "composite",
             "signal_summary": _describe_signal_summary(cluster, motion_score, static_ratio=static_ratio),
             "signals": signals_list,
-        })
+        }
+        clip_entry["rationale"] = build_structured_rationale(clip_entry)
+        merged.append(clip_entry)
 
     if not merged and clusters:
         best_cluster = max(clusters, key=lambda cl: (len(cl), max(float(c.get("confidence", 0.0)) for c in cl)))
@@ -894,6 +1182,13 @@ def chain_adjacent_clips(
         primary["format_recommendation"] = fmt_rec
         primary["signals"] = merged_signals
         primary["telemetry_events"] = merged_telemetry
+        if not primary.get("ocr_text"):
+            primary["ocr_text"] = next((str(c.get("ocr_text")) for c in (prev, nxt) if c.get("ocr_text")), "")
+        if not primary.get("ocr_flags"):
+            primary["ocr_flags"] = next((c.get("ocr_flags") for c in (prev, nxt) if isinstance(c.get("ocr_flags"), dict) and c.get("ocr_flags")), {})
+        if not primary.get("visual_state"):
+            primary["visual_state"] = next((c.get("visual_state") for c in (prev, nxt) if isinstance(c.get("visual_state"), dict) and c.get("visual_state")), {})
+        primary["rationale"] = build_structured_rationale(primary)
         primary["signal"] = "+".join(sorted(sig_tokens)) or primary.get("signal") or "composite"
         primary["transcript"] = merged_txt or None
         primary["transcript_segments"] = merged_segs

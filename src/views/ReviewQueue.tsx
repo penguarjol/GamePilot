@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ChevronDown, ChevronRight } from "lucide-react";
@@ -141,6 +141,25 @@ interface MedalEventEntry {
   time_s?: number;
 }
 
+interface OcrFlagsObject {
+  is_death_screen?: boolean;
+  is_non_gameplay?: boolean;
+  is_highlight_banner?: boolean;
+  highlight_hits?: string[];
+  negative_hits?: string[];
+}
+
+interface FeatureAttribution {
+  feature: string;
+  label?: string;
+  contribution: number;
+}
+
+interface OcrFlagBadge {
+  label: string;
+  tone: "positive" | "negative" | "neutral";
+}
+
 interface RationaleData {
   what_happened: string;
   why_scored: string;
@@ -154,13 +173,106 @@ interface RationaleData {
   llm_prompt?: string;
   llm_raw_output?: string;
   ocr_text?: string | string[] | null;
-  ocr_flags?: string[] | null;
+  ocr_flags?: string[] | OcrFlagsObject | null;
   medal_events?: Array<string | MedalEventEntry> | null;
+  feature_attributions?:
+    | FeatureAttribution[]
+    | { positive?: FeatureAttribution[]; negative?: FeatureAttribution[] }
+    | null;
+  uncertainty_score?: number | null;
 }
 
 function parseRationale(raw: string | null): RationaleData | null {
   if (!raw) return null;
   try { return JSON.parse(raw); } catch { return null; }
+}
+
+function extractOcrFlagBadges(rawFlags: RationaleData["ocr_flags"]): OcrFlagBadge[] {
+  if (!rawFlags) return [];
+  const badges: OcrFlagBadge[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (label: string, tone: OcrFlagBadge["tone"]) => {
+    const trimmed = label.trim();
+    if (!trimmed) return;
+    const key = `${tone}:${trimmed.toLowerCase()}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    badges.push({ label: trimmed, tone });
+  };
+
+  if (Array.isArray(rawFlags)) {
+    for (const item of rawFlags) {
+      const text = String(item ?? "").trim();
+      if (!text) continue;
+      const lower = text.toLowerCase();
+      const tone: OcrFlagBadge["tone"] =
+        lower.includes("death") || lower.includes("non_gameplay") || lower.includes("non-gameplay") || lower.includes("lobby")
+          ? "negative"
+          : lower.includes("highlight") || lower.includes("kill") || lower.includes("victory") || lower.includes("ace")
+            ? "positive"
+            : "neutral";
+      pushUnique(text, tone);
+    }
+    return badges;
+  }
+
+  if (typeof rawFlags === "object") {
+    if (rawFlags.is_death_screen) {
+      pushUnique("Death Screen Detected", "negative");
+    }
+    if (rawFlags.is_highlight_banner) {
+      pushUnique("Highlight Banner", "positive");
+    }
+    if (rawFlags.is_non_gameplay) {
+      pushUnique("Non-Gameplay", "negative");
+    }
+    if (Array.isArray(rawFlags.highlight_hits)) {
+      for (const hit of rawFlags.highlight_hits) {
+        if (typeof hit === "string" && hit.trim()) {
+          pushUnique(hit, "positive");
+        }
+      }
+    }
+    if (Array.isArray(rawFlags.negative_hits)) {
+      for (const hit of rawFlags.negative_hits) {
+        if (typeof hit === "string" && hit.trim()) {
+          pushUnique(hit, "negative");
+        }
+      }
+    }
+  }
+  return badges;
+}
+
+function extractFeatureAttributions(rationale: RationaleData | null): FeatureAttribution[] {
+  const raw = rationale?.feature_attributions;
+  const list: FeatureAttribution[] = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === "object"
+      ? [...(Array.isArray(raw.positive) ? raw.positive : []), ...(Array.isArray(raw.negative) ? raw.negative : [])]
+      : [];
+  return list
+    .filter(
+      (item): item is FeatureAttribution =>
+        Boolean(item) &&
+        typeof item === "object" &&
+        typeof item.contribution === "number" &&
+        Number.isFinite(item.contribution) &&
+        Math.abs(item.contribution) > 1e-6
+    )
+    .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution))
+    .slice(0, 8);
+}
+
+function computeUncertaintyScore(clip: Clip): number {
+  const r = parseRationale(clip.rationale);
+  if (typeof r?.uncertainty_score === "number" && Number.isFinite(r.uncertainty_score)) {
+    return r.uncertainty_score;
+  }
+  const score = typeof clip.composite_score === "number" && Number.isFinite(clip.composite_score)
+    ? clip.composite_score
+    : 50;
+  return 1 - Math.min(1, Math.abs(score - 50) / 50);
 }
 
 function extractOcrLines(rationale: RationaleData | null): string[] {
@@ -215,6 +327,7 @@ export function ReviewQueue() {
   const [calibrationOpen, setCalibrationOpen] = useState(true);
   const [skillVersion, setSkillVersion] = useState<number | null>(null);
   const [evolvingSkill, setEvolvingSkill] = useState(false);
+  const [smartLearningOrder, setSmartLearningOrder] = useState(false);
 
   const loadCalibration = useCallback(async (gameId: string | null | undefined) => {
     const effectiveId = (gameId && gameId.trim()) ? gameId : "generic";
@@ -283,7 +396,12 @@ export function ReviewQueue() {
     }
   }, [setSearchParams]);
 
-  const clip = clips[currentIdx];
+  const orderedClips = useMemo(() => {
+    if (!smartLearningOrder) return clips;
+    return [...clips].sort((a, b) => computeUncertaintyScore(b) - computeUncertaintyScore(a));
+  }, [clips, smartLearningOrder]);
+
+  const clip = orderedClips[currentIdx];
 
   // Default to AI Edit view when available, otherwise Original
   useEffect(() => {
@@ -544,11 +662,20 @@ export function ReviewQueue() {
 
   const rationale = parseRationale(clip.rationale);
   const ocrLines = extractOcrLines(rationale);
-  const ocrFlags = Array.isArray(rationale?.ocr_flags) ? rationale.ocr_flags.filter(Boolean) : [];
+  const ocrFlags = extractOcrFlagBadges(rationale?.ocr_flags);
   const medalEvents = extractMedalEvents(rationale);
+  const featureAttributions = extractFeatureAttributions(rationale);
+  const maxAttributionAbs = featureAttributions.reduce(
+    (max, item) => Math.max(max, Math.abs(item.contribution)),
+    0.01
+  );
   const hasOcrData = ocrLines.length > 0 || ocrFlags.length > 0;
   const hasInspectorData = Boolean(
-    rationale?.llm_prompt || rationale?.llm_raw_output || hasOcrData || medalEvents.length > 0
+    rationale?.llm_prompt ||
+      rationale?.llm_raw_output ||
+      hasOcrData ||
+      medalEvents.length > 0 ||
+      featureAttributions.length > 0
   );
   const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
   const moodScore = Math.round(parsedMoods?.[mood] ?? clip.composite_score ?? 0);
@@ -566,14 +693,30 @@ export function ReviewQueue() {
 
   return (
     <div className="space-y-4">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between flex-wrap gap-2">
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Review</h2>
           <p className="text-muted-foreground text-sm">
-            {currentIdx + 1} of {clips.length} waiting{selectedGame ? ` · ${formatGameLabel(selectedGame)}` : ""}
+            {currentIdx + 1} of {orderedClips.length} waiting{selectedGame ? ` · ${formatGameLabel(selectedGame)}` : ""}
+            {smartLearningOrder ? " · Smart Learning Order" : ""}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <Button
+            type="button"
+            size="sm"
+            data-testid="smart-learning-toggle"
+            aria-pressed={smartLearningOrder}
+            variant={smartLearningOrder ? "default" : "outline"}
+            className="h-8 rounded-full px-3 text-xs"
+            onClick={() => {
+              setSmartLearningOrder(prev => !prev);
+              setCurrentIdx(0);
+            }}
+            title="Prioritize borderline clips with highest model uncertainty to calibrate the AI faster"
+          >
+            Smart Learning Order
+          </Button>
           <span className="text-xs text-muted-foreground">Mood:</span>
           <Tabs value={mood} onValueChange={v => setMood(v as MoodKey)}>
             <TabsList>
@@ -802,8 +945,18 @@ export function ReviewQueue() {
                         {ocrFlags.length > 0 && (
                           <div className="flex flex-wrap gap-1 mb-1">
                             {ocrFlags.map((flag, i) => (
-                              <Badge key={`${flag}-${i}`} variant="outline" className="text-[10px] border-cyan-500/40 text-cyan-300">
-                                {flag}
+                              <Badge
+                                key={`${flag.label}-${i}`}
+                                variant="outline"
+                                className={`text-[10px] ${
+                                  flag.tone === "positive"
+                                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                                    : flag.tone === "negative"
+                                      ? "border-rose-500/40 bg-rose-500/10 text-rose-300"
+                                      : "border-cyan-500/40 text-cyan-300"
+                                }`}
+                              >
+                                {flag.label}
                               </Badge>
                             ))}
                           </div>
@@ -813,6 +966,39 @@ export function ReviewQueue() {
                             {ocrLines.join("\n")}
                           </pre>
                         )}
+                      </div>
+                    )}
+                    {featureAttributions.length > 0 && (
+                      <div data-testid="review-inspector-attributions" className="space-y-1.5">
+                        <p className="text-[11px] font-medium">Score Drivers (Feature Attribution)</p>
+                        <div className="space-y-1">
+                          {featureAttributions.map((attr, idx) => {
+                            const isPositive = attr.contribution >= 0;
+                            const pct = Math.min(100, Math.max(8, (Math.abs(attr.contribution) / maxAttributionAbs) * 100));
+                            const displayLabel = attr.label?.trim() || attr.feature.replace(/[_-]+/g, " ");
+                            return (
+                              <div key={`${attr.feature}-${idx}`} className="flex items-center gap-2 text-[10px]">
+                                <span className="w-28 truncate text-muted-foreground capitalize" title={displayLabel}>
+                                  {displayLabel}
+                                </span>
+                                <div className="flex-1 h-1.5 rounded-full bg-muted overflow-hidden">
+                                  <div
+                                    className={`h-full rounded-full ${isPositive ? "bg-emerald-500" : "bg-rose-500"}`}
+                                    style={{ width: `${pct}%` }}
+                                  />
+                                </div>
+                                <span
+                                  className={`w-12 text-right font-mono tabular-nums ${
+                                    isPositive ? "text-emerald-400" : "text-rose-400"
+                                  }`}
+                                >
+                                  {isPositive ? "+" : ""}
+                                  {attr.contribution.toFixed(2)}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
                     )}
                     {medalEvents.length > 0 && (

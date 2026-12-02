@@ -125,6 +125,7 @@ async def run_detection(
     custom_glossary: Optional[str] = None,
     proofread_captions: bool = True,
     enable_ocr: bool = True,
+    ranker_state: Optional[dict] = None,
 ) -> dict:
     """Run requested detection signals with per-game skills, durable stage checkpointing,
     multi-track audio, visual motion fallback, telemetry fusion, Smart Whisper, batched/vision
@@ -398,9 +399,12 @@ async def run_detection(
                         else None
                     )
                     whisper_prompt = build_whisper_initial_prompt(parsed_skill, custom_glossary)
+                    # Single-track recordings share unfiltered game+mic audio in shared_wav;
+                    # pass wav_path=None so whisper_detect applies highpass=90,lowpass=7000 vocal filtering.
+                    whisper_wav_arg = shared_wav if len(track_wav_paths) > 1 else None
                     whisper_result = await transcribe_video(
                         str(path),
-                        wav_path=shared_wav,
+                        wav_path=whisper_wav_arg,
                         duration_s=duration_s,
                         progress_cb=_whisper_cb,
                         cancel_event=cancel_event,
@@ -487,7 +491,61 @@ async def run_detection(
                 except Exception:
                     pass
 
-            # Score clips with local Ollama (Qwen3 / optional Vision-LLM)
+            # Deterministic OpenCV visual state & vocal prosody BEFORE LLM scoring (defensive imports)
+            if clips:
+                _check_cancel()
+                try:
+                    from .visual_state import analyze_clip_visual_state
+
+                    def _enrich_visual_state() -> None:
+                        for c in clips:
+                            if cancel_event and cancel_event.is_set():
+                                raise InterruptedError("Cancelled by user")
+                            c["visual_state"] = analyze_clip_visual_state(
+                                str(path),
+                                int(c.get("start_time_ms", 0)),
+                                int(c.get("end_time_ms", int(c.get("start_time_ms", 0)) + int(c.get("duration_ms", 10000)))),
+                            )
+
+                    await asyncio.to_thread(_enrich_visual_state)
+                except InterruptedError:
+                    raise
+                except (ImportError, Exception):
+                    pass
+
+                if shared_wav is not None and shared_wav.exists():
+                    try:
+                        from .prosody import extract_clip_prosody
+
+                        def _enrich_prosody() -> None:
+                            for c in clips:
+                                if cancel_event and cancel_event.is_set():
+                                    raise InterruptedError("Cancelled by user")
+                                c["prosody"] = extract_clip_prosody(
+                                    str(shared_wav),
+                                    int(c.get("start_time_ms", 0)),
+                                    int(c.get("end_time_ms", int(c.get("start_time_ms", 0)) + int(c.get("duration_ms", 10000)))),
+                                    transcript=str(c.get("transcript") or ""),
+                                )
+
+                        await asyncio.to_thread(_enrich_prosody)
+                    except InterruptedError:
+                        raise
+                    except (ImportError, Exception):
+                        pass
+
+            # Hydrate optional PersonalizedClipRanker for calibrated scores & borderline VLM gating
+            active_ranker = None
+            if isinstance(ranker_state, dict) and ranker_state:
+                try:
+                    from .ranker import PersonalizedClipRanker
+                    cand_ranker = PersonalizedClipRanker.from_dict(ranker_state)
+                    if cand_ranker.is_fitted_:
+                        active_ranker = cand_ranker
+                except Exception:
+                    active_ranker = None
+
+            # Score clips with local Ollama (Qwen3 / selective borderline Vision-LLM)
             used_llm = False
             if clips and ollama_url is not None:
                 _check_cancel()
@@ -510,7 +568,13 @@ async def run_detection(
                     video_path=str(path),
                     vision_model=vision_model,
                     transcript_segments=transcript_segments,
+                    ranker=active_ranker,
+                    borderline_only_vision=True,
                 )
+            elif clips and active_ranker is not None:
+                from .llm_scorer import _attach_ranker_prediction
+                for c in clips:
+                    _attach_ranker_prediction(c, active_ranker, game_id)
 
             # Chain adjacent / continuing clips and filter out loading-screen skips (with fallback)
             if clips:

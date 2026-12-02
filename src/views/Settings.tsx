@@ -102,11 +102,14 @@ interface TelemetryStatus {
   recent_events_count: number;
   league_live: boolean;
   cs2_gsi_installed: boolean;
+  medal_installed?: boolean;
   medal_detected?: boolean;
+  medal_enabled?: boolean;
   medal_clips_indexed?: number;
   medal_telemetry_enabled?: boolean;
   collectors?: {
     medal?: {
+      installed?: boolean;
       detected?: boolean;
       clips_indexed?: number;
       enabled?: boolean;
@@ -325,8 +328,12 @@ export function Settings() {
       }
       if (medalPref !== null) {
         setMedalTelemetryEnabled(medalPref !== "false");
-      } else if (typeof st?.medal_telemetry_enabled === "boolean") {
-        setMedalTelemetryEnabled(st.medal_telemetry_enabled);
+      } else {
+        const backendMedalEnabled =
+          st?.medal_telemetry_enabled ?? st?.medal_enabled ?? st?.collectors?.medal?.enabled;
+        if (typeof backendMedalEnabled === "boolean") {
+          setMedalTelemetryEnabled(backendMedalEnabled);
+        }
       }
     } catch { /* ignore */ }
   }, []);
@@ -2008,7 +2015,10 @@ export function Settings() {
           <Separator />
           {(() => {
             const medalDetected = Boolean(
-              telemetryStatus?.medal_detected ?? telemetryStatus?.collectors?.medal?.detected
+              telemetryStatus?.medal_installed ??
+                telemetryStatus?.medal_detected ??
+                telemetryStatus?.collectors?.medal?.installed ??
+                telemetryStatus?.collectors?.medal?.detected
             );
             const medalClipsIndexed =
               telemetryStatus?.medal_clips_indexed ??

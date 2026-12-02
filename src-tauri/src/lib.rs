@@ -1304,6 +1304,7 @@ fn auto_detect_and_manage_session(
                                                 format_recommendation: None,
                                                 collection_theme: None,
                                                 created_at: chrono::Utc::now().to_rfc3339(),
+                                                medal_event_count: None,
                                             };
                                             clipper::clips::create_clip(db_ref, &clip).ok();
                                         }
@@ -2807,17 +2808,21 @@ fn get_feedback_summary(
     ))
 }
 
-#[tauri::command]
-fn get_ai_feedback_dashboard(
-    game_id: Option<String>,
-    state: tauri::State<'_, AppState>,
-) -> Result<serde_json::Value, String> {
-    let cleaned_game = game_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+fn read_ollama_model_pref(db: &Database) -> String {
+    let m = read_string_pref(db, "ollama_model", "qwen3:8b");
+    let trimmed = m.trim();
+    if trimmed.is_empty() {
+        "qwen3:8b".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
-    let conn = state.db.conn()?;
+fn build_ai_feedback_dashboard(
+    db: &Database,
+    cleaned_game: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let conn = db.conn()?;
 
     type DashRow = (
         String,
@@ -2845,9 +2850,13 @@ fn get_ai_feedback_dashboard(
         let mut stmt = conn
             .prepare(
                 "SELECT f.clip_id, c.title, c.game_id, f.action, f.rationale_agreed, f.written_reason, COALESCE(f.feedback_at, '') \
-                 FROM clip_feedback f \
+                 FROM ( \
+                     SELECT clip_id, action, rationale_agreed, written_reason, feedback_at, rowid, \
+                            ROW_NUMBER() OVER (PARTITION BY clip_id ORDER BY feedback_at DESC, rowid DESC) AS rn \
+                     FROM clip_feedback \
+                 ) f \
                  LEFT JOIN clips c ON c.id = f.clip_id \
-                 WHERE LOWER(c.game_id) = LOWER(?1) \
+                 WHERE f.rn = 1 AND LOWER(c.game_id) = LOWER(?1) \
                  ORDER BY f.feedback_at ASC, f.rowid ASC",
             )
             .map_err(|e| format!("DB error: {}", e))?;
@@ -2861,8 +2870,13 @@ fn get_ai_feedback_dashboard(
         let mut stmt = conn
             .prepare(
                 "SELECT f.clip_id, c.title, c.game_id, f.action, f.rationale_agreed, f.written_reason, COALESCE(f.feedback_at, '') \
-                 FROM clip_feedback f \
+                 FROM ( \
+                     SELECT clip_id, action, rationale_agreed, written_reason, feedback_at, rowid, \
+                            ROW_NUMBER() OVER (PARTITION BY clip_id ORDER BY feedback_at DESC, rowid DESC) AS rn \
+                     FROM clip_feedback \
+                 ) f \
                  LEFT JOIN clips c ON c.id = f.clip_id \
+                 WHERE f.rn = 1 \
                  ORDER BY f.feedback_at ASC, f.rowid ASC",
             )
             .map_err(|e| format!("DB error: {}", e))?;
@@ -2978,7 +2992,11 @@ fn get_ai_feedback_dashboard(
             "SELECT s.signal_type, f.action, f.rationale_agreed \
              FROM clip_signals s \
              JOIN clips c ON c.id = s.clip_id \
-             JOIN clip_feedback f ON f.clip_id = c.id \
+             JOIN ( \
+                 SELECT clip_id, action, rationale_agreed, \
+                        ROW_NUMBER() OVER (PARTITION BY clip_id ORDER BY feedback_at DESC, rowid DESC) AS rn \
+                 FROM clip_feedback \
+             ) f ON f.clip_id = c.id AND f.rn = 1 \
              WHERE LOWER(c.game_id) = LOWER(?1)",
         )
         .ok()
@@ -2993,7 +3011,11 @@ fn get_ai_feedback_dashboard(
             "SELECT s.signal_type, f.action, f.rationale_agreed \
              FROM clip_signals s \
              JOIN clips c ON c.id = s.clip_id \
-             JOIN clip_feedback f ON f.clip_id = c.id",
+             JOIN ( \
+                 SELECT clip_id, action, rationale_agreed, \
+                        ROW_NUMBER() OVER (PARTITION BY clip_id ORDER BY feedback_at DESC, rowid DESC) AS rn \
+                 FROM clip_feedback \
+             ) f ON f.clip_id = c.id AND f.rn = 1",
         )
         .ok()
         .and_then(|mut stmt| {
@@ -3039,7 +3061,7 @@ fn get_ai_feedback_dashboard(
 
     drop(conn);
 
-    let summary = clipper::teaching::get_feedback_summary(&state.db, cleaned_game, 40);
+    let summary = clipper::teaching::get_feedback_summary(db, cleaned_game, 40);
     let signal_weights = summary
         .get("signal_weights")
         .cloned()
@@ -3059,6 +3081,18 @@ fn get_ai_feedback_dashboard(
         "signal_weights": signal_weights,
         "signal_breakdown": signal_breakdown,
     }))
+}
+
+#[tauri::command]
+fn get_ai_feedback_dashboard(
+    game_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let cleaned_game = game_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    build_ai_feedback_dashboard(&state.db, cleaned_game)
 }
 
 #[tauri::command]
@@ -3223,10 +3257,11 @@ async fn execute_video_processing(
                     "stage_detail": &detail,
                 }),
             );
+            let ollama_model = read_ollama_model_pref(&state.db);
             let gen_body = serde_json::json!({
                 "game_id": gid,
                 "ollama_url": &ollama_url,
-                "ollama_model": "qwen3:8b",
+                "ollama_model": &ollama_model,
             });
             match clipper::sidecar::sidecar_request(sidecar, "POST", "/skills/generate", Some(gen_body)).await {
                 Ok(val) => {
@@ -3296,12 +3331,21 @@ async fn execute_video_processing(
     // Optional Medal bookmarks & APM spikes (zero overhead when Medal is absent or disabled)
     if read_bool_pref(&state.db, "medal_telemetry_enabled", true) {
         let vp_medal = video_path.clone();
-        let medal_events = tokio::task::spawn_blocking(move || {
-            clipper::telemetry::read_medal_events_for_video(&vp_medal, None)
+        let medal_match = tokio::task::spawn_blocking(move || {
+            clipper::telemetry::read_medal_events_for_video_with_alignment(
+                &vp_medal,
+                est_duration_ms,
+                None,
+            )
         })
         .await
-        .unwrap_or_default();
-        for ev in medal_events {
+        .unwrap_or(clipper::telemetry::MedalClipMatch {
+            events: Vec::new(),
+            medal_duration_ms: None,
+            duration_drift_ms: 0,
+            alignment_ok: true,
+        });
+        for ev in medal_match.events {
             telemetry_events.push(serde_json::json!({
                 "timestamp_ms": ev.timestamp_ms,
                 "event_type": ev.event_type,
@@ -3309,6 +3353,8 @@ async fn execute_video_processing(
                 "importance": ev.confidence,
                 "confidence": ev.confidence,
                 "source": ev.source,
+                "duration_drift_ms": medal_match.duration_drift_ms,
+                "alignment_ok": medal_match.alignment_ok,
             }));
         }
     }
@@ -3336,13 +3382,14 @@ async fn execute_video_processing(
         }
     };
     let custom_glossary = read_string_pref(&state.db, "custom_glossary", "");
+    let ollama_model = read_ollama_model_pref(&state.db);
 
     let mut body = serde_json::json!({
         "video_path": video_path,
         "game_id": resolved_game_id,
         "signals": ["audio", "scene", "whisper"],
         "ollama_url": ollama_url,
-        "ollama_model": "qwen3:8b",
+        "ollama_model": ollama_model,
         "clip_output_dir": clip_output_dir.to_string_lossy().to_string(),
         "checkpoint_dir": checkpoint_dir.to_string_lossy().to_string(),
         "smart_whisper": smart_whisper,
@@ -3608,6 +3655,7 @@ async fn execute_video_processing(
             format_recommendation,
             collection_theme,
             created_at: chrono::Utc::now().to_rfc3339(),
+            medal_event_count: None,
         };
         if let Err(e) = clipper::clips::create_clip(&state.db, &clip) {
             log::warn!("Failed to create clip for candidate at {}ms: {}", timestamp_ms, e);
@@ -4527,6 +4575,7 @@ async fn generate_viral_thumbnails(
         .filter(|s| !s.is_empty());
     let game_label = format_game_label(clip.game_id.as_deref());
 
+    let ollama_model = read_ollama_model_pref(&state.db);
     let body = serde_json::json!({
         "video_path": video_path,
         "start_ms": start_ms,
@@ -4535,7 +4584,7 @@ async fn generate_viral_thumbnails(
         "hook_text": clean_hook,
         "game_label": game_label,
         "ollama_url": ollama_url,
-        "ollama_model": "qwen3:8b",
+        "ollama_model": ollama_model,
         "clip_title": clip.title,
         "transcript": clip.transcript,
     });
@@ -5107,12 +5156,13 @@ async fn generate_game_skill(
     }
 
     let ollama_url = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+    let ollama_model = read_ollama_model_pref(&state.db);
     let generated_md = if let Some(sidecar) = SIDECAR_STATE.get() {
         let body = serde_json::json!({
             "game_id": &safe_id,
             "game_name": game_name.as_deref().unwrap_or(&safe_id),
             "ollama_url": ollama_url,
-            "ollama_model": "qwen3:8b",
+            "ollama_model": ollama_model,
         });
         match clipper::sidecar::sidecar_request(sidecar, "POST", "/skills/generate", Some(body)).await {
             Ok(val) => val
@@ -5163,6 +5213,7 @@ async fn evolve_game_skill_internal(
         .unwrap_or_else(|| default_game_skill_template(&safe_id));
     let feedback_summary = clipper::teaching::get_feedback_summary(&state.db, Some(&safe_id), 25);
     let ollama_url = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+    let ollama_model = read_ollama_model_pref(&state.db);
 
     let mut changes_summary = String::new();
     let evolved_md = if let Some(sidecar) = SIDECAR_STATE.get() {
@@ -5173,7 +5224,7 @@ async fn evolve_game_skill_internal(
             "feedback_context": &feedback_summary,
             "feedback_summary": &feedback_summary,
             "ollama_url": &ollama_url,
-            "ollama_model": "qwen3:8b",
+            "ollama_model": &ollama_model,
         });
         match clipper::sidecar::sidecar_request(sidecar, "POST", "/skills/evolve", Some(body)).await {
             Ok(val) => {
@@ -5244,6 +5295,127 @@ async fn evolve_game_skill(
     evolve_game_skill_internal(state.app_handle.clone(), game_id).await
 }
 
+fn load_deduped_graded_clips_for_game(
+    db: &Database,
+    safe_id: &str,
+    limit: i64,
+) -> Result<Vec<serde_json::Value>, String> {
+    let conn = db.conn()?;
+    type GradedRow = (
+        String,
+        Option<String>,
+        Option<f64>,
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        i64,
+        String,
+        Option<i64>,
+        Option<String>,
+    );
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.title, c.composite_score, c.transcript, c.rationale, \
+                    c.source_video, c.start_time_ms, c.end_time_ms, \
+                    f.action, f.rationale_agreed, f.written_reason \
+             FROM ( \
+                 SELECT clip_id, action, rationale_agreed, written_reason, feedback_at, rowid, \
+                        ROW_NUMBER() OVER (PARTITION BY clip_id ORDER BY feedback_at DESC, rowid DESC) AS rn \
+                 FROM clip_feedback \
+             ) f \
+             JOIN clips c ON c.id = f.clip_id \
+             WHERE f.rn = 1 AND LOWER(c.game_id) = LOWER(?1) \
+             ORDER BY f.feedback_at DESC, f.rowid DESC \
+             LIMIT ?2",
+        )
+        .map_err(|e| format!("DB error: {}", e))?;
+
+    let rows: Vec<GradedRow> = stmt
+        .query_map(rusqlite::params![safe_id, limit.max(1)], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+            ))
+        })
+        .map_err(|e| format!("Query error: {}", e))?
+        .filter_map(|r| r.ok())
+        .collect();
+    drop(stmt);
+
+    let mut sig_stmt = conn
+        .prepare(
+            "SELECT signal_type, signal_value FROM clip_signals WHERE clip_id = ?1 ORDER BY signal_value DESC LIMIT 12",
+        )
+        .ok();
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                title,
+                composite_score,
+                transcript,
+                rationale,
+                source_video,
+                start_time_ms,
+                end_time_ms,
+                action,
+                agreed_raw,
+                written_reason,
+            )| {
+                let mut signals_json: Vec<serde_json::Value> = Vec::new();
+                let mut motion_score: Option<f64> = None;
+                if let Some(ref mut s_stmt) = sig_stmt {
+                    if let Ok(s_rows) = s_stmt.query_map(rusqlite::params![&id], |sr| {
+                        Ok((sr.get::<_, String>(0)?, sr.get::<_, f64>(1)?))
+                    }) {
+                        for (stype, sval) in s_rows.flatten() {
+                            if motion_score.is_none() && stype.to_lowercase().contains("motion") {
+                                motion_score = Some(sval);
+                            }
+                            signals_json.push(serde_json::json!({
+                                "signal_type": stype,
+                                "signal_value": sval,
+                            }));
+                        }
+                    }
+                }
+                let rationale_val: serde_json::Value = match rationale {
+                    Some(ref raw) => serde_json::from_str::<serde_json::Value>(raw)
+                        .unwrap_or_else(|_| serde_json::Value::String(raw.clone())),
+                    None => serde_json::Value::Null,
+                };
+                serde_json::json!({
+                    "id": id,
+                    "title": title,
+                    "composite_score": composite_score,
+                    "motion_score": motion_score,
+                    "signals": signals_json,
+                    "transcript": transcript,
+                    "rationale": rationale_val,
+                    "source_video": source_video,
+                    "start_time_ms": start_time_ms,
+                    "end_time_ms": end_time_ms,
+                    "action": action,
+                    "rationale_agreed": agreed_raw.map(|v| v != 0),
+                    "written_reason": written_reason,
+                })
+            },
+        )
+        .collect())
+}
+
 #[tauri::command]
 async fn run_agentic_skill_revision(
     game_id: String,
@@ -5262,98 +5434,11 @@ async fn run_agentic_skill_revision(
 
     let feedback_summary = clipper::teaching::get_feedback_summary(&state.db, Some(&safe_id), 25);
 
-    // Load last 15 human-graded clips for this game (with signals & motion context)
-    let graded_clips: Vec<serde_json::Value> = {
-        let conn = state.db.conn()?;
-        type GradedRow = (
-            String,
-            Option<String>,
-            Option<f64>,
-            Option<String>,
-            String,
-            Option<i64>,
-            Option<String>,
-        );
-        let mut stmt = conn
-            .prepare(
-                "SELECT c.id, c.title, c.composite_score, c.transcript, f.action, f.rationale_agreed, f.written_reason \
-                 FROM clip_feedback f \
-                 JOIN clips c ON c.id = f.clip_id \
-                 WHERE LOWER(c.game_id) = LOWER(?1) \
-                 ORDER BY f.feedback_at DESC, f.rowid DESC \
-                 LIMIT 15",
-            )
-            .map_err(|e| format!("DB error: {}", e))?;
-
-        let rows: Vec<GradedRow> = stmt
-            .query_map(rusqlite::params![&safe_id], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            })
-            .map_err(|e| format!("Query error: {}", e))?
-            .filter_map(|r| r.ok())
-            .collect();
-        drop(stmt);
-
-        let mut sig_stmt = conn
-            .prepare(
-                "SELECT signal_type, signal_value FROM clip_signals WHERE clip_id = ?1 ORDER BY signal_value DESC LIMIT 12",
-            )
-            .ok();
-
-        rows.into_iter()
-            .map(
-                |(id, title, composite_score, transcript, action, agreed_raw, written_reason)| {
-                    let mut signals_json: Vec<serde_json::Value> = Vec::new();
-                    let mut motion_score: Option<f64> = None;
-                    if let Some(ref mut s_stmt) = sig_stmt {
-                        if let Ok(s_rows) = s_stmt.query_map(rusqlite::params![&id], |sr| {
-                            Ok((sr.get::<_, String>(0)?, sr.get::<_, f64>(1)?))
-                        }) {
-                            for (stype, sval) in s_rows.flatten() {
-                                if motion_score.is_none() && stype.to_lowercase().contains("motion") {
-                                    motion_score = Some(sval);
-                                }
-                                signals_json.push(serde_json::json!({
-                                    "signal_type": stype,
-                                    "signal_value": sval,
-                                }));
-                            }
-                        }
-                    }
-                    serde_json::json!({
-                        "id": id,
-                        "title": title,
-                        "composite_score": composite_score,
-                        "motion_score": motion_score,
-                        "signals": signals_json,
-                        "transcript": transcript,
-                        "action": action,
-                        "rationale_agreed": agreed_raw.map(|v| v != 0),
-                        "written_reason": written_reason,
-                    })
-                },
-            )
-            .collect()
-    };
+    // Load up to 250 deduplicated human-graded clips for this game (with rationale, OCR/Medal, & source_video context)
+    let graded_clips = load_deduped_graded_clips_for_game(&state.db, &safe_id, 250)?;
 
     let ollama_url = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
-    let ollama_model = {
-        let m = read_string_pref(&state.db, "ollama_model", "qwen3:8b");
-        let trimmed = m.trim();
-        if trimmed.is_empty() {
-            "qwen3:8b".to_string()
-        } else {
-            trimmed.to_string()
-        }
-    };
+    let ollama_model = read_ollama_model_pref(&state.db);
 
     let sidecar = SIDECAR_STATE
         .get()
@@ -5436,6 +5521,197 @@ fn revert_game_skill(
         Some(&reverted.updated_at),
     );
     Ok(reverted)
+}
+
+fn load_game_skill_history(app_data_dir: &std::path::Path, game_id: &str) -> Vec<serde_json::Value> {
+    let safe_id = clipper::skills::sanitize_game_id(game_id);
+    let hist_dir = clipper::skills::game_skills_history_dir(app_data_dir);
+    let prefix = format!("{}_v", safe_id);
+
+    let mut entries_raw: Vec<(u32, bool, String, String, String)> = Vec::new();
+
+    if let Ok(read_dir) = std::fs::read_dir(&hist_dir) {
+        for entry in read_dir.flatten() {
+            let p = entry.path();
+            if !p.is_file() {
+                continue;
+            }
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("md"))
+                != Some(true)
+            {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(rest) = stem.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Ok(content) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let ver = rest
+                .split('_')
+                .next()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or_else(|| clipper::skills::extract_game_skill_version(&content));
+            let filename = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_string();
+            let updated_at = entry
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| {
+                    let dt: chrono::DateTime<chrono::Utc> = t.into();
+                    dt.to_rfc3339()
+                })
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+            entries_raw.push((ver, false, updated_at, filename, content));
+        }
+    }
+
+    let active_path = clipper::skills::game_skills_dir(app_data_dir).join(format!("{}.md", safe_id));
+    if active_path.is_file() {
+        if let Ok(content) = std::fs::read_to_string(&active_path) {
+            let ver = clipper::skills::extract_game_skill_version(&content);
+            let updated_at = std::fs::metadata(&active_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(|t| {
+                    let dt: chrono::DateTime<chrono::Utc> = t.into();
+                    dt.to_rfc3339()
+                })
+                .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+            entries_raw.push((ver, true, updated_at, format!("{}.md", safe_id), content));
+        }
+    }
+
+    entries_raw.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+
+    entries_raw
+        .into_iter()
+        .map(|(version, is_active, updated_at, filename, content)| {
+            serde_json::json!({
+                "version": version,
+                "filename": filename,
+                "updated_at": updated_at,
+                "content": content,
+                "is_active": is_active,
+            })
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn get_game_skill_history(
+    game_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    Ok(load_game_skill_history(&app_data_dir, &game_id))
+}
+
+fn persist_eval_run(
+    db: &Database,
+    game_id: Option<&str>,
+    result: &serde_json::Value,
+) -> Result<String, String> {
+    let run_id = result
+        .get("run_id")
+        .or_else(|| result.get("id"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let pipeline_version = result
+        .get("pipeline_version")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("v1")
+        .to_string();
+    let sample_count = result
+        .get("sample_count")
+        .or_else(|| result.get("total_clips"))
+        .or_else(|| result.get("n_samples"))
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let promoted = if result
+        .get("promoted")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        1i64
+    } else {
+        0i64
+    };
+    let metrics_json = serde_json::to_string(result).unwrap_or_else(|_| "{}".to_string());
+
+    let conn = db.conn()?;
+    conn.execute(
+        "INSERT OR REPLACE INTO eval_runs (id, pipeline_version, game_id, sample_count, metrics_json, promoted) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            &run_id,
+            &pipeline_version,
+            game_id,
+            sample_count,
+            &metrics_json,
+            promoted,
+        ],
+    )
+    .map_err(|e| format!("Failed to persist eval run: {}", e))?;
+    Ok(run_id)
+}
+
+#[tauri::command]
+async fn run_offline_eval_harness(
+    game_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let cleaned_game = game_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(clipper::skills::sanitize_game_id);
+
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let db_path = app_data_dir.join("gamepilot.db");
+
+    let sidecar = SIDECAR_STATE
+        .get()
+        .ok_or_else(|| "Sidecar is not running; cannot run offline eval harness.".to_string())?;
+
+    let body = serde_json::json!({
+        "db_path": db_path.to_string_lossy().to_string(),
+        "game_id": cleaned_game,
+    });
+
+    let mut res =
+        clipper::sidecar::sidecar_request(sidecar, "POST", "/eval/backtest", Some(body)).await?;
+    let run_id = persist_eval_run(&state.db, cleaned_game.as_deref(), &res)?;
+    if let Some(obj) = res.as_object_mut() {
+        obj.entry("run_id".to_string())
+            .or_insert_with(|| serde_json::json!(run_id));
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -5521,6 +5797,7 @@ fn get_telemetry_status(state: tauri::State<'_, AppState>) -> Result<serde_json:
 
     if let Some(obj) = status.as_object_mut() {
         obj.insert("medal_installed".to_string(), serde_json::json!(medal_installed));
+        obj.insert("medal_detected".to_string(), serde_json::json!(medal_installed));
         obj.insert("medal_enabled".to_string(), serde_json::json!(medal_enabled));
         obj.insert(
             "medal_clips_indexed".to_string(),
@@ -5536,6 +5813,7 @@ fn get_telemetry_status(state: tauri::State<'_, AppState>) -> Result<serde_json:
                 "medal".to_string(),
                 serde_json::json!({
                     "installed": medal_installed,
+                    "detected": medal_installed,
                     "enabled": medal_enabled,
                     "clips_indexed": medal_clips_indexed,
                     "optional": true,
@@ -5815,6 +6093,7 @@ async fn build_themed_compilation(
         format_recommendation: Some("compilation".to_string()),
         collection_theme: theme.clone(),
         created_at: chrono::Utc::now().to_rfc3339(),
+        medal_event_count: None,
     };
     let _ = clipper::clips::create_clip(&state.db, &new_clip);
 
@@ -6705,6 +6984,8 @@ pub fn run() {
             run_agentic_skill_revision,
             apply_agentic_skill_proposal,
             revert_game_skill,
+            get_game_skill_history,
+            run_offline_eval_harness,
             get_game_calibration,
             sync_game_viral_benchmarks,
             get_telemetry_status,
@@ -7019,6 +7300,7 @@ mod job_lifecycle_tests {
             format_recommendation: None,
             collection_theme: None,
             created_at: chrono::Utc::now().to_rfc3339(),
+            medal_event_count: None,
         };
         clipper::clips::create_clip(&db, &clip).unwrap();
 
@@ -7059,6 +7341,7 @@ mod job_lifecycle_tests {
             format_recommendation: None,
             collection_theme: Some("Funny Comms".to_string()),
             created_at: chrono::Utc::now().to_rfc3339(),
+            medal_event_count: None,
         };
 
         let same_game = vec![make_clip("c1", Some("league")), make_clip("c2", Some("League"))];
@@ -7145,6 +7428,173 @@ mod job_lifecycle_tests {
         assert_eq!(after["updated_at"], "2026-12-01T18:00:00Z");
         assert_eq!(after["caption_color_mode"], "squad");
         assert_eq!(after["custom_glossary"], "pentakill, baron, one-tap");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accuracy_schema_migrations_and_eval_run_persistence() {
+        let db = Database::open_in_memory().unwrap();
+        {
+            let conn = db.conn().unwrap();
+            for tbl in ["clip_feature_snapshots", "ranker_models", "eval_runs"] {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                        rusqlite::params![tbl],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(count, 1, "missing table {}", tbl);
+            }
+            let idx_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_clip_feedback_clip_time'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(idx_count, 1, "missing idx_clip_feedback_clip_time");
+        }
+
+        let metrics = serde_json::json!({
+            "pipeline_version": "v2-test",
+            "sample_count": 42,
+            "oof_auc": 0.84,
+            "brier_score": 0.16,
+            "promoted": true,
+        });
+        let run_id = persist_eval_run(&db, Some("league"), &metrics).unwrap();
+        assert!(!run_id.is_empty());
+
+        let conn = db.conn().unwrap();
+        let (ver, gid, cnt, promoted): (String, Option<String>, i64, i64) = conn
+            .query_row(
+                "SELECT pipeline_version, game_id, sample_count, promoted FROM eval_runs WHERE id = ?1",
+                rusqlite::params![&run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(ver, "v2-test");
+        assert_eq!(gid.as_deref(), Some("league"));
+        assert_eq!(cnt, 42);
+        assert_eq!(promoted, 1);
+    }
+
+    #[test]
+    fn ollama_model_pref_and_feedback_deduplication_work() {
+        let db = Database::open_in_memory().unwrap();
+        assert_eq!(read_ollama_model_pref(&db), "qwen3:8b");
+
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO user_preferences (key, value) VALUES ('ollama_model', 'qwen3:14b')",
+                [],
+            )
+            .unwrap();
+        }
+        assert_eq!(read_ollama_model_pref(&db), "qwen3:14b");
+
+        // Create 18 clips in league; give clip-0 two duplicate feedback rows (reject then approve)
+        for i in 0..18 {
+            let clip = clipper::clips::Clip {
+                id: format!("clip-{}", i),
+                session_id: None,
+                game_id: Some("league".to_string()),
+                source_video: format!("vod_{}.mp4", i / 6),
+                clip_path: None,
+                edited_clip_path: None,
+                start_time_ms: i * 1000,
+                end_time_ms: (i + 10) * 1000,
+                duration_ms: Some(10_000),
+                status: "approved".to_string(),
+                composite_score: Some(75.0),
+                decima_confidence: Some(0.8),
+                thumbnail_path: None,
+                title: Some(format!("Clip {}", i)),
+                transcript: Some("nice play".to_string()),
+                transcript_segments: None,
+                rationale: Some(serde_json::json!({ "ocr_flags": { "kill": true } }).to_string()),
+                mood_scores: None,
+                format_recommendation: None,
+                collection_theme: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                medal_event_count: None,
+            };
+            clipper::clips::create_clip(&db, &clip).unwrap();
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO clip_feedback (id, clip_id, action, rationale_agreed, written_reason, feedback_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![
+                    format!("fb-{}", i),
+                    format!("clip-{}", i),
+                    if i == 0 { "reject" } else { "approve" },
+                    if i == 0 { 0i64 } else { 1i64 },
+                    "initial",
+                    format!("2026-12-01 10:{:02}:00", i),
+                ],
+            )
+            .unwrap();
+        }
+        // Newer duplicate feedback row on clip-0 flipping it from reject -> approve
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO clip_feedback (id, clip_id, action, rationale_agreed, written_reason, feedback_at) \
+                 VALUES ('fb-0-latest', 'clip-0', 'approve', 1, 'actually good', '2026-12-01 12:00:00')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let dash = build_ai_feedback_dashboard(&db, Some("league")).unwrap();
+        assert_eq!(dash["total_feedback"], 18, "duplicate feedback rows must not double-count");
+        assert_eq!(dash["approved_count"], 18);
+        assert_eq!(dash["rejected_count"], 0);
+
+        let graded = load_deduped_graded_clips_for_game(&db, "league", 250).unwrap();
+        assert_eq!(graded.len(), 18, "must exceed old LIMIT 15 cap and stay deduplicated");
+        assert_eq!(graded[0]["id"], "clip-0");
+        assert_eq!(graded[0]["action"], "approve");
+        assert_eq!(graded[0]["source_video"], "vod_0.mp4");
+        assert_eq!(graded[0]["start_time_ms"], 0);
+        assert_eq!(graded[0]["end_time_ms"], 10_000);
+        assert_eq!(graded[0]["rationale"]["ocr_flags"]["kill"], true);
+    }
+
+    #[test]
+    fn loads_game_skill_history_sorted_v1_to_active() {
+        let dir = std::env::temp_dir().join(format!("gp_skill_hist_{}", uuid::Uuid::new_v4()));
+        let games_dir = clipper::skills::game_skills_dir(&dir);
+        let hist_dir = clipper::skills::game_skills_history_dir(&dir);
+        std::fs::create_dir_all(&hist_dir).unwrap();
+
+        std::fs::write(
+            hist_dir.join("league_v2_1730000200.md"),
+            "---\ngame_id: league\nversion: 2\n---\n# League v2\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hist_dir.join("league_v1_1730000100.md"),
+            "---\ngame_id: league\nversion: 1\n---\n# League v1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            games_dir.join("league.md"),
+            "---\ngame_id: league\nversion: 3\n---\n# League v3\n",
+        )
+        .unwrap();
+
+        let history = load_game_skill_history(&dir, "league");
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0]["version"], 1);
+        assert_eq!(history[0]["filename"], "league_v1_1730000100.md");
+        assert_eq!(history[1]["version"], 2);
+        assert_eq!(history[2]["version"], 3);
+        assert_eq!(history[2]["filename"], "league.md");
+        assert!(history[2]["content"].as_str().unwrap().contains("League v3"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

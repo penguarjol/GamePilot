@@ -72,6 +72,7 @@ class DetectRequest(BaseModel):
     custom_glossary: Optional[str] = None
     proofread_captions: bool = True
     enable_ocr: bool = True
+    ranker_state: Optional[dict] = None
 
 
 class DetectResponse(BaseModel):
@@ -211,6 +212,7 @@ def _detect_kwargs(req: DetectRequest, **extra) -> dict:
         "custom_glossary": req.custom_glossary,
         "proofread_captions": req.proofread_captions,
         "enable_ocr": req.enable_ocr,
+        "ranker_state": req.ranker_state,
     }
     payload.update(extra)
     return payload
@@ -997,6 +999,78 @@ async def voice_enroll_endpoint(req: VoiceEnrollRequest):
             end_ms=req.end_ms,
             save_path=req.save_path,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+# ── Grouped-CV Backtest & Personalized Ranker Training ───────────────────────
+
+class EvalBacktestRequest(BaseModel):
+    db_path: Optional[str] = None
+    game_id: Optional[str] = None
+    n_repeats: int = Field(default=5, ge=1, le=20)
+    n_boot: int = Field(default=1000, ge=50, le=5000)
+
+
+class RankerTrainRequest(BaseModel):
+    db_path: Optional[str] = None
+    game_id: Optional[str] = None
+    clips: Optional[list[dict]] = None
+    labels: Optional[list[int]] = None
+    game_ids: Optional[list[str]] = None
+    groups: Optional[list[str]] = None
+
+
+@app.post("/eval/backtest", dependencies=[Depends(verify_token)])
+async def eval_backtest_endpoint(req: EvalBacktestRequest):
+    import asyncio
+    from eval.run_backtest import run_backtest
+
+    try:
+        return await asyncio.to_thread(
+            run_backtest,
+            db_path=req.db_path,
+            game_id=req.game_id,
+            n_repeats=req.n_repeats,
+            n_boot=req.n_boot,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/ranker/train", dependencies=[Depends(verify_token)])
+async def ranker_train_endpoint(req: RankerTrainRequest):
+    import asyncio
+
+    try:
+        if req.clips is not None and req.labels is not None:
+            from detection.ranker import PersonalizedClipRanker
+
+            def _fit_inline() -> dict:
+                ranker = PersonalizedClipRanker()
+                ranker.fit(
+                    req.clips,
+                    req.labels,
+                    game_ids=req.game_ids,
+                    groups=req.groups,
+                )
+                return {
+                    "model": ranker.to_dict(),
+                    "n_samples": len(req.clips),
+                }
+
+            return await asyncio.to_thread(_fit_inline)
+
+        from eval.run_backtest import train_ranker_from_db
+        return await asyncio.to_thread(
+            train_ranker_from_db,
+            db_path=req.db_path,
+            game_id=req.game_id,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
 

@@ -244,6 +244,9 @@ CREATE TABLE IF NOT EXISTS clip_feedback (
     FOREIGN KEY (clip_id) REFERENCES clips(id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_clip_feedback_clip_time
+    ON clip_feedback(clip_id, feedback_at DESC);
+
 -- Clipper: Processing jobs
 CREATE TABLE IF NOT EXISTS processing_jobs (
     id TEXT PRIMARY KEY,
@@ -329,5 +332,34 @@ CREATE TABLE IF NOT EXISTS recipes (
     recipe_json TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Accuracy & Evaluation Feature Store
+CREATE TABLE IF NOT EXISTS clip_feature_snapshots (
+    clip_id TEXT NOT NULL,
+    extractor_version TEXT NOT NULL,
+    features_json TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (clip_id, extractor_version)
+);
+
+CREATE TABLE IF NOT EXISTS ranker_models (
+    id TEXT PRIMARY KEY,
+    game_id TEXT,
+    model_json TEXT NOT NULL,
+    oof_auc REAL,
+    brier_score REAL,
+    sample_count INTEGER,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    id TEXT PRIMARY KEY,
+    pipeline_version TEXT NOT NULL,
+    game_id TEXT,
+    sample_count INTEGER NOT NULL,
+    metrics_json TEXT NOT NULL,
+    promoted INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 "#;

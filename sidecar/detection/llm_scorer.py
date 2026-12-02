@@ -30,11 +30,12 @@ _GAME_DISPLAY_NAMES: dict[str, str] = {
 }
 
 _VISION_MODEL_PREFIXES = (
+    "qwen3-vl",
     "qwen2.5vl",
     "qwen2-vl",
+    "minicpm-v",
     "llama3.2-vision",
     "llava",
-    "minicpm-v",
 )
 
 _VALID_SFX_CUES = (
@@ -105,14 +106,63 @@ def _detect_vision_model(
     return None
 
 
+def check_ollama_gpu_fit(ollama_url: str, model_name: str) -> dict:
+    """Query Ollama GET /api/ps to verify whether a model is loaded 100% in VRAM or spilling to CPU."""
+    base = (ollama_url or "").rstrip("/")
+    target = (model_name or "").strip().lower()
+    target_base = target.split(":")[0] if target else ""
+    default = {
+        "loaded": False,
+        "size_bytes": 0,
+        "size_vram": 0,
+        "cpu_spill_pct": 0.0,
+    }
+    if not base:
+        return default
+    try:
+        with urllib.request.urlopen(f"{base}/api/ps", timeout=2.5) as resp:
+            ps = json.loads(resp.read().decode("utf-8"))
+        models = ps.get("models") if isinstance(ps, dict) else []
+        if not isinstance(models, list):
+            return default
+        matched = None
+        for m in models:
+            if not isinstance(m, dict):
+                continue
+            name = str(m.get("name") or m.get("model") or "").strip().lower()
+            if not name:
+                continue
+            if not target or name == target or (target_base and name.split(":")[0] == target_base):
+                matched = m
+                break
+        if matched is None:
+            return default
+        size_bytes = max(0, int(matched.get("size") or 0))
+        size_vram = max(0, int(matched.get("size_vram") or 0))
+        if size_bytes > 0:
+            cpu_bytes = max(0, size_bytes - size_vram)
+            cpu_spill_pct = round((cpu_bytes / float(size_bytes)) * 100.0, 2)
+        else:
+            cpu_spill_pct = 0.0
+        return {
+            "loaded": True,
+            "size_bytes": size_bytes,
+            "size_vram": size_vram,
+            "cpu_spill_pct": cpu_spill_pct,
+        }
+    except Exception:
+        return default
+
+
 def _extract_clip_keyframes_b64(
     video_path: str,
     start_ms: int,
     peak_ms: int,
     end_ms: int,
-    max_width: int = 512,
+    max_width: int = 1024,
+    jpeg_quality: int = 82,
 ) -> list[str]:
-    """Extract up to 3 lightweight 512px JPEG keyframes (start, peak, end) as base64 strings."""
+    """Extract up to 3 legible 1024px JPEG keyframes (start, peak, end) as base64 strings."""
     if not video_path:
         return []
     try:
@@ -142,7 +192,7 @@ def _extract_clip_keyframes_b64(
                 if w > max_width and w > 0:
                     scale = max_width / float(w)
                     frame = cv2.resize(frame, (max_width, max(1, int(round(h * scale)))))
-                ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), int(jpeg_quality)])
                 if ok and buf is not None:
                     images.append(base64.b64encode(buf.tobytes()).decode("ascii"))
             return images
@@ -197,18 +247,38 @@ def _format_feedback_block(feedback_context: Optional[dict]) -> str:
     rejected = feedback_context.get("rejected_examples") or []
     approved = feedback_context.get("approved_examples") or []
 
-    if rejected:
-        lines.append("User's past critiques / rejected clips (STRICTLY calibrate against these):")
-        for item in rejected[:6]:
-            title = item.get("title") or "Clip"
-            reason = item.get("written_reason") or "User rejected or disagreed with high score"
-            lines.append(f"  - REJECTED '{title}': {reason}")
-    if approved:
-        lines.append("User's past approved clips (what this creator actually likes):")
-        for item in approved[:4]:
+    # Gold-set few-shot anchoring (up to 2 real approved + 2 rejected examples)
+    gold_approved = [item for item in approved if isinstance(item, dict)][:2]
+    gold_rejected = [item for item in rejected if isinstance(item, dict)][:2]
+    if gold_approved or gold_rejected:
+        lines.append("GOLD-SET FEW-SHOT ANCHOR EXAMPLES (calibrate your rubric tiers strictly against these):")
+        for item in gold_approved:
             title = item.get("title") or "Clip"
             reason = item.get("written_reason") or "Approved as worthy"
-            lines.append(f"  - APPROVED '{title}': {reason}")
+            transcript = str(item.get("transcript") or "").strip()[:120]
+            tx_part = f' | transcript="{transcript}"' if transcript else ""
+            lines.append(f"  - [GOLD APPROVED] '{title}': {reason}{tx_part}")
+        for item in gold_rejected:
+            title = item.get("title") or "Clip"
+            reason = item.get("written_reason") or "User rejected or disagreed with high score"
+            transcript = str(item.get("transcript") or "").strip()[:120]
+            tx_part = f' | transcript="{transcript}"' if transcript else ""
+            lines.append(f"  - [GOLD REJECTED] '{title}': {reason}{tx_part}")
+
+    if rejected[2:]:
+        lines.append("Additional past critiques / rejected clips:")
+        for item in rejected[2:6]:
+            if isinstance(item, dict):
+                title = item.get("title") or "Clip"
+                reason = item.get("written_reason") or "User rejected or disagreed with high score"
+                lines.append(f"  - REJECTED '{title}': {reason}")
+    if approved[2:]:
+        lines.append("Additional past approved clips:")
+        for item in approved[2:4]:
+            if isinstance(item, dict):
+                title = item.get("title") or "Clip"
+                reason = item.get("written_reason") or "Approved as worthy"
+                lines.append(f"  - APPROVED '{title}': {reason}")
 
     return ("\n" + "\n".join(lines) + "\n") if lines else ""
 
@@ -419,6 +489,39 @@ def _format_clip_spec(clip: dict, telemetry_events: Optional[list[dict]] = None)
     ocr_text = str(clip.get("ocr_text") or "").strip()
     if ocr_text:
         lines.append(f"On-screen HUD OCR text: {ocr_text[:300]}")
+    visual_state = clip.get("visual_state")
+    if isinstance(visual_state, dict) and visual_state:
+        vs_parts: list[str] = []
+        if "is_death_screen" in visual_state:
+            vs_parts.append(f"is_death_screen={bool(visual_state['is_death_screen'])}")
+        if "gray_death_ratio" in visual_state:
+            try:
+                vs_parts.append(f"gray_death_ratio={float(visual_state['gray_death_ratio']):.2f}")
+            except (TypeError, ValueError):
+                pass
+        if "static_lobby_ratio" in visual_state:
+            try:
+                vs_parts.append(f"static_lobby_ratio={float(visual_state['static_lobby_ratio']):.2f}")
+            except (TypeError, ValueError):
+                pass
+        if "center_motion_score" in visual_state:
+            try:
+                vs_parts.append(f"center_motion_score={float(visual_state['center_motion_score']):.2f}")
+            except (TypeError, ValueError):
+                pass
+        if vs_parts:
+            lines.append("Deterministic visual state: " + ", ".join(vs_parts))
+    prosody = clip.get("prosody")
+    if isinstance(prosody, dict) and prosody:
+        p_parts: list[str] = []
+        for k in ("excitement_score", "laughter_prob", "speech_rate_wps"):
+            if k in prosody:
+                try:
+                    p_parts.append(f"{k}={float(prosody[k]):.2f}")
+                except (TypeError, ValueError):
+                    pass
+        if p_parts:
+            lines.append("Vocal prosody: " + ", ".join(p_parts))
     lines.append(f"Spoken voice transcript: {transcript if transcript else '(no clear speech detected)'}")
     if ext_transcript:
         lines.append(f"Extended surrounding transcript (for cut timing & context):\n{ext_transcript}")
@@ -432,6 +535,12 @@ _CLIP_JSON_SCHEMA = (
     '  "funny": 0-100 integer,\n'
     '  "montage": 0-100 integer,\n'
     '  "viral": 0-100 integer,\n'
+    '  "player_is_actor": true | false (true if the local player performed the play, false if observing/killed),\n'
+    '  "is_player_dead_or_spectating": true | false (true if gray death screen, dead, or spectating),\n'
+    '  "action_tier": 0 | 1 | 2 | 3 (0=none/idle, 1=routine, 2=strong play, 3=extraordinary multi-kill/clutch),\n'
+    '  "humor_tier": 0 | 1 | 2 | 3 (0=none, 1=mild chuckle, 2=funny banter/fail, 3=hilarious viral moment),\n'
+    '  "clutch_tier": 0 | 1 | 2 | 3 (0=none, 1=minor turn, 2=decisive clutch, 3=insane 1vX/steal),\n'
+    '  "narrative_completeness": 0 | 1 | 2 | 3 (0=fragment/cutoff, 1=partial, 2=clear setup+payoff, 3=complete arc),\n'
     '  "format_recommendation": "standalone" | "montage" | "compilation" | "skip",\n'
     '  "collection_theme": "Short theme if montage/compilation (e.g. Frustrating Moments, Teamfight Chaos, Clutch Plays, Funny Comms)",\n'
     '  "recommended_start_s": float absolute seconds in source video (or null to keep current),\n'
@@ -511,8 +620,9 @@ def _score_single_clip_ollama(
         "format": "json",
         "keep_alive": "2m",
         "options": {
+            "num_ctx": 4096,
             "temperature": 0.25,
-            "num_predict": 520,
+            "num_predict": 580,
         },
     }).encode("utf-8")
 
@@ -581,8 +691,9 @@ def _score_batch_clips_ollama(
         "format": "json",
         "keep_alive": "2m",
         "options": {
+            "num_ctx": 8192,
             "temperature": 0.25,
-            "num_predict": min(2600, 540 * len(batch)),
+            "num_predict": min(2800, 600 * len(batch)),
         },
     }).encode("utf-8")
 
@@ -771,6 +882,25 @@ def _apply_llm_result_to_clip(
     }
     clip["edit_plan"] = normalized_plan
 
+    def _parse_tier(val: object, fallback: int = 1) -> int:
+        if val is None or isinstance(val, bool):
+            return fallback
+        try:
+            n = int(round(float(val)))  # type: ignore[arg-type]
+            return max(0, min(3, n))
+        except (TypeError, ValueError):
+            return fallback
+
+    rubric_scores = {
+        "player_is_actor": bool(llm.get("player_is_actor", True)),
+        "is_player_dead_or_spectating": bool(llm.get("is_player_dead_or_spectating", False)),
+        "action_tier": _parse_tier(llm.get("action_tier"), fallback=max(0, min(3, int(round(llm_moods["skill"] / 33.3))))),
+        "humor_tier": _parse_tier(llm.get("humor_tier"), fallback=max(0, min(3, int(round(llm_moods["funny"] / 33.3))))),
+        "clutch_tier": _parse_tier(llm.get("clutch_tier"), fallback=max(0, min(3, int(round(llm_moods["montage"] / 33.3))))),
+        "narrative_completeness": _parse_tier(llm.get("narrative_completeness"), fallback=1),
+    }
+    clip["rubric_scores"] = rubric_scores
+
     mood_fit_raw = llm.get("mood_fit")
     mood_fit = mood_fit_raw if isinstance(mood_fit_raw, dict) else {}
     raw_tel = clip.get("telemetry_events")
@@ -781,7 +911,7 @@ def _apply_llm_result_to_clip(
             or str(ev.get("event_type") or "").lower() == "medal_bookmark"
         )
     ] if isinstance(raw_tel, list) else []
-    rationale_obj = {
+    rationale_obj: dict = {
         "what_happened": str(llm.get("what_happened") or "").strip(),
         "why_scored": str(llm.get("why_scored") or "").strip(),
         "mood_fit": {
@@ -796,6 +926,7 @@ def _apply_llm_result_to_clip(
         "montage_role": montage_role,
         "chain_with_next": clip["chain_with_next"],
         "edit_plan": normalized_plan,
+        "rubric_scores": rubric_scores,
         "ocr_text": str(clip.get("ocr_text") or "").strip(),
         "ocr_flags": clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else None,
         "medal_events": medal_events,
@@ -804,7 +935,41 @@ def _apply_llm_result_to_clip(
         "llm_prompt": sent_prompt,
         "llm_raw_output": raw_output,
     }
+    if isinstance(clip.get("visual_state"), dict):
+        rationale_obj["visual_state"] = clip["visual_state"]
+    if isinstance(clip.get("prosody"), dict):
+        rationale_obj["prosody"] = clip["prosody"]
+    if isinstance(clip.get("feature_attributions"), dict):
+        rationale_obj["feature_attributions"] = clip["feature_attributions"]
     clip["rationale"] = json.dumps(rationale_obj)
+
+
+def _attach_ranker_prediction(clip: dict, ranker: object, game_id: Optional[str]) -> Optional[float]:
+    """Run PersonalizedClipRanker on clip, attach calibrated fields + rationale feature_attributions."""
+    if ranker is None or not getattr(ranker, "is_fitted_", False):
+        return None
+    try:
+        pred = ranker.predict_clip(clip, game_id=game_id)  # type: ignore[attr-defined]
+        clip["calibrated_score"] = pred["calibrated_score"]
+        clip["approve_prob"] = pred["approve_prob"]
+        clip["uncertainty_score"] = pred["uncertainty_score"]
+        clip["is_borderline"] = pred["is_borderline"]
+        clip["feature_attributions"] = pred["feature_attributions"]
+        raw_rat = clip.get("rationale")
+        if isinstance(raw_rat, str) and raw_rat.strip():
+            try:
+                rat_obj = json.loads(raw_rat)
+                if isinstance(rat_obj, dict):
+                    rat_obj["feature_attributions"] = pred["feature_attributions"]
+                    rat_obj["calibrated_score"] = pred["calibrated_score"]
+                    rat_obj["approve_prob"] = pred["approve_prob"]
+                    rat_obj["uncertainty_score"] = pred["uncertainty_score"]
+                    clip["rationale"] = json.dumps(rat_obj)
+            except Exception:
+                pass
+        return float(pred["approve_prob"])
+    except Exception:
+        return None
 
 
 def score_clips_with_ollama(
@@ -825,8 +990,10 @@ def score_clips_with_ollama(
     video_path: Optional[str] = None,
     vision_model: Optional[str] = None,
     transcript_segments: Optional[list[dict]] = None,
+    ranker: Optional[object] = None,
+    borderline_only_vision: bool = False,
 ) -> tuple[list[dict], bool]:
-    """Enrich merged clips with calibrated Qwen3 (or optional local Vision-LLM) scores.
+    """Enrich merged clips with calibrated Qwen3 (and selective borderline Vision-LLM) scores.
 
     Serializes GPU access via gpu_gate so Whisper is evicted before Ollama loads (no VRAM paging).
     """
@@ -852,7 +1019,10 @@ def score_clips_with_ollama(
     feedback_block = _format_feedback_block(feedback_context)
     scored_count = 0
     total = len(clips)
-    effective_batch = 1 if active_vision_model else max(1, min(6, batch_size))
+    # Run fast batched Tier-1 text scoring first; escalate only borderline clips to Vision-LLM
+    effective_batch = (
+        1 if (active_vision_model and not borderline_only_vision) else max(1, min(6, batch_size))
+    )
 
     extra_kwargs: dict = {}
     if game_skill is not None:
@@ -872,14 +1042,18 @@ def score_clips_with_ollama(
 
                 batch = clips[pos:pos + effective_batch]
                 end_num = pos + len(batch)
-                display_model = active_vision_model or model_name
+                display_model = (
+                    active_vision_model
+                    if (active_vision_model and not borderline_only_vision)
+                    else model_name
+                )
                 if progress_cb:
                     label = (
                         f"Scoring clips {pos + 1}-{end_num} / {total} with {display_model}..."
                         if len(batch) > 1
                         else f"Scoring clip {pos + 1} / {total} with {display_model}..."
                     )
-                    progress_cb(pos / max(1, total), label)
+                    progress_cb((pos / max(1, total)) * (0.85 if active_vision_model else 1.0), label)
 
                 batch_results: dict[int, dict] = {}
                 batch_prompt = ""
@@ -917,8 +1091,8 @@ def score_clips_with_ollama(
                         scored_count += 1
                         continue
 
-                    # Optional local Vision-LLM path with transparent fallback to text-only model_name
-                    if active_vision_model and video_path:
+                    # Non-gated Vision-LLM path (only if caller explicitly disables borderline gating)
+                    if active_vision_model and video_path and not borderline_only_vision:
                         try:
                             keyframes = _extract_clip_keyframes_b64(
                                 video_path,
@@ -995,13 +1169,80 @@ def score_clips_with_ollama(
                         continue
 
                 pos += len(batch)
+
+            # Attach calibrated ranker predictions (if trained ranker provided)
+            for clip in clips:
+                _attach_ranker_prediction(clip, ranker, game_id)
+
+            # Tier-2 Selective Vision-LLM tie-breaker: strictly borderline clips (0.38 <= P(approve) <= 0.62)
+            if active_vision_model and video_path and borderline_only_vision:
+                borderline_clips: list[dict] = []
+                for clip in clips:
+                    prob = clip.get("approve_prob")
+                    if prob is None:
+                        prob = float(clip.get("composite_score", 50.0)) / 100.0
+                    if 0.38 <= float(prob) <= 0.62:
+                        borderline_clips.append(clip)
+
+                for b_idx, clip in enumerate(borderline_clips):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("Cancelled by user")
+                    if progress_cb:
+                        progress_cb(
+                            0.85 + (b_idx / max(1, len(borderline_clips))) * 0.14,
+                            f"Vision tie-breaker {b_idx + 1} / {len(borderline_clips)} ({active_vision_model})...",
+                        )
+                    try:
+                        keyframes = _extract_clip_keyframes_b64(
+                            video_path,
+                            int(clip.get("start_time_ms", 0)),
+                            int(clip.get("timestamp_ms", clip.get("start_time_ms", 0))),
+                            int(clip.get("end_time_ms", clip.get("start_time_ms", 0) + 10000)),
+                        )
+                        if not keyframes:
+                            continue
+                        v_llm, v_prompt, v_raw = _score_single_clip_ollama(
+                            ollama_url,
+                            active_vision_model,
+                            clip,
+                            game_label,
+                            feedback_block,
+                            skill_name=skill_name,
+                            skill_prompt=skill_prompt,
+                            timeout_s=95 if b_idx == 0 else 60,
+                            cancel_event=cancel_event,
+                            images_b64=keyframes,
+                            **extra_kwargs,
+                        )
+                        if v_llm:
+                            _apply_llm_result_to_clip(
+                                clip,
+                                v_llm,
+                                active_vision_model,
+                                skill_name,
+                                v_prompt,
+                                v_raw,
+                                all_transcript_segments=transcript_segments,
+                            )
+                            _attach_ranker_prediction(clip, ranker, game_id)
+                            clip["vision_escalated"] = True
+                    except InterruptedError:
+                        raise
+                    except Exception:
+                        continue
         finally:
             if unload_on_exit:
                 unload_ollama_model(ollama_url, model_name)
                 if active_vision_model and active_vision_model != model_name:
                     unload_ollama_model(ollama_url, active_vision_model)
 
-    clips.sort(key=lambda c: (c.get("composite_score", 0.0), c.get("confidence", 0.0)), reverse=True)
+    clips.sort(
+        key=lambda c: (
+            c.get("calibrated_score") if c.get("calibrated_score") is not None else c.get("composite_score", 0.0),
+            c.get("confidence", 0.0),
+        ),
+        reverse=True,
+    )
     if progress_cb:
         final_model = active_vision_model or model_name
         progress_cb(1.0, f"Scored {scored_count} / {total} clips with {final_model}")
@@ -1135,6 +1376,7 @@ def proofread_caption_segments(
                     "format": "json",
                     "keep_alive": "2m",
                     "options": {
+                        "num_ctx": 4096,
                         "temperature": 0.1,
                         "num_predict": min(2048, max(256, 64 * len(numbered))),
                     },

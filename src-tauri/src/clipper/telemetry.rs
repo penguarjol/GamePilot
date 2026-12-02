@@ -30,6 +30,29 @@ pub struct GameEvent {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MedalClipMatch {
+    pub events: Vec<GameEvent>,
+    pub medal_duration_ms: Option<i64>,
+    pub duration_drift_ms: i64,
+    pub alignment_ok: bool,
+}
+
+/// Sanity-check Medal clip duration against probed video duration to detect trim-offset drift.
+/// Returns `(aligned, drift_ms)` where `aligned = drift_ms.abs() <= 5000` when `medal_duration_ms` is present.
+pub fn verify_medal_duration_alignment(
+    medal_duration_ms: Option<i64>,
+    video_duration_ms: i64,
+) -> (bool, i64) {
+    match medal_duration_ms {
+        Some(medal_ms) => {
+            let drift_ms = video_duration_ms - medal_ms;
+            (drift_ms.abs() <= 5_000, drift_ms)
+        }
+        None => (true, 0),
+    }
+}
+
 pub fn store_game_event(
     db: &Database,
     event: &GameTelemetryEvent,
@@ -619,23 +642,60 @@ fn medal_file_name(path: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Optional read-only parser for Medal's `clips.json`.
+fn extract_medal_duration_ms(clip: &serde_json::Value) -> Option<i64> {
+    if let Some(ms) = clip
+        .get("DurationMs")
+        .or_else(|| clip.get("durationMs"))
+        .or_else(|| clip.get("lengthMs"))
+        .or_else(|| clip.get("LengthInMS"))
+        .or_else(|| clip.get("metadata").and_then(|m| m.get("durationMs")))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)
+    {
+        return Some(ms.round() as i64);
+    }
+
+    let secs = clip
+        .get("Duration")
+        .or_else(|| clip.get("duration"))
+        .or_else(|| clip.get("videoLengthSeconds"))
+        .or_else(|| clip.get("length"))
+        .or_else(|| clip.get("Length"))
+        .or_else(|| clip.get("metadata").and_then(|m| m.get("duration")))
+        .or_else(|| clip.get("metadata").and_then(|m| m.get("length")))
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite() && *v > 0.0)?;
+
+    Some((secs * 1000.0).round() as i64)
+}
+
+/// Optional read-only parser for Medal's `clips.json` with duration-drift alignment check.
 /// Matches a clip entry by normalized case-insensitive `FilePath` or exact filename,
 /// extracts bookmarks (`time >= 0.0`), and extracts up to 3 `actionsPerMinute` burst spikes
 /// (> 2x median non-zero APM) at seconds that do not already have a bookmark.
-pub fn parse_medal_clips_json(json_text: &str, video_path: &str) -> Vec<GameEvent> {
+pub fn parse_medal_clips_json_with_alignment(
+    json_text: &str,
+    video_path: &str,
+    video_duration_ms: i64,
+) -> MedalClipMatch {
+    let empty = MedalClipMatch {
+        events: Vec::new(),
+        medal_duration_ms: None,
+        duration_drift_ms: 0,
+        alignment_ok: true,
+    };
     let cleaned = json_text
         .trim_start_matches('\u{feff}')
         .trim_end_matches('\0')
         .trim();
     if cleaned.is_empty() || video_path.trim().is_empty() {
-        return Vec::new();
+        return empty;
     }
     let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) else {
-        return Vec::new();
+        return empty;
     };
     let Some(root_obj) = val.as_object() else {
-        return Vec::new();
+        return empty;
     };
 
     let target_norm = normalize_medal_path(video_path);
@@ -667,8 +727,12 @@ pub fn parse_medal_clips_json(json_text: &str, video_path: &str) -> Vec<GameEven
     }
 
     let Some(clip) = exact_match.or(name_match) else {
-        return Vec::new();
+        return empty;
     };
+
+    let medal_duration_ms = extract_medal_duration_ms(clip);
+    let (alignment_ok, duration_drift_ms) =
+        verify_medal_duration_alignment(medal_duration_ms, video_duration_ms);
 
     let game_title = clip
         .get("GameTitle")
@@ -793,22 +857,50 @@ pub fn parse_medal_clips_json(json_text: &str, video_path: &str) -> Vec<GameEven
     }
 
     events.sort_by_key(|e| e.timestamp_ms);
-    events
+    MedalClipMatch {
+        events,
+        medal_duration_ms,
+        duration_drift_ms,
+        alignment_ok,
+    }
+}
+
+/// Optional read-only parser for Medal's `clips.json`.
+/// Matches a clip entry by normalized case-insensitive `FilePath` or exact filename,
+/// extracts bookmarks (`time >= 0.0`), and extracts up to 3 `actionsPerMinute` burst spikes
+/// (> 2x median non-zero APM) at seconds that do not already have a bookmark.
+pub fn parse_medal_clips_json(json_text: &str, video_path: &str) -> Vec<GameEvent> {
+    parse_medal_clips_json_with_alignment(json_text, video_path, 0).events
+}
+
+/// Safely read Medal's `clips.json` for a given video path with trim-offset duration alignment metadata.
+pub fn read_medal_events_for_video_with_alignment(
+    video_path: &str,
+    video_duration_ms: i64,
+    store_dir: Option<&Path>,
+) -> MedalClipMatch {
+    let empty = MedalClipMatch {
+        events: Vec::new(),
+        medal_duration_ms: None,
+        duration_drift_ms: 0,
+        alignment_ok: true,
+    };
+    let Some(dir) = store_dir.map(PathBuf::from).or_else(default_medal_store_dir) else {
+        return empty;
+    };
+    let clips_json = dir.join("clips.json");
+    if !clips_json.exists() {
+        return empty;
+    }
+    let Ok(text) = std::fs::read_to_string(&clips_json) else {
+        return empty;
+    };
+    parse_medal_clips_json_with_alignment(&text, video_path, video_duration_ms)
 }
 
 /// Safely read Medal's `clips.json` for a given video path. Returns empty vec if Medal is absent or unreadable.
 pub fn read_medal_events_for_video(video_path: &str, store_dir: Option<&Path>) -> Vec<GameEvent> {
-    let Some(dir) = store_dir.map(PathBuf::from).or_else(default_medal_store_dir) else {
-        return Vec::new();
-    };
-    let clips_json = dir.join("clips.json");
-    if !clips_json.exists() {
-        return Vec::new();
-    }
-    let Ok(text) = std::fs::read_to_string(&clips_json) else {
-        return Vec::new();
-    };
-    parse_medal_clips_json(&text, video_path)
+    read_medal_events_for_video_with_alignment(video_path, 0, store_dir).events
 }
 
 /// Optional read-only check of Medal installation status: `(clips_json_exists, indexed_clip_count)`.
@@ -1294,5 +1386,35 @@ mod tests {
         assert_eq!(evs[0].label, "Valorant");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn verifies_medal_duration_alignment_and_drift() {
+        assert_eq!(verify_medal_duration_alignment(None, 30_000), (true, 0));
+        assert_eq!(verify_medal_duration_alignment(Some(30_000), 30_000), (true, 0));
+        assert_eq!(verify_medal_duration_alignment(Some(30_000), 35_000), (true, 5_000));
+        assert_eq!(verify_medal_duration_alignment(Some(30_000), 25_000), (true, -5_000));
+        assert_eq!(verify_medal_duration_alignment(Some(30_000), 35_001), (false, 5_001));
+        assert_eq!(verify_medal_duration_alignment(Some(60_000), 42_000), (false, -18_000));
+
+        let sample_json = r#"{
+            "uuid-1": {
+                "FilePath": "D:\\Clips\\trimmed.mp4",
+                "GameTitle": "League of Legends",
+                "Duration": 60,
+                "bookmarks": [{ "time": 15.0, "label": "Pentakill" }]
+            }
+        }"#;
+
+        let aligned = parse_medal_clips_json_with_alignment(sample_json, r"D:\Clips\trimmed.mp4", 62_000);
+        assert_eq!(aligned.medal_duration_ms, Some(60_000));
+        assert_eq!(aligned.duration_drift_ms, 2_000);
+        assert!(aligned.alignment_ok);
+        assert_eq!(aligned.events.len(), 1);
+
+        let drifted = parse_medal_clips_json_with_alignment(sample_json, r"D:\Clips\trimmed.mp4", 45_000);
+        assert_eq!(drifted.medal_duration_ms, Some(60_000));
+        assert_eq!(drifted.duration_drift_ms, -15_000);
+        assert!(!drifted.alignment_ok);
     }
 }

@@ -83,6 +83,16 @@ function parseMoodScores(raw: Record<string, number> | string | null | undefined
   return raw;
 }
 
+function countMedalEventsFromRationale(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  try {
+    const parsed = JSON.parse(raw) as { medal_events?: unknown };
+    return Array.isArray(parsed?.medal_events) ? parsed.medal_events.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function formatGameLabel(gameId: string | null | undefined): string {
   if (!gameId) return "Unknown";
   const labels: Record<string, string> = {
@@ -283,6 +293,17 @@ export function ClipsDashboard() {
     const bScore = bMoods?.[moodSort] ?? b.composite_score ?? 0;
     return bScore - aScore;
   });
+
+  const medalEventCountsByClipId = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of clips) {
+      const count = countMedalEventsFromRationale(c.rationale);
+      if (count > 0) {
+        map.set(c.id, count);
+      }
+    }
+    return map;
+  }, [clips]);
 
   const totalClipsCount = statusCounts?.total ?? clips.length;
   const approved = statusCounts?.approved ?? clips.filter((c) => c.status === "approved").length;
@@ -895,6 +916,7 @@ export function ClipsDashboard() {
                 <div className="p-3 space-y-2.5 border-t border-border/50">
                   {group.clips.map((clip) => {
                     const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
+                    const medalCount = medalEventCountsByClipId.get(clip.id) ?? 0;
                     const fmt = clip.format_recommendation?.toLowerCase();
                     const fmtLabel =
                       fmt === "standalone" ? "Standalone" :
@@ -920,6 +942,15 @@ export function ClipsDashboard() {
                                 {clip.edited_clip_path && (
                                   <Badge variant="outline" className="text-[11px] text-green-400 border-green-500/40">
                                     AI Edit
+                                  </Badge>
+                                )}
+                                {medalCount > 0 && (
+                                  <Badge
+                                    data-testid="clip-medal-badge"
+                                    variant="secondary"
+                                    className="text-[11px] border-amber-500/40 bg-amber-500/10 text-amber-300"
+                                  >
+                                    Medal: {medalCount} {medalCount === 1 ? "event" : "events"}
                                   </Badge>
                                 )}
                                 <span className="font-medium">{clip.title ?? "Untitled Clip"}</span>

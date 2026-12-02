@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Progress } from "@/components/ui/progress";
+import type { Clip } from "@/types";
 
 interface Job {
   id: string;
@@ -103,6 +104,20 @@ function computeElapsedSeconds(job: Job, nowMs: number): number {
   return Math.max(0, (nowMs - parsed) / 1000);
 }
 
+function countMedalEventsFromRationale(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  try {
+    const parsed = JSON.parse(raw) as { medal_events?: unknown };
+    return Array.isArray(parsed?.medal_events) ? parsed.medal_events.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function normalizeVideoKey(path: string): string {
+  return path.replace(/\\/g, "/").trim().toLowerCase();
+}
+
 export function ProcessingQueue() {
   const navigate = useNavigate();
   const [jobs, setJobs] = useState<Job[]>([]);
@@ -116,6 +131,20 @@ export function ProcessingQueue() {
   const [parallelWorkers, setParallelWorkers] = useState<number>(2);
   const [queuePaused, setQueuePaused] = useState<boolean>(false);
   const [autoPausedByGame, setAutoPausedByGame] = useState<boolean>(false);
+  const [recentClips, setRecentClips] = useState<Clip[]>([]);
+
+  const loadRecentClips = useCallback(async () => {
+    try {
+      const list = await invoke<Clip[]>("list_clips", {
+        gameId: null,
+        status: null,
+        limit: 200,
+      });
+      setRecentClips(Array.isArray(list) ? list : []);
+    } catch {
+      setRecentClips([]);
+    }
+  }, []);
 
   const loadGameSkills = useCallback(async () => {
     try {
@@ -161,6 +190,7 @@ export function ProcessingQueue() {
   useEffect(() => {
     invoke<Array<{ id: string; name: string }>>("list_processing_skills").then(setSkills).catch(() => {});
     loadGameSkills();
+    loadRecentClips();
     invoke<Record<string, unknown>>("get_clipper_config").then(cfg => {
       if (typeof cfg?.active_skill === "string" && cfg.active_skill) setSelectedSkill(cfg.active_skill);
       if (typeof cfg?.parallel_workers === "number") setParallelWorkers(cfg.parallel_workers);
@@ -173,7 +203,7 @@ export function ProcessingQueue() {
       setAutoPausedByGame(Boolean(!ev.payload?.paused && ev.payload?.auto_pause_while_gaming && ev.payload?.game_running));
     }).then((fn) => { unlistenQueue = fn; });
     return () => { if (unlistenQueue) unlistenQueue(); };
-  }, [loadQueueControl, loadGameSkills]);
+  }, [loadQueueControl, loadGameSkills, loadRecentClips]);
 
   const scanWatchFolders = async () => {
     setScanningWatch(true);
@@ -265,13 +295,27 @@ export function ProcessingQueue() {
       if (payload.status === "done" || payload.status === "failed") {
         loadJobs();
         loadGameSkills();
+        loadRecentClips();
       }
     }).then((fn) => { unlisten = fn; });
 
     return () => {
       if (unlisten) unlisten();
     };
-  }, [loadJobs, loadGameSkills]);
+  }, [loadJobs, loadGameSkills, loadRecentClips]);
+
+  const medalEventsByVideo = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of recentClips) {
+      if (!c.source_video) continue;
+      const count = countMedalEventsFromRationale(c.rationale);
+      if (count > 0) {
+        const key = normalizeVideoKey(c.source_video);
+        map.set(key, (map.get(key) ?? 0) + count);
+      }
+    }
+    return map;
+  }, [recentClips]);
 
   const runningJobs = jobs.filter(j => !["done", "failed", "queued"].includes(j.status));
   const queuedJobs = jobs.filter(j => j.status === "queued");
@@ -536,6 +580,7 @@ export function ProcessingQueue() {
           </div>
           {completedJobs.map(job => {
             const gameSkill = job.game_id ? gameSkillsById[job.game_id.toLowerCase()] : undefined;
+            const medalCount = medalEventsByVideo.get(normalizeVideoKey(job.source_video)) ?? 0;
             return (
               <Card key={job.id} className="bg-muted/30">
                 <CardContent className="py-3">
@@ -545,6 +590,15 @@ export function ProcessingQueue() {
                       {gameSkill && (
                         <Badge variant="secondary" className="text-[10px] shrink-0">
                           Game Skill v{gameSkill.version}
+                        </Badge>
+                      )}
+                      {medalCount > 0 && (
+                        <Badge
+                          data-testid="job-medal-badge"
+                          variant="secondary"
+                          className="text-[10px] shrink-0 border-amber-500/40 bg-amber-500/10 text-amber-300"
+                        >
+                          Medal: {medalCount} {medalCount === 1 ? "event" : "events"}
                         </Badge>
                       )}
                       <span className="text-sm truncate">{job.source_video.split(/[/\\]/).pop()}</span>

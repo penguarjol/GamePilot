@@ -24,6 +24,8 @@ pub struct Clip {
     pub format_recommendation: Option<String>,
     pub collection_theme: Option<String>,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub medal_event_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -54,7 +56,81 @@ pub struct ClipSignal {
 
 const CLIP_SELECT_COLS: &str = "id, session_id, game_id, source_video, clip_path, edited_clip_path, start_time_ms, end_time_ms, duration_ms, status, composite_score, decima_confidence, thumbnail_path, title, transcript, transcript_segments, rationale, mood_scores, format_recommendation, collection_theme, created_at";
 
+/// Extract Medal game event count from a clip's JSON `rationale` if present.
+pub fn extract_medal_event_count(rationale: Option<&str>) -> Option<i64> {
+    let raw = rationale?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    if let Some(cnt) = val.get("medal_event_count").and_then(|v| v.as_i64()) {
+        return if cnt > 0 { Some(cnt) } else { None };
+    }
+    if let Some(arr) = val.get("medal_events").and_then(|v| v.as_array()) {
+        return if !arr.is_empty() {
+            Some(arr.len() as i64)
+        } else {
+            None
+        };
+    }
+    if let Some(arr) = val.get("telemetry_events").and_then(|v| v.as_array()) {
+        let count = arr
+            .iter()
+            .filter(|ev| {
+                ev.get("source")
+                    .and_then(|s| s.as_str())
+                    .map(|s| s.eq_ignore_ascii_case("medal"))
+                    .unwrap_or(false)
+                    || ev
+                        .get("event_type")
+                        .and_then(|s| s.as_str())
+                        .map(|s| s.to_lowercase().starts_with("medal"))
+                        .unwrap_or(false)
+            })
+            .count() as i64;
+        if count > 0 {
+            return Some(count);
+        }
+    }
+    None
+}
+
+fn enrich_clips_medal_event_counts(conn: &rusqlite::Connection, clips: &mut [Clip]) {
+    if clips.is_empty() {
+        return;
+    }
+    let needs_lookup = clips.iter().any(|c| c.medal_event_count.is_none());
+    if !needs_lookup {
+        return;
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT clip_id, COUNT(*) \
+         FROM clip_signals \
+         WHERE LOWER(signal_type) LIKE 'medal%' OR LOWER(COALESCE(signal_data, '')) LIKE '%medal%' \
+         GROUP BY clip_id",
+    ) else {
+        return;
+    };
+    let counts: std::collections::HashMap<String, i64> = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        .ok()
+        .map(|rows| rows.filter_map(|r| r.ok()).collect())
+        .unwrap_or_default();
+
+    for clip in clips.iter_mut() {
+        if clip.medal_event_count.is_none() {
+            if let Some(&cnt) = counts.get(&clip.id) {
+                if cnt > 0 {
+                    clip.medal_event_count = Some(cnt);
+                }
+            }
+        }
+    }
+}
+
 fn row_to_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
+    let rationale: Option<String> = row.get(16)?;
+    let medal_event_count = extract_medal_event_count(rationale.as_deref());
     Ok(Clip {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -72,11 +148,12 @@ fn row_to_clip(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip> {
         title: row.get(13)?,
         transcript: row.get(14)?,
         transcript_segments: row.get(15)?,
-        rationale: row.get(16)?,
+        rationale,
         mood_scores: row.get(17)?,
         format_recommendation: row.get(18)?,
         collection_theme: row.get(19)?,
         created_at: row.get(20)?,
+        medal_event_count,
     })
 }
 
@@ -99,8 +176,11 @@ pub fn create_clip(db: &Database, clip: &Clip) -> Result<(), String> {
 pub fn get_clip(db: &Database, clip_id: &str) -> Result<Clip, String> {
     let conn = db.conn()?;
     let sql = format!("SELECT {} FROM clips WHERE id = ?1", CLIP_SELECT_COLS);
-    conn.query_row(&sql, rusqlite::params![clip_id], row_to_clip)
-        .map_err(|e| format!("Clip not found: {}", e))
+    let mut clip = conn
+        .query_row(&sql, rusqlite::params![clip_id], row_to_clip)
+        .map_err(|e| format!("Clip not found: {}", e))?;
+    enrich_clips_medal_event_counts(&conn, std::slice::from_mut(&mut clip));
+    Ok(clip)
 }
 
 pub fn update_edited_clip_path(db: &Database, clip_id: &str, edited_path: &str) -> Result<(), String> {
@@ -141,11 +221,13 @@ pub fn list_clips(db: &Database, game_id: Option<&str>, status: Option<&str>, li
     let mut stmt = conn.prepare(&query).map_err(|e| format!("DB error: {}", e))?;
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
-    let clips = stmt
+    let mut clips: Vec<Clip> = stmt
         .query_map(param_refs.as_slice(), row_to_clip)
         .map_err(|e| format!("Query error: {}", e))?
         .filter_map(|r| r.ok())
         .collect();
+    drop(stmt);
+    enrich_clips_medal_event_counts(&conn, &mut clips);
 
     Ok(clips)
 }
@@ -240,11 +322,13 @@ pub fn list_pending_review_clips(
     let mut stmt = conn.prepare(&query).map_err(|e| format!("DB error: {}", e))?;
     let param_refs: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
 
-    let clips = stmt
+    let mut clips: Vec<Clip> = stmt
         .query_map(param_refs.as_slice(), row_to_clip)
         .map_err(|e| format!("Query error: {}", e))?
         .filter_map(|r| r.ok())
         .collect();
+    drop(stmt);
+    enrich_clips_medal_event_counts(&conn, &mut clips);
 
     Ok(clips)
 }
@@ -408,6 +492,7 @@ mod tests {
             format_recommendation: None,
             collection_theme: None,
             created_at: String::new(),
+            medal_event_count: None,
         }
     }
 
@@ -531,5 +616,40 @@ mod tests {
             after.edited_clip_path.as_deref(),
             Some(r"C:\Exports\edit-1_final.mp4")
         );
+    }
+
+    #[test]
+    fn surfaces_medal_event_count_from_rationale_and_signals() {
+        use super::{list_clips, store_clip_signal, ClipSignal};
+
+        let db = Database::open_in_memory().unwrap();
+        let mut c1 = make_test_clip("medal-rat", Some("league"), "scored", Some(82.0));
+        c1.rationale = Some(serde_json::json!({
+            "medal_events": [
+                { "event_type": "medal_bookmark", "label": "Pentakill" },
+                { "event_type": "medal_apm_spike", "label": "High APM" }
+            ]
+        }).to_string());
+        create_clip(&db, &c1).unwrap();
+
+        let c2 = make_test_clip("medal-sig", Some("league"), "scored", Some(78.0));
+        create_clip(&db, &c2).unwrap();
+        store_clip_signal(&db, &ClipSignal {
+            id: "sig-1".to_string(),
+            clip_id: "medal-sig".to_string(),
+            signal_type: "medal_bookmark".to_string(),
+            signal_value: 0.95,
+            signal_data: Some("Baron Steal".to_string()),
+            timestamp_ms: 4000,
+        }).unwrap();
+
+        let c3 = make_test_clip("no-medal", Some("league"), "scored", Some(70.0));
+        create_clip(&db, &c3).unwrap();
+
+        let listed = list_clips(&db, Some("league"), None, 10).unwrap();
+        let by_id: std::collections::HashMap<_, _> = listed.into_iter().map(|c| (c.id.clone(), c)).collect();
+        assert_eq!(by_id["medal-rat"].medal_event_count, Some(2));
+        assert_eq!(by_id["medal-sig"].medal_event_count, Some(1));
+        assert_eq!(by_id["no-medal"].medal_event_count, None);
     }
 }

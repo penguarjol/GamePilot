@@ -730,6 +730,7 @@ def _call_ollama_text(
         "think": False,
         "keep_alive": "2m",
         "options": {
+            "num_ctx": 4096,
             "temperature": 0.25,
             "num_predict": 1100,
         },
@@ -1670,6 +1671,83 @@ def _run_agent_3_rubric_architect(
     return proposed_markdown, proposed_parsed, agent_record
 
 
+def _is_death_or_lobby_clip(clip: dict[str, Any]) -> bool:
+    ocr_flags = clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else {}
+    vs = clip.get("visual_state") if isinstance(clip.get("visual_state"), dict) else {}
+    if ocr_flags.get("is_death_screen") or ocr_flags.get("is_non_gameplay"):
+        return True
+    if vs.get("is_death_screen") or vs.get("is_static_lobby"):
+        return True
+    try:
+        if float(vs.get("gray_death_ratio", 0.0)) >= 0.55:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _oof_calibrate_scores(
+    raw_scores: list[float],
+    labels: list[int],
+    groups: list[str],
+) -> tuple[list[float], str]:
+    """Compute out-of-fold calibrated probabilities using Grouped CV (by source_video) or Stratified fallback."""
+    import numpy as np
+    from scipy.optimize import minimize
+    from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
+
+    n = len(labels)
+    y = np.asarray(labels, dtype=np.float64)
+    s = np.asarray(raw_scores, dtype=np.float64)
+    if n < 4 or len(np.unique(y)) < 2:
+        return [float(x) for x in s], "in_sample_small_n"
+
+    splits: list[tuple[np.ndarray, np.ndarray]] = []
+    strategy = "in_sample_small_n"
+
+    unique_groups = {g for g in groups if g}
+    if len(unique_groups) >= 2 and all(bool(g) for g in groups):
+        n_splits = min(5, len(unique_groups))
+        try:
+            sgkf = StratifiedGroupKFold(n_splits=n_splits)
+            cand_splits = list(sgkf.split(s[:, None], y.astype(int), groups))
+            valid = [(tr, va) for tr, va in cand_splits if len(np.unique(y[tr])) >= 2 and len(va) > 0]
+            if len(valid) >= 2:
+                splits = valid
+                strategy = "grouped_cv"
+        except Exception:
+            splits = []
+
+    if not splits:
+        min_cls = int(min(np.sum(y == 0), np.sum(y == 1)))
+        if min_cls >= 2:
+            n_splits = min(5, min_cls)
+            skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=42)
+            splits = list(skf.split(s[:, None], y.astype(int)))
+            strategy = "stratified_cv"
+
+    if not splits:
+        return [float(x) for x in s], "in_sample_small_n"
+
+    oof = np.copy(s)
+    for tr, va in splits:
+        if len(np.unique(y[tr])) < 2 or float(np.std(s[tr])) < 1e-8:
+            oof[va] = np.clip(s[va], 0.0, 1.0)
+            continue
+
+        s_tr, y_tr = s[tr], y[tr]
+
+        def _loss(ab: np.ndarray) -> float:
+            z = np.clip(ab[0] * s_tr + ab[1], -25.0, 25.0)
+            return float(np.mean(np.logaddexp(0.0, z) - y_tr * z)) + 0.05 * ((ab[0] - 4.0) ** 2 + (ab[1] + 2.0) ** 2)
+
+        res = minimize(_loss, np.array([4.0, -2.0]), method="L-BFGS-B", bounds=[(0.1, 15.0), (-10.0, 10.0)])
+        z_va = np.clip(res.x[0] * s[va] + res.x[1], -25.0, 25.0)
+        oof[va] = 1.0 / (1.0 + np.exp(-z_va))
+
+    return [round(float(x), 6) for x in oof], strategy
+
+
 def _run_agent_4_accuracy_judge(
     current_parsed: dict[str, Any],
     proposed_parsed: dict[str, Any],
@@ -1678,11 +1756,18 @@ def _run_agent_4_accuracy_judge(
     model_name: Optional[str],
     cancel_event: Optional[threading.Event],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Agent 4: Backtest current vs proposed YAML weights on graded_clips and report exact accuracy delta."""
+    """Agent 4: Grouped-CV backtest of current vs proposed YAML weights with hard Go/No-Go gate."""
+    from sklearn.metrics import average_precision_score, brier_score_loss, roc_auc_score
+
     threshold = 0.50
     evaluated = 0
     before_correct = 0
     after_correct = 0
+    before_scores: list[float] = []
+    after_scores: list[float] = []
+    labels: list[int] = []
+    groups: list[str] = []
+    death_flags: list[bool] = []
 
     for clip in graded_clips:
         grade = _classify_clip_grade(clip)
@@ -1692,19 +1777,90 @@ def _run_agent_4_accuracy_judge(
         want_approved = grade == "approved"
         s_before = _score_clip_with_skill(clip, current_parsed)
         s_after = _score_clip_with_skill(clip, proposed_parsed)
+        before_scores.append(s_before)
+        after_scores.append(s_after)
+        labels.append(1 if want_approved else 0)
+        groups.append(str(clip.get("source_video") or clip.get("video_path") or "").strip())
+        death_flags.append(_is_death_or_lobby_clip(clip))
         if (s_before >= threshold) == want_approved:
             before_correct += 1
         if (s_after >= threshold) == want_approved:
             after_correct += 1
 
+    before_oof_roc_auc: Optional[float] = None
+    after_oof_roc_auc: Optional[float] = None
+    roc_auc_delta: Optional[float] = None
+    before_pr_auc: Optional[float] = None
+    after_pr_auc: Optional[float] = None
+    before_brier: Optional[float] = None
+    after_brier: Optional[float] = None
+    before_death_fpr = 0.0
+    after_death_fpr = 0.0
+    cv_strategy = "no_data"
+
     if evaluated > 0:
         before_pct = round((before_correct / evaluated) * 100.0, 1)
         after_pct = round((after_correct / evaluated) * 100.0, 1)
         delta_pct = round(after_pct - before_pct, 1)
-        if delta_pct > 0:
-            verdict = "improved"
-        elif delta_pct < 0:
+
+        oof_before, cv_strategy = _oof_calibrate_scores(before_scores, labels, groups)
+        oof_after, _ = _oof_calibrate_scores(after_scores, labels, groups)
+
+        if len(set(labels)) >= 2:
+            before_oof_roc_auc = round(float(roc_auc_score(labels, oof_before)), 4)
+            after_oof_roc_auc = round(float(roc_auc_score(labels, oof_after)), 4)
+            roc_auc_delta = round(after_oof_roc_auc - before_oof_roc_auc, 4)
+            before_pr_auc = round(float(average_precision_score(labels, oof_before)), 4)
+            after_pr_auc = round(float(average_precision_score(labels, oof_after)), 4)
+
+        before_brier = round(float(brier_score_loss(labels, oof_before)), 4)
+        after_brier = round(float(brier_score_loss(labels, oof_after)), 4)
+
+        death_neg_indices = [i for i, (is_d, y_i) in enumerate(zip(death_flags, labels)) if is_d and y_i == 0]
+        if death_neg_indices:
+            before_death_fpr = round(
+                sum(1 for i in death_neg_indices if before_scores[i] >= threshold) / float(len(death_neg_indices)),
+                4,
+            )
+            after_death_fpr = round(
+                sum(1 for i in death_neg_indices if after_scores[i] >= threshold) / float(len(death_neg_indices)),
+                4,
+            )
+
+        gate_reasons: list[str] = []
+        if (
+            before_oof_roc_auc is not None
+            and after_oof_roc_auc is not None
+            and after_oof_roc_auc < before_oof_roc_auc - 0.005
+        ):
+            gate_reasons.append(
+                f"OOF ROC-AUC regressed ({before_oof_roc_auc:.4f} -> {after_oof_roc_auc:.4f})"
+            )
+        if delta_pct < 0.0:
+            gate_reasons.append(
+                f"Accuracy regressed ({before_pct:.1f}% -> {after_pct:.1f}%)"
+            )
+        if (
+            before_brier is not None
+            and after_brier is not None
+            and after_brier > before_brier + 0.025
+        ):
+            gate_reasons.append(
+                f"Brier calibration regressed ({before_brier:.4f} -> {after_brier:.4f})"
+            )
+        if after_death_fpr > before_death_fpr + 0.01:
+            gate_reasons.append(
+                f"Death/lobby false-positive rate increased ({before_death_fpr:.2%} -> {after_death_fpr:.2%})"
+            )
+
+        gate_passed = len(gate_reasons) == 0
+        if gate_passed:
+            gate_reasons.append("Passed grouped-CV Go/No-Go regression gate")
+
+        if not gate_passed:
             verdict = "regressed"
+        elif (roc_auc_delta is not None and roc_auc_delta > 0.005) or delta_pct > 0.0:
+            verdict = "improved"
         else:
             verdict = "neutral"
     else:
@@ -1712,6 +1868,8 @@ def _run_agent_4_accuracy_judge(
         after_pct = 0.0
         delta_pct = 0.0
         verdict = "no_data"
+        gate_passed = True
+        gate_reasons = ["No graded clips supplied; passed static schema and hygiene checks"]
 
     backtest = {
         "before_accuracy_pct": before_pct,
@@ -1720,6 +1878,18 @@ def _run_agent_4_accuracy_judge(
         "evaluated_clips": evaluated,
         "before_correct": before_correct,
         "after_correct": after_correct,
+        "before_oof_roc_auc": before_oof_roc_auc,
+        "after_oof_roc_auc": after_oof_roc_auc,
+        "roc_auc_delta": roc_auc_delta,
+        "before_pr_auc": before_pr_auc,
+        "after_pr_auc": after_pr_auc,
+        "before_brier": before_brier,
+        "after_brier": after_brier,
+        "before_death_fpr": before_death_fpr,
+        "after_death_fpr": after_death_fpr,
+        "cv_strategy": cv_strategy,
+        "gate_passed": gate_passed,
+        "gate_reasons": gate_reasons,
         "verdict": verdict,
     }
 
@@ -1727,9 +1897,14 @@ def _run_agent_4_accuracy_judge(
     if evaluated == 0:
         summary = "No graded clips supplied for backtest; proposed revision passed static schema and hygiene checks."
     else:
+        auc_txt = (
+            f", OOF ROC-AUC {before_oof_roc_auc:.3f}->{after_oof_roc_auc:.3f}"
+            if (before_oof_roc_auc is not None and after_oof_roc_auc is not None)
+            else ""
+        )
         summary = (
-            f"Backtested {evaluated} graded clip(s): accuracy moved from {before_pct:.1f}% "
-            f"to {after_pct:.1f}% ({delta_pct:+.1f}%, verdict: {verdict})."
+            f"Backtested {evaluated} graded clip(s) ({cv_strategy}): accuracy {before_pct:.1f}% -> {after_pct:.1f}% "
+            f"({delta_pct:+.1f}%){auc_txt}, gate_passed={gate_passed} (verdict: {verdict})."
         )
 
     if ollama_url and model_name and evaluated > 0:

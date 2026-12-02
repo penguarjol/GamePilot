@@ -1,9 +1,13 @@
-"""Zero-bloat local HUD & killfeed OCR engine.
+"""Zero-bloat local HUD & killfeed OCR engine with 4-zone ROI cropping.
 
-Primary backend on Windows: native `Windows.Media.Ocr.OcrEngine` invoked in a single
-batched PowerShell WinRT process (zero pip dependencies, zero bundle bloat).
-Fallback backend: `rapidocr_onnxruntime` if installed.
-Graceful no-op on platforms/environments where neither is available.
+Supports RapidOCR (`rapidocr` v2/v3 or `rapidocr_onnxruntime`) and native
+Windows `Windows.Media.Ocr.OcrEngine` (single batched PowerShell WinRT call)
+with graceful fallback and zero crash if RapidOCR is not installed.
+
+4-Zone native-resolution HUD ROI crops isolate killfeed, center banner,
+player HUD (respawn timers / HP / Death Recap), and excluded chat so enemy
+chat lines (e.g. "Bubblenug11 is on a killing spree!") never trigger positive
+highlight boosts.
 """
 from __future__ import annotations
 
@@ -22,6 +26,15 @@ FILTER_KEYWORDS = [
     "killcam", "spectating", "replay", "final kill", "play of the game",
     "best play", "potg", "death cam", "spectator",
 ]
+
+DEFAULT_HUD_ROI_ZONES: dict[str, tuple[float, float, float, float]] = {
+    "killfeed": (0.60, 0.02, 0.99, 0.28),
+    "center_banner": (0.22, 0.10, 0.78, 0.44),
+    "player_hud": (0.25, 0.65, 0.75, 0.99),
+    "chat_excluded": (0.00, 0.55, 0.38, 0.88),
+}
+
+_ZONE_ORDER = ("killfeed", "center_banner", "player_hud", "chat_excluded")
 
 POSITIVE_HUD_KEYWORDS = (
     "double kill",
@@ -44,6 +57,18 @@ POSITIVE_HUD_KEYWORDS = (
     "team wipe",
 )
 
+_CHAT_KILL_SPREE_KEYWORDS = (
+    *POSITIVE_HUD_KEYWORDS,
+    "killing spree",
+    "rampage",
+    "dominating",
+    "unstoppable",
+    "godlike",
+    "legendary",
+    "has slain",
+    "shut down",
+)
+
 NEGATIVE_HUD_KEYWORDS = (
     "loading",
     "matchmaking",
@@ -58,9 +83,22 @@ NEGATIVE_HUD_KEYWORDS = (
     "waiting for players",
 )
 
+_DEATH_SCREEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("back_in_timer", re.compile(r"\bback\s+in\s+\d+\b", re.IGNORECASE)),
+    ("zero_hp", re.compile(r"(?<![0-9])0\s*/\s*\d{3,}\b")),
+    ("death_recap", re.compile(r"\bdeath\s+recap\b", re.IGNORECASE)),
+    ("you_died", re.compile(r"\byou\s+died\b", re.IGNORECASE)),
+    ("eliminated_by", re.compile(r"\beliminated\s+by\b", re.IGNORECASE)),
+]
+
 _POSITIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (kw, re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", re.IGNORECASE))
     for kw in POSITIVE_HUD_KEYWORDS
+]
+
+_CHAT_KILL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    (kw, re.compile(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", re.IGNORECASE))
+    for kw in _CHAT_KILL_SPREE_KEYWORDS
 ]
 
 _NEGATIVE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
@@ -122,6 +160,61 @@ $out | ConvertTo-Json -Compress -Depth 3
 """
 
 
+def resolve_hud_roi_zones(game_skill: Optional[dict] = None) -> dict[str, tuple[float, float, float, float]]:
+    """Return 4-zone normalized HUD ROI bounds, honoring per-game overrides in game_skill."""
+    zones = dict(DEFAULT_HUD_ROI_ZONES)
+    if not isinstance(game_skill, dict):
+        return zones
+
+    raw_override = game_skill.get("hud_roi_zones")
+    if isinstance(raw_override, dict):
+        for name, coords in raw_override.items():
+            if isinstance(coords, (list, tuple)) and len(coords) == 4:
+                try:
+                    x0, y0, x1, y1 = (float(c) for c in coords)
+                    x0 = max(0.0, min(1.0, x0))
+                    y0 = max(0.0, min(1.0, y0))
+                    x1 = max(x0 + 0.01, min(1.0, x1))
+                    y1 = max(y0 + 0.01, min(1.0, y1))
+                    zones[str(name)] = (x0, y0, x1, y1)
+                except (TypeError, ValueError):
+                    continue
+    return zones
+
+
+def preprocess_hud_roi(crop_bgr: Any) -> tuple[Any, Any]:
+    """Upscale a native-res HUD crop 2.5x with INTER_CUBIC + L-channel CLAHE (clipLimit=2.0),
+    returning (normal_clahe_bgr, inverted_clahe_bgr) for translucent/stylized HUDs."""
+    import cv2
+
+    if crop_bgr is None or getattr(crop_bgr, "size", 0) == 0:
+        return crop_bgr, crop_bgr
+
+    h, w = crop_bgr.shape[:2]
+    new_w = max(1, int(round(w * 2.5)))
+    new_h = max(1, int(round(h * 2.5)))
+    upscaled = cv2.resize(crop_bgr, (new_w, new_h), interpolation=cv2.INTER_CUBIC)
+
+    if upscaled.ndim == 2:
+        upscaled = cv2.cvtColor(upscaled, cv2.COLOR_GRAY2BGR)
+
+    lab = cv2.cvtColor(upscaled, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    l_eq = clahe.apply(l_ch)
+    normal_bgr = cv2.cvtColor(cv2.merge((l_eq, a_ch, b_ch)), cv2.COLOR_LAB2BGR)
+    inverted_bgr = cv2.bitwise_not(normal_bgr)
+    return normal_bgr, inverted_bgr
+
+
+def _match_death_patterns(text: str) -> list[str]:
+    hits: list[str] = []
+    for name, pat in _DEATH_SCREEN_PATTERNS:
+        if pat.search(text):
+            hits.append(name)
+    return hits
+
+
 def classify_hud_ocr_text(text: str) -> dict[str, Any]:
     """Pure classifier for on-screen HUD/killfeed OCR text."""
     cleaned = " ".join(str(text or "").split()).strip()
@@ -129,9 +222,14 @@ def classify_hud_ocr_text(text: str) -> dict[str, Any]:
         return {
             "text": "",
             "positive_hits": [],
+            "highlight_hits": [],
             "negative_hits": [],
+            "death_hits": [],
+            "is_death_screen": False,
             "is_non_gameplay": False,
             "is_highlight_banner": False,
+            "zone_texts": {},
+            "chat_only_kill_ignored": False,
         }
 
     positive_hits: list[str] = []
@@ -144,15 +242,84 @@ def classify_hud_ocr_text(text: str) -> dict[str, Any]:
         if pat.search(cleaned):
             negative_hits.append(kw)
 
+    death_hits = _match_death_patterns(cleaned)
+    is_death_screen = bool(death_hits)
+    # Prevent "eliminated by <enemy>" from falsely triggering positive "eliminated" banner
+    if "eliminated_by" in death_hits and "eliminated" in positive_hits:
+        positive_hits = [kw for kw in positive_hits if kw != "eliminated"]
+
     is_highlight_banner = bool(positive_hits)
     is_non_gameplay = bool(negative_hits) and not is_highlight_banner
 
     return {
         "text": cleaned,
-        "positive_hits": positive_hits,
+        "positive_hits": list(positive_hits),
+        "highlight_hits": list(positive_hits),
         "negative_hits": negative_hits,
+        "death_hits": death_hits,
+        "is_death_screen": is_death_screen,
         "is_non_gameplay": is_non_gameplay,
         "is_highlight_banner": is_highlight_banner,
+        "zone_texts": {},
+        "chat_only_kill_ignored": False,
+    }
+
+
+def classify_zone_ocr_texts(zone_texts: dict[str, str]) -> dict[str, Any]:
+    """Classify 4-zone HUD OCR text while strictly isolating `chat_excluded`."""
+    cleaned_zones: dict[str, str] = {}
+    for z_name, raw_txt in (zone_texts or {}).items():
+        cleaned = " ".join(str(raw_txt or "").split()).strip()
+        if cleaned:
+            cleaned_zones[str(z_name)] = cleaned
+
+    non_chat_parts: list[str] = []
+    tagged_parts: list[str] = []
+    ordered_keys = list(_ZONE_ORDER) + [k for k in cleaned_zones if k not in _ZONE_ORDER]
+    for z_name in ordered_keys:
+        txt = cleaned_zones.get(z_name, "")
+        if not txt:
+            continue
+        if z_name != "chat_excluded":
+            non_chat_parts.append(txt)
+            tagged_parts.append(f"[{z_name.upper()}] {txt}")
+
+    non_chat_joined = " | ".join(non_chat_parts).strip()
+    chat_text = cleaned_zones.get("chat_excluded", "")
+
+    positive_hits: list[str] = []
+    for kw, pat in _POSITIVE_PATTERNS:
+        if non_chat_joined and pat.search(non_chat_joined):
+            positive_hits.append(kw)
+
+    negative_hits: list[str] = []
+    for kw, pat in _NEGATIVE_PATTERNS:
+        if non_chat_joined and pat.search(non_chat_joined):
+            negative_hits.append(kw)
+
+    death_hits = _match_death_patterns(non_chat_joined) if non_chat_joined else []
+    if "eliminated_by" in death_hits and "eliminated" in positive_hits:
+        positive_hits = [kw for kw in positive_hits if kw != "eliminated"]
+
+    chat_kill_detected = bool(chat_text) and any(pat.search(chat_text) for _, pat in _CHAT_KILL_PATTERNS)
+    chat_only_kill_ignored = bool(chat_kill_detected and not positive_hits)
+
+    is_death_screen = bool(death_hits)
+    is_highlight_banner = bool(positive_hits)
+    is_non_gameplay = bool(negative_hits) and not is_highlight_banner
+    tagged_text = " | ".join(tagged_parts).strip()
+
+    return {
+        "text": tagged_text,
+        "positive_hits": list(positive_hits),
+        "highlight_hits": list(positive_hits),
+        "negative_hits": negative_hits,
+        "death_hits": death_hits,
+        "is_death_screen": is_death_screen,
+        "is_non_gameplay": is_non_gameplay,
+        "is_highlight_banner": is_highlight_banner,
+        "zone_texts": cleaned_zones,
+        "chat_only_kill_ignored": chat_only_kill_ignored,
     }
 
 
@@ -228,7 +395,6 @@ def _run_windows_winrt_ocr_batch(
             return None
 
         raw_out = stdout.strip()
-        # Extract JSON object in case PowerShell emitted any leading noise
         brace_idx = raw_out.find("{")
         if brace_idx > 0:
             raw_out = raw_out[brace_idx:]
@@ -249,17 +415,49 @@ def _run_windows_winrt_ocr_batch(
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _extract_rapidocr_text(raw_result: Any) -> str:
+    """Normalize outputs from both `rapidocr` (v2/v3 object) and `rapidocr_onnxruntime` (tuple)."""
+    if raw_result is None:
+        return ""
+
+    # rapidocr >= 2.x returns an object with `.txts`
+    txts = getattr(raw_result, "txts", None)
+    if txts is not None:
+        lines = [str(t).strip() for t in txts if str(t or "").strip()]
+        return " ".join(lines).strip()
+
+    # rapidocr_onnxruntime returns (result_list, elapse)
+    res_list = raw_result[0] if isinstance(raw_result, tuple) and len(raw_result) >= 1 else raw_result
+    if not res_list:
+        return ""
+
+    lines = []
+    for item in res_list:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]).strip():
+            lines.append(str(item[1]).strip())
+        elif isinstance(item, str) and item.strip():
+            lines.append(item.strip())
+    return " ".join(lines).strip()
+
+
 def _run_rapidocr_batch(
     image_paths: list[str],
     cancel_event: Optional[threading.Event] = None,
 ) -> Optional[dict[str, str]]:
-    """Fallback local OCR using rapidocr_onnxruntime if installed."""
+    """Run local OCR via `rapidocr` (PP-OCRv5/v4) or `rapidocr_onnxruntime` if installed."""
     if not image_paths:
         return {}
+
+    RapidOCR = None
     try:
-        from rapidocr_onnxruntime import RapidOCR  # type: ignore[import-not-found]
+        from rapidocr import RapidOCR as _RapidOCR  # type: ignore[import-not-found]
+        RapidOCR = _RapidOCR
     except Exception:
-        return None
+        try:
+            from rapidocr_onnxruntime import RapidOCR as _RapidOCR  # type: ignore[import-not-found]
+            RapidOCR = _RapidOCR
+        except Exception:
+            return None
 
     try:
         engine = RapidOCR()
@@ -267,12 +465,8 @@ def _run_rapidocr_batch(
         for p in image_paths:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("Cancelled by user")
-            res, _ = engine(p)
-            if not res:
-                out[p] = ""
-                continue
-            lines = [str(item[1]).strip() for item in res if isinstance(item, (list, tuple)) and len(item) >= 2 and str(item[1]).strip()]
-            out[p] = " ".join(lines).strip()
+            raw = engine(p)
+            out[p] = _extract_rapidocr_text(raw)
         return out
     except InterruptedError:
         raise
@@ -284,20 +478,21 @@ def _run_local_ocr_batch(
     image_paths: list[str],
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, str]:
-    """Run local batched OCR: Windows WinRT primary, RapidOCR fallback, graceful empty no-op."""
+    """Run local batched OCR: RapidOCR (`rapidocr`/`rapidocr_onnxruntime`) primary when
+    available, native Windows WinRT `Windows.Media.Ocr` fallback, graceful empty no-op."""
     if not image_paths:
         return {}
     if cancel_event and cancel_event.is_set():
         raise InterruptedError("Cancelled by user")
 
+    rapid_res = _run_rapidocr_batch(image_paths, cancel_event=cancel_event)
+    if rapid_res is not None:
+        return rapid_res
+
     if sys.platform == "win32":
         win_res = _run_windows_winrt_ocr_batch(image_paths, cancel_event=cancel_event)
         if win_res is not None:
             return win_res
-
-    rapid_res = _run_rapidocr_batch(image_paths, cancel_event=cancel_event)
-    if rapid_res is not None:
-        return rapid_res
 
     return {p: "" for p in image_paths}
 
@@ -306,10 +501,14 @@ def _extract_frames_to_png(
     video_path: str,
     timestamps_ms: list[tuple[int, str]],
     out_dir: Path,
-    max_width: int = 1280,
+    max_width: Optional[int] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> dict[str, str]:
-    """Extract frames at requested timestamps to PNG files in out_dir. Returns {tag: png_path}."""
+    """Extract frames at requested timestamps to PNG files in out_dir. Returns {tag: png_path}.
+
+    Defaults to native resolution (`max_width=None`) so downstream HUD ROI crops
+    retain full sharpness.
+    """
     if not video_path or not timestamps_ms or not os.path.exists(video_path):
         return {}
 
@@ -331,16 +530,63 @@ def _extract_frames_to_png(
             ret, frame = cap.read()
             if not ret or frame is None:
                 continue
-            h, w = frame.shape[:2]
-            if w > max_width and w > 0:
-                scale = max_width / float(w)
-                frame = cv2.resize(frame, (max_width, max(1, int(round(h * scale)))))
+            if max_width is not None and max_width > 0:
+                h, w = frame.shape[:2]
+                if w > max_width:
+                    scale = max_width / float(w)
+                    frame = cv2.resize(frame, (max_width, max(1, int(round(h * scale)))))
             png_path = out_dir / f"{tag}.png"
             if cv2.imwrite(str(png_path), frame):
                 extracted[tag] = str(png_path)
     finally:
         cap.release()
     return extracted
+
+
+def _crop_frame_zones_to_pngs(
+    frame_png_path: str,
+    tag: str,
+    out_dir: Path,
+    roi_zones: dict[str, tuple[float, float, float, float]],
+) -> list[tuple[str, str]]:
+    """Crop a native-res frame PNG into preprocessed 4-zone normal+inverted PNGs.
+
+    Returns list of `(zone_name, crop_png_path)`. Returns `[]` if file cannot be read.
+    """
+    if not frame_png_path or not os.path.exists(frame_png_path):
+        return []
+    try:
+        import cv2
+    except Exception:
+        return []
+
+    frame = cv2.imread(frame_png_path, cv2.IMREAD_COLOR)
+    if frame is None or frame.size == 0:
+        return []
+
+    h, w = frame.shape[:2]
+    if h < 4 or w < 4:
+        return []
+
+    crops: list[tuple[str, str]] = []
+    for zone_name, (rx0, ry0, rx1, ry1) in roi_zones.items():
+        x0 = max(0, min(w - 1, int(round(rx0 * w))))
+        y0 = max(0, min(h - 1, int(round(ry0 * h))))
+        x1 = max(x0 + 1, min(w, int(round(rx1 * w))))
+        y1 = max(y0 + 1, min(h, int(round(ry1 * h))))
+        roi = frame[y0:y1, x0:x1]
+        if roi.size == 0:
+            continue
+
+        normal_bgr, inverted_bgr = preprocess_hud_roi(roi)
+        norm_path = out_dir / f"{tag}__{zone_name}__norm.png"
+        inv_path = out_dir / f"{tag}__{zone_name}__inv.png"
+        if cv2.imwrite(str(norm_path), normal_bgr):
+            crops.append((zone_name, str(norm_path)))
+        if cv2.imwrite(str(inv_path), inverted_bgr):
+            crops.append((zone_name, str(inv_path)))
+
+    return crops
 
 
 def _has_weak_speech(clip: dict) -> bool:
@@ -354,14 +600,39 @@ def _has_weak_speech(clip: dict) -> bool:
         return len(transcript.split()) < 3
 
 
+def _merge_ocr_into_rationale(clip: dict, flags: dict[str, Any]) -> None:
+    """Persist OCR text & flags inside clip['rationale'] JSON without clobbering existing fields."""
+    raw = clip.get("rationale")
+    payload: dict[str, Any] = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                payload = parsed
+        except Exception:
+            payload = {"summary": raw}
+    elif isinstance(raw, dict):
+        payload = dict(raw)
+
+    payload["ocr_text"] = flags.get("text", "")
+    payload["ocr_flags"] = flags
+    if "telemetry_events" not in payload and clip.get("telemetry_events"):
+        payload["telemetry_events"] = clip.get("telemetry_events")
+    if "visual_state" not in payload and clip.get("visual_state"):
+        payload["visual_state"] = clip.get("visual_state")
+    clip["rationale"] = json.dumps(payload)
+
+
 def extract_clip_hud_ocr(
     video_path: str,
     clips: list[dict],
     cancel_event: Optional[threading.Event] = None,
     max_clips: int = 12,
+    game_skill: Optional[dict] = None,
 ) -> list[dict]:
-    """Extract peak + start HUD frames for clustered clips, run batched local OCR,
-    classify banners/non-gameplay screens, and adjust clip signals/scores cleanly."""
+    """Extract peak + start native-resolution HUD frames for clustered clips,
+    crop 4 HUD zones with 2.5x INTER_CUBIC + dual CLAHE preprocessing, run batched
+    local OCR, classify banners/death-screens/non-gameplay, and adjust clip scores."""
     if not clips:
         return clips
     if cancel_event and cancel_event.is_set():
@@ -371,6 +642,7 @@ def extract_clip_hud_ocr(
     if limit == 0:
         return clips
 
+    roi_zones = resolve_hud_roi_zones(game_skill)
     tmp_dir = Path(tempfile.mkdtemp(prefix="gp_hud_ocr_"))
     try:
         frame_requests: list[tuple[int, str]] = []
@@ -402,26 +674,68 @@ def extract_clip_hud_ocr(
             tmp_dir,
             cancel_event=cancel_event,
         )
-        png_paths = list(tag_to_png.values())
-        ocr_by_path = _run_local_ocr_batch(png_paths, cancel_event=cancel_event) if png_paths else {}
+
+        # If real PNGs exist on disk, generate 4-zone preprocessed crops; otherwise
+        # fall back to direct PNG paths (preserves backwards-compatible unit test mocks).
+        clip_zone_paths: dict[int, list[tuple[str, str]]] = {}
+        all_ocr_paths: list[str] = []
+        used_zone_mode: dict[int, bool] = {}
 
         for idx in range(limit):
-            clip = clips[idx]
-            pieces: list[str] = []
-            seen_lower: set[str] = set()
+            zone_entries: list[tuple[str, str]] = []
             for tag in clip_frame_tags.get(idx, []):
                 png_path = tag_to_png.get(tag)
                 if not png_path:
                     continue
-                txt = str(ocr_by_path.get(png_path, "") or "").strip()
-                if txt and txt.lower() not in seen_lower:
-                    seen_lower.add(txt.lower())
-                    pieces.append(txt)
+                cropped = _crop_frame_zones_to_pngs(png_path, tag, tmp_dir, roi_zones)
+                if cropped:
+                    zone_entries.extend(cropped)
+            if zone_entries:
+                clip_zone_paths[idx] = zone_entries
+                used_zone_mode[idx] = True
+                all_ocr_paths.extend(p for _, p in zone_entries)
+            else:
+                used_zone_mode[idx] = False
+                for tag in clip_frame_tags.get(idx, []):
+                    png_path = tag_to_png.get(tag)
+                    if png_path:
+                        all_ocr_paths.append(png_path)
 
-            combined_text = " | ".join(pieces).strip()
-            flags = classify_hud_ocr_text(combined_text)
+        ocr_by_path = _run_local_ocr_batch(all_ocr_paths, cancel_event=cancel_event) if all_ocr_paths else {}
+
+        for idx in range(limit):
+            clip = clips[idx]
+            if used_zone_mode.get(idx):
+                zone_pieces: dict[str, list[str]] = {}
+                zone_seen: dict[str, set[str]] = {}
+                for z_name, z_png in clip_zone_paths.get(idx, []):
+                    txt = str(ocr_by_path.get(z_png, "") or "").strip()
+                    if not txt:
+                        continue
+                    seen = zone_seen.setdefault(z_name, set())
+                    low = txt.lower()
+                    if low not in seen:
+                        seen.add(low)
+                        zone_pieces.setdefault(z_name, []).append(txt)
+                zone_texts = {z: " ".join(parts).strip() for z, parts in zone_pieces.items()}
+                flags = classify_zone_ocr_texts(zone_texts)
+            else:
+                pieces: list[str] = []
+                seen_lower: set[str] = set()
+                for tag in clip_frame_tags.get(idx, []):
+                    png_path = tag_to_png.get(tag)
+                    if not png_path:
+                        continue
+                    txt = str(ocr_by_path.get(png_path, "") or "").strip()
+                    if txt and txt.lower() not in seen_lower:
+                        seen_lower.add(txt.lower())
+                        pieces.append(txt)
+                combined_text = " | ".join(pieces).strip()
+                flags = classify_hud_ocr_text(combined_text)
+
             clip["ocr_text"] = flags["text"]
             clip["ocr_flags"] = flags
+            _merge_ocr_into_rationale(clip, flags)
 
             has_telemetry = bool(clip.get("telemetry_events"))
             if flags["is_non_gameplay"] and not has_telemetry and _has_weak_speech(clip):
@@ -439,7 +753,7 @@ def extract_clip_hud_ocr(
                 except (TypeError, ValueError):
                     clip["composite_score"] = 30.0
                 clip["format_recommendation"] = "skip"
-            elif flags["is_highlight_banner"]:
+            elif flags["is_highlight_banner"] and not flags["is_death_screen"]:
                 sigs = clip.get("signals")
                 if isinstance(sigs, list):
                     if "ocr" not in sigs:

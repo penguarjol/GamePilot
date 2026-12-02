@@ -284,7 +284,7 @@ def main() -> None:
                 time.sleep(0.15)
             record(
                 "Sidebar / Game Studio & Game Diagnostics collapsible accordions",
-                studio_links_before == 5 and diag_links_before == 10 and studio_collapsed and diag_collapsed,
+                studio_links_before >= 5 and diag_links_before == 10 and studio_collapsed and diag_collapsed,
                 f"studio_links={studio_links_before}, diag_links={diag_links_before}, studio_toggled={studio_collapsed}, diag_toggled={diag_collapsed}",
             )
 
@@ -311,6 +311,45 @@ def main() -> None:
                 time.sleep(0.35)
                 body_txt = page.locator("main").inner_text()
                 record(f"Route /{label}", heading.lower() in body_txt.lower(), f"matched={heading.lower() in body_txt.lower()}")
+
+            # 2c. Route /studio (Studio Overview Noir Bento tiles)
+            studio_link = page.locator("nav a", has_text="Studio Overview")
+            if studio_link.count() > 0:
+                studio_link.first.click()
+            else:
+                page.evaluate("() => { window.history.pushState({}, '', '/studio'); window.dispatchEvent(new PopStateEvent('popstate')); }")
+            time.sleep(0.6)
+            has_studio_pending = page.locator("[data-testid='studio-overview-pending']").count() > 0
+            has_studio_cal = page.locator("[data-testid='studio-overview-calibration']").count() > 0
+            has_studio_voice = page.locator("[data-testid='studio-overview-voice']").count() > 0
+            record(
+                "Route /studio (Studio Overview Noir Bento tiles)",
+                has_studio_pending and has_studio_cal and has_studio_voice,
+                f"pending={has_studio_pending}, calibration={has_studio_cal}, voice={has_studio_voice}",
+            )
+
+            # 2d. Route /ai-brain (4-agent Skill Revision cycle + Human-in-the-Loop diff)
+            brain_link = page.locator("nav a", has_text="AI Brain")
+            if brain_link.count() > 0:
+                brain_link.first.click()
+            else:
+                page.evaluate("() => { window.history.pushState({}, '', '/ai-brain'); window.dispatchEvent(new PopStateEvent('popstate')); }")
+            time.sleep(0.6)
+            run_rev_btn = page.locator("[data-testid='run-agentic-revision-btn']")
+            has_rev_btn = run_rev_btn.count() > 0
+            proposal_ready = False
+            if has_rev_btn:
+                run_rev_btn.first.click()
+                for _ in range(180):
+                    if page.locator("[data-testid='approve-skill-proposal-btn']").count() > 0:
+                        proposal_ready = True
+                        break
+                    time.sleep(0.5)
+            record(
+                "Route /ai-brain (4-agent revision & Human-in-the-Loop proposal diff)",
+                has_rev_btn and proposal_ready,
+                f"run_btn={has_rev_btn}, approve_proposal_btn={proposal_ready}",
+            )
 
             # 3. Audit individual Game & System views + CPU <= 100% sanity!
             # 3a. League view: normalized CPU% <= 100% on every process
@@ -466,6 +505,28 @@ def main() -> None:
                 "Settings / Voice Enrollment card, Simple 2-Color toggle & Custom Glossary",
                 voice_card_ok and glossary_persisted,
                 f"card={voice_card.count() > 0}, simple_btn={simple_btn.count() > 0}, glossary_persisted={glossary_persisted}",
+            )
+
+            # Test optional Medal telemetry toggle in Settings
+            medal_toggle = page.locator("[data-testid='medal-telemetry-toggle']")
+            has_medal_toggle = medal_toggle.count() > 0
+            medal_toggled_cleanly = False
+            if has_medal_toggle:
+                medal_switch = medal_toggle.locator("[role='switch']").first
+                if medal_switch.count() == 0:
+                    medal_switch = medal_toggle.first
+                before_checked = medal_switch.get_attribute("aria-checked")
+                medal_switch.click()
+                time.sleep(0.35)
+                mid_checked = medal_switch.get_attribute("aria-checked")
+                medal_switch.click()
+                time.sleep(0.35)
+                after_checked = medal_switch.get_attribute("aria-checked")
+                medal_toggled_cleanly = (before_checked != mid_checked) and (after_checked == before_checked)
+            record(
+                "Settings / Optional Medal telemetry toggle",
+                has_medal_toggle and medal_toggled_cleanly,
+                f"present={has_medal_toggle}, toggled={medal_toggled_cleanly}",
             )
 
             # 5. Recursive Multi-Game Watch Folder Scan + Parallel Processing + Clip Pipeline!
@@ -779,6 +840,27 @@ def main() -> None:
                 fb_summary = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_feedback_summary', { gameId: 'league' })")
                 record("Review / Disagree + Submit Feedback feeds continuous loop", len((fb_summary or {}).get("rejected_examples") or []) >= 1, f"rejected={len((fb_summary or {}).get('rejected_examples') or [])}")
 
+                # 7b. Review Game Filter pills & intertwined Edit & Approve -> Editor Review Session Bar
+                has_game_filter = page.locator("[data-testid='review-game-filter']").count() > 0
+                edit_approve_btn = page.locator("[data-testid='review-edit-approve-btn']")
+                has_edit_approve = edit_approve_btn.count() > 0
+                has_editor_review_bar = False
+                has_render_approve_next = False
+                if has_edit_approve:
+                    edit_approve_btn.first.click()
+                    time.sleep(1.2)
+                    has_editor_review_bar = page.locator("[data-testid='editor-review-bar']").count() > 0
+                    has_render_approve_next = page.locator("[data-testid='editor-render-approve-next']").count() > 0
+                    back_rev_btn = page.get_by_role("button", name="Back to Review", exact=True)
+                    if back_rev_btn.count() > 0:
+                        back_rev_btn.first.click()
+                        time.sleep(0.8)
+                record(
+                    "Review <-> Editor / Game filter pills & Edit & Approve opens Review Session Bar",
+                    has_game_filter and has_edit_approve and has_editor_review_bar and has_render_approve_next,
+                    f"game_filter={has_game_filter}, edit_approve_btn={has_edit_approve}, review_bar={has_editor_review_bar}, render_approve_next={has_render_approve_next}",
+                )
+
                 # 8. Editor: Multi-track Mixer, Speed/Aspect, Semantic dots, GIPHY GIFs/Stickers, ScrapeBadger Trending, Voice Mod + Overlay Render + Export
                 page.get_by_role("button", name="Open in Editor", exact=True).click()
                 time.sleep(1.5)
@@ -1046,11 +1128,11 @@ def main() -> None:
                     page.evaluate("(pid) => window.__TAURI_INTERNALS__.invoke('delete_brand_preset', { id: pid })", preset_id)
 
                 # Verify Per-Game Auto-Generated Skill + Evolution (v1 -> v2) + Revert (v2 -> v1) + Calibration
-                gen_sk = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('generate_game_skill', { gameId: 'tft', gameName: 'Teamfight Tactics', force: true })") or {}
+                gen_sk = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('generate_game_skill', { gameId: 'e2e_skill_test', gameName: 'E2E Skill Test', force: true })") or {}
                 v1 = int(gen_sk.get("version") or 0)
-                ev_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('evolve_game_skill', { gameId: 'tft' })") or {}
+                ev_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('evolve_game_skill', { gameId: 'e2e_skill_test' })") or {}
                 v2 = int((ev_res.get("skill") or ev_res).get("version") or 0)
-                rev_sk = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('revert_game_skill', { gameId: 'tft' })") or {}
+                rev_sk = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('revert_game_skill', { gameId: 'e2e_skill_test' })") or {}
                 v_rev = int(rev_sk.get("version") or 0)
                 cal_res = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('get_game_calibration', { gameId: 'league' })") or {}
                 sw = cal_res.get("signal_weights") or {}
@@ -1059,14 +1141,14 @@ def main() -> None:
                     v1 == 1 and v2 == 2 and v_rev == 1 and "audio_scale" in sw,
                     f"v1={v1}, v2={v2}, reverted={v_rev}, league_audio_scale={sw.get('audio_scale')}",
                 )
-                # Clean up synthetic tft skill file so user's skills folder stays clean
+                # Clean up synthetic skill file so user's skills folder stays clean
                 try:
-                    tft_skill_p = Path(gen_sk.get("path") or "")
-                    if tft_skill_p.exists():
-                        tft_skill_p.unlink(missing_ok=True)
-                    hist_dir = tft_skill_p.parent / "history"
+                    test_skill_p = Path(gen_sk.get("path") or "")
+                    if test_skill_p.exists():
+                        test_skill_p.unlink(missing_ok=True)
+                    hist_dir = test_skill_p.parent / "history"
                     if hist_dir.exists():
-                        for hf in hist_dir.glob("tft_v*.md"):
+                        for hf in hist_dir.glob("e2e_skill_test_v*.md"):
                             hf.unlink(missing_ok=True)
                 except Exception:
                     pass

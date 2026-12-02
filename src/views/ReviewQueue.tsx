@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useSearchParams } from "react-router-dom";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -42,6 +42,11 @@ interface GameSkillVersionSummary {
   game_id: string;
   game_name: string;
   version: number;
+}
+
+interface PendingGameCount {
+  game_id: string;
+  count: number;
 }
 
 function scoreTone(score: number): string {
@@ -96,6 +101,11 @@ function formatGameLabel(gameId: string | null | undefined): string {
     poe: "Path of Exile",
     runescape: "RuneScape",
     cod: "Call of Duty",
+    pubg: "PUBG",
+    tft: "TFT",
+    "arc-raiders": "ARC Raiders",
+    "marvel-rivals": "Marvel Rivals",
+    generic: "General",
   };
   return labels[gameId.toLowerCase()] ?? gameId;
 }
@@ -122,6 +132,15 @@ function SignalBar({ label, value }: { label: string; value: number }) {
   );
 }
 
+interface MedalEventEntry {
+  event?: string;
+  label?: string;
+  type?: string;
+  name?: string;
+  timestamp_ms?: number;
+  time_s?: number;
+}
+
 interface RationaleData {
   what_happened: string;
   why_scored: string;
@@ -134,6 +153,9 @@ interface RationaleData {
   skill_name?: string;
   llm_prompt?: string;
   llm_raw_output?: string;
+  ocr_text?: string | string[] | null;
+  ocr_flags?: string[] | null;
+  medal_events?: Array<string | MedalEventEntry> | null;
 }
 
 function parseRationale(raw: string | null): RationaleData | null {
@@ -141,9 +163,43 @@ function parseRationale(raw: string | null): RationaleData | null {
   try { return JSON.parse(raw); } catch { return null; }
 }
 
+function extractOcrLines(rationale: RationaleData | null): string[] {
+  if (!rationale?.ocr_text) return [];
+  if (Array.isArray(rationale.ocr_text)) {
+    return rationale.ocr_text.map(s => String(s).trim()).filter(Boolean);
+  }
+  return String(rationale.ocr_text)
+    .split(/\r?\n/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function extractMedalEvents(rationale: RationaleData | null): string[] {
+  if (!Array.isArray(rationale?.medal_events)) return [];
+  return rationale.medal_events
+    .map(ev => {
+      if (typeof ev === "string") return ev.trim();
+      const label = ev.label || ev.event || ev.name || ev.type || "Bookmark";
+      const timeSec =
+        typeof ev.time_s === "number"
+          ? ev.time_s
+          : typeof ev.timestamp_ms === "number"
+          ? ev.timestamp_ms / 1000
+          : null;
+      return timeSec !== null ? `${label} (${timeSec.toFixed(1)}s)` : label;
+    })
+    .filter(Boolean);
+}
+
 export function ReviewQueue() {
   const navigate = useNavigate();
+  const [searchParams, setSearchParams] = useSearchParams();
   const videoRef = useRef<HTMLVideoElement>(null);
+  const [selectedGame, setSelectedGame] = useState<string | null>(() => {
+    const g = searchParams.get("game");
+    return g && g.trim() ? g.trim() : null;
+  });
+  const [pendingCounts, setPendingCounts] = useState<PendingGameCount[]>([]);
   const [clips, setClips] = useState<Clip[]>([]);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [mood, setMood] = useState<MoodKey>("viral");
@@ -177,17 +233,26 @@ export function ReviewQueue() {
     }
   }, []);
 
-  const loadPending = useCallback(async () => {
+  const loadPendingCounts = useCallback(async () => {
+    try {
+      const counts = await invoke<PendingGameCount[]>("get_pending_counts_by_game");
+      setPendingCounts(Array.isArray(counts) ? counts.filter(c => c.count > 0) : []);
+    } catch {
+      setPendingCounts([]);
+    }
+  }, []);
+
+  const loadPending = useCallback(async (gameFilter: string | null) => {
     try {
       const result = await invoke<Clip[]>("list_pending_review_clips", {
-        gameId: null,
+        gameId: gameFilter,
         limit: 200,
       });
       setClips(result);
     } catch {
       try {
         const fallback = await invoke<Clip[]>("list_clips", {
-          gameId: null,
+          gameId: gameFilter,
           status: null,
           limit: 200,
         });
@@ -198,7 +263,25 @@ export function ReviewQueue() {
     }
   }, []);
 
-  useEffect(() => { loadPending(); }, [loadPending]);
+  useEffect(() => {
+    loadPending(selectedGame);
+  }, [selectedGame, loadPending]);
+
+  useEffect(() => {
+    loadPendingCounts();
+  }, [loadPendingCounts]);
+
+  const handleSelectGame = useCallback((gameId: string | null) => {
+    setSelectedGame(gameId);
+    setCurrentIdx(0);
+    setInspectorOpen(false);
+    setFeedbackOpen(false);
+    if (gameId) {
+      setSearchParams({ game: gameId }, { replace: true });
+    } else {
+      setSearchParams({}, { replace: true });
+    }
+  }, [setSearchParams]);
 
   const clip = clips[currentIdx];
 
@@ -250,6 +333,7 @@ export function ReviewQueue() {
           "Clip approved"
         );
         loadCalibration(clip.game_id);
+        loadPendingCounts();
       } catch (e) {
         toast.error(`Feedback failed: ${e}`);
         return;
@@ -270,7 +354,7 @@ export function ReviewQueue() {
         return remaining;
       });
     }
-  }, [clip, feedbackOpen, feedbackText, loadCalibration]);
+  }, [clip, feedbackOpen, feedbackText, loadCalibration, loadPendingCounts]);
 
   useEffect(() => {
     const handleKey = (e: KeyboardEvent) => {
@@ -390,14 +474,53 @@ export function ReviewQueue() {
     }
   };
 
+  const totalPendingCount = pendingCounts.reduce((acc, g) => acc + g.count, 0) || clips.length;
+
+  const gameFilterBar = (
+    <div
+      data-testid="review-game-filter"
+      className="flex items-center gap-1.5 flex-wrap rounded-lg border border-border/70 bg-card/80 px-2.5 py-2"
+    >
+      <Button
+        type="button"
+        size="sm"
+        variant={selectedGame === null ? "default" : "outline"}
+        className="h-7 rounded-full px-3 text-xs"
+        onClick={() => handleSelectGame(null)}
+      >
+        All Games ({totalPendingCount})
+      </Button>
+      {pendingCounts.map(g => {
+        const isActive = selectedGame?.toLowerCase() === g.game_id.toLowerCase();
+        return (
+          <Button
+            key={g.game_id}
+            type="button"
+            size="sm"
+            variant={isActive ? "default" : "outline"}
+            className="h-7 rounded-full px-3 text-xs"
+            onClick={() => handleSelectGame(g.game_id)}
+          >
+            {formatGameLabel(g.game_id)} ({g.count})
+          </Button>
+        );
+      })}
+    </div>
+  );
+
   if (clips.length === 0) {
     return (
-      <div className="space-y-6">
+      <div className="space-y-4">
         <h2 className="text-2xl font-bold tracking-tight">Review</h2>
+        {(pendingCounts.length > 0 || selectedGame !== null) && gameFilterBar}
         <Card className={BENTO_CARD}>
           <CardContent className="py-16 text-center">
-            <p className="text-muted-foreground text-lg">Nothing to review. Go play.</p>
-            <p className="text-muted-foreground text-sm mt-2">Clips appear here after a session is processed.</p>
+            <p className="text-muted-foreground text-lg">
+              {selectedGame ? `No pending clips for ${formatGameLabel(selectedGame)}.` : "Nothing to review. Go play."}
+            </p>
+            <p className="text-muted-foreground text-sm mt-2">
+              {selectedGame ? "Select another game filter above or view All Games." : "Clips appear here after a session is processed."}
+            </p>
           </CardContent>
         </Card>
       </div>
@@ -406,8 +529,9 @@ export function ReviewQueue() {
 
   if (!clip) {
     return (
-      <div className="space-y-6">
+      <div className="space-y-4">
         <h2 className="text-2xl font-bold tracking-tight">Review</h2>
+        {(pendingCounts.length > 0 || selectedGame !== null) && gameFilterBar}
         <Card className={BENTO_CARD}>
           <CardContent className="py-16 text-center">
             <p className="text-lg">All clips reviewed.</p>
@@ -419,6 +543,13 @@ export function ReviewQueue() {
   }
 
   const rationale = parseRationale(clip.rationale);
+  const ocrLines = extractOcrLines(rationale);
+  const ocrFlags = Array.isArray(rationale?.ocr_flags) ? rationale.ocr_flags.filter(Boolean) : [];
+  const medalEvents = extractMedalEvents(rationale);
+  const hasOcrData = ocrLines.length > 0 || ocrFlags.length > 0;
+  const hasInspectorData = Boolean(
+    rationale?.llm_prompt || rationale?.llm_raw_output || hasOcrData || medalEvents.length > 0
+  );
   const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
   const moodScore = Math.round(parsedMoods?.[mood] ?? clip.composite_score ?? 0);
   const activePath = viewMode === "ai" && clip.edited_clip_path
@@ -438,7 +569,9 @@ export function ReviewQueue() {
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Review</h2>
-          <p className="text-muted-foreground text-sm">{currentIdx + 1} of {clips.length} waiting</p>
+          <p className="text-muted-foreground text-sm">
+            {currentIdx + 1} of {clips.length} waiting{selectedGame ? ` · ${formatGameLabel(selectedGame)}` : ""}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <span className="text-xs text-muted-foreground">Mood:</span>
@@ -451,6 +584,8 @@ export function ReviewQueue() {
           </Tabs>
         </div>
       </div>
+
+      {gameFilterBar}
 
       <div className="grid grid-cols-[1fr_340px] gap-4">
         <div className="space-y-4">
@@ -525,9 +660,21 @@ export function ReviewQueue() {
                 </div>
               )}
 
-              <div className="flex gap-2 justify-center">
+              <div className="flex gap-2 justify-center flex-wrap">
                 <Button variant="outline" onClick={() => handleAction("reject")}>Reject (J)</Button>
                 <Button onClick={() => handleAction("approve")}>Approve (L)</Button>
+                <Button
+                  data-testid="review-edit-approve-btn"
+                  variant="default"
+                  className="bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold"
+                  onClick={() =>
+                    navigate(
+                      `/editor?clipId=${clip.id}&fromReview=1${selectedGame ? `&reviewGame=${encodeURIComponent(selectedGame)}` : ""}`
+                    )
+                  }
+                >
+                  Edit &amp; Approve
+                </Button>
                 <Button variant="secondary" onClick={() => handleAction("skip")}>Skip (K)</Button>
                 <Button variant="ghost" onClick={() => handleAction("favorite")}>Favorite (F)</Button>
               </div>
@@ -540,6 +687,24 @@ export function ReviewQueue() {
             <div className="flex items-center gap-2 flex-wrap">
               <Badge variant="outline">{formatGameLabel(clip.game_id)}</Badge>
               {recBadge && <Badge variant={recBadge.variant} className="text-[11px]">{recBadge.label}</Badge>}
+              {medalEvents.length > 0 && (
+                <Badge
+                  data-testid="review-medal-badge"
+                  variant="secondary"
+                  className="text-[11px] border-amber-500/40 bg-amber-500/10 text-amber-300"
+                >
+                  Medal: {medalEvents.length} {medalEvents.length === 1 ? "event" : "events"}
+                </Badge>
+              )}
+              {hasOcrData && (
+                <Badge
+                  data-testid="review-ocr-badge"
+                  variant="secondary"
+                  className="text-[11px] border-cyan-500/40 bg-cyan-500/10 text-cyan-300"
+                >
+                  HUD OCR
+                </Badge>
+              )}
             </div>
             <div className="font-medium text-sm">{clip.title ?? "Untitled Clip"}</div>
             {clip.transcript && (
@@ -614,7 +779,7 @@ export function ReviewQueue() {
                   >
                     {clipFbState === "agreed" ? "Agreed" : "Agree"}
                   </Button>
-                  {(rationale.llm_prompt || rationale.llm_raw_output) && (
+                  {hasInspectorData && (
                     <Button
                       variant="outline"
                       size="sm"
@@ -625,12 +790,43 @@ export function ReviewQueue() {
                     </Button>
                   )}
                 </div>
-                {inspectorOpen && (rationale.llm_prompt || rationale.llm_raw_output) && (
+                {inspectorOpen && hasInspectorData && (
                   <div className="space-y-2 pt-2 border-t border-border/60">
                     <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                       <span>Model: <strong className="text-foreground">{rationale.llm_model ?? "qwen3:8b"}</strong></span>
                       <span>Skill: <strong className="text-foreground">{rationale.skill_name ?? "Default Gaming"}</strong></span>
                     </div>
+                    {hasOcrData && (
+                      <div data-testid="review-inspector-ocr">
+                        <p className="text-[11px] font-medium mb-1">On-Screen HUD OCR Text</p>
+                        {ocrFlags.length > 0 && (
+                          <div className="flex flex-wrap gap-1 mb-1">
+                            {ocrFlags.map((flag, i) => (
+                              <Badge key={`${flag}-${i}`} variant="outline" className="text-[10px] border-cyan-500/40 text-cyan-300">
+                                {flag}
+                              </Badge>
+                            ))}
+                          </div>
+                        )}
+                        {ocrLines.length > 0 && (
+                          <pre className="text-[10px] font-mono bg-muted rounded p-2 max-h-28 overflow-auto whitespace-pre-wrap break-words">
+                            {ocrLines.join("\n")}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                    {medalEvents.length > 0 && (
+                      <div data-testid="review-inspector-medal">
+                        <p className="text-[11px] font-medium mb-1">Medal Bookmarks</p>
+                        <div className="flex flex-wrap gap-1">
+                          {medalEvents.map((ev, i) => (
+                            <Badge key={`${ev}-${i}`} variant="secondary" className="text-[10px] border-amber-500/40 bg-amber-500/10 text-amber-300">
+                              {ev}
+                            </Badge>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     {rationale.llm_prompt && (
                       <div>
                         <p className="text-[11px] font-medium mb-1">Prompt Sent to LLM</p>
@@ -765,6 +961,18 @@ export function ReviewQueue() {
             >
               <CardTitle className="text-xs">Game Skill &amp; Calibration</CardTitle>
               <div className="flex items-center gap-1.5">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="text-[11px] h-5 px-1.5 text-primary hover:text-primary"
+                  onClick={e => {
+                    e.stopPropagation();
+                    navigate("/ai-brain");
+                  }}
+                >
+                  AI Brain →
+                </Button>
                 <Badge variant="secondary" className="text-[10px]">
                   {formatGameLabel(clip.game_id || "generic")}{skillVersion != null ? ` v${skillVersion}` : ""}
                 </Badge>

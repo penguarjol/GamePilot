@@ -13,11 +13,13 @@ interface NavItem {
 }
 
 const STUDIO_NAV_ITEMS: readonly NavItem[] = [
+  { to: "/studio", icon: "\u25C9", label: "Studio Overview" },
   { to: "/clips", icon: "\u2702", label: "Clips" },
   { to: "/review", icon: "\u25B7", label: "Review" },
   { to: "/processing", icon: "\u25B6", label: "Processing" },
   { to: "/editor", icon: "\u270E", label: "Editor" },
   { to: "/distribution", icon: "\u2709", label: "Posting" },
+  { to: "/ai-brain", icon: "\u2727", label: "AI Brain" },
 ];
 
 const DIAGNOSTICS_NAV_ITEMS: readonly NavItem[] = [

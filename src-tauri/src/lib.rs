@@ -2720,6 +2720,22 @@ fn list_pending_review_clips(
 }
 
 #[tauri::command]
+fn get_pending_counts_by_game(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<clipper::clips::GamePendingCount>, String> {
+    clipper::clips::get_pending_counts_by_game(&state.db)
+}
+
+#[tauri::command]
+fn save_clip_edited_path(
+    clip_id: String,
+    edited_clip_path: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    clipper::clips::update_clip_edited_path(&state.db, &clip_id, &edited_clip_path)
+}
+
+#[tauri::command]
 fn get_clip(
     clip_id: String,
     state: tauri::State<'_, AppState>,
@@ -2789,6 +2805,260 @@ fn get_feedback_summary(
         game_id.as_deref(),
         20,
     ))
+}
+
+#[tauri::command]
+fn get_ai_feedback_dashboard(
+    game_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let cleaned_game = game_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let conn = state.db.conn()?;
+
+    type DashRow = (
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<i64>,
+        Option<String>,
+        String,
+    );
+
+    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<DashRow> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+        ))
+    };
+
+    let rows: Vec<DashRow> = if let Some(gid) = cleaned_game {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.clip_id, c.title, c.game_id, f.action, f.rationale_agreed, f.written_reason, COALESCE(f.feedback_at, '') \
+                 FROM clip_feedback f \
+                 LEFT JOIN clips c ON c.id = f.clip_id \
+                 WHERE LOWER(c.game_id) = LOWER(?1) \
+                 ORDER BY f.feedback_at ASC, f.rowid ASC",
+            )
+            .map_err(|e| format!("DB error: {}", e))?;
+        let collected = stmt
+            .query_map(rusqlite::params![gid], map_row)
+            .map_err(|e| format!("Query error: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+        collected
+    } else {
+        let mut stmt = conn
+            .prepare(
+                "SELECT f.clip_id, c.title, c.game_id, f.action, f.rationale_agreed, f.written_reason, COALESCE(f.feedback_at, '') \
+                 FROM clip_feedback f \
+                 LEFT JOIN clips c ON c.id = f.clip_id \
+                 ORDER BY f.feedback_at ASC, f.rowid ASC",
+            )
+            .map_err(|e| format!("DB error: {}", e))?;
+        let collected = stmt
+            .query_map([], map_row)
+            .map_err(|e| format!("Query error: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+        collected
+    };
+
+    let mut total_feedback: i64 = 0;
+    let mut approved_count: i64 = 0;
+    let mut rejected_count: i64 = 0;
+    let mut agreed_count: i64 = 0;
+    let mut disagreed_count: i64 = 0;
+
+    // Pre-classify each chronological item: (is_approved, is_rejected, agreed_opt)
+    let mut flags: Vec<(bool, bool, Option<bool>)> = Vec::with_capacity(rows.len());
+    for (_, _, _, action, agreed_raw, _, _) in &rows {
+        let agreed_opt = agreed_raw.map(|v| v != 0);
+        if agreed_opt == Some(true) {
+            agreed_count += 1;
+        } else if agreed_opt == Some(false) {
+            disagreed_count += 1;
+        }
+        let is_rejected = action == "reject" || agreed_opt == Some(false);
+        let is_approved =
+            !is_rejected && (action == "approve" || action == "favorite" || agreed_opt == Some(true));
+        total_feedback += 1;
+        if is_approved {
+            approved_count += 1;
+        } else if is_rejected {
+            rejected_count += 1;
+        }
+        flags.push((is_approved, is_rejected, agreed_opt));
+    }
+
+    let pct = |num: i64, den: i64| -> f64 {
+        if den <= 0 {
+            0.0
+        } else {
+            ((num as f64 / den as f64) * 1000.0).round() / 10.0
+        }
+    };
+
+    let approval_rate = pct(approved_count, total_feedback);
+    let agreement_rate = pct(agreed_count, agreed_count + disagreed_count);
+
+    // Build chronological rolling-window trend_points (up to 16 points)
+    let mut trend_points: Vec<serde_json::Value> = Vec::new();
+    let n = flags.len();
+    if n > 0 {
+        let point_count = n.min(16);
+        let window_size = (n / 4).clamp(3, 10);
+        for p in 0..point_count {
+            let end_idx = if point_count == 1 {
+                n - 1
+            } else {
+                (p * (n - 1)) / (point_count - 1)
+            };
+            let start_idx = end_idx.saturating_sub(window_size - 1);
+            let slice = &flags[start_idx..=end_idx];
+            let mut w_app = 0i64;
+            let mut w_tot = 0i64;
+            let mut w_agr = 0i64;
+            let mut w_agr_tot = 0i64;
+            for &(is_app, _, agr) in slice {
+                w_tot += 1;
+                if is_app {
+                    w_app += 1;
+                }
+                if let Some(a) = agr {
+                    w_agr_tot += 1;
+                    if a {
+                        w_agr += 1;
+                    }
+                }
+            }
+            trend_points.push(serde_json::json!({
+                "index": p + 1,
+                "label": format!("#{}", end_idx + 1),
+                "approval_rate": pct(w_app, w_tot),
+                "agreement_rate": pct(w_agr, w_agr_tot),
+            }));
+        }
+    }
+
+    // Recent critiques (last 15 rows, newest first)
+    let recent_critiques: Vec<serde_json::Value> = rows
+        .iter()
+        .rev()
+        .take(15)
+        .map(
+            |(clip_id, title, gid, action, agreed_raw, written_reason, feedback_at)| {
+                serde_json::json!({
+                    "clip_id": clip_id,
+                    "title": title,
+                    "game_id": gid,
+                    "action": action,
+                    "rationale_agreed": agreed_raw.map(|v| v != 0),
+                    "written_reason": written_reason,
+                    "feedback_at": feedback_at,
+                })
+            },
+        )
+        .collect();
+
+    // Per-signal breakdown (approved_count, rejected_count, approval_rate)
+    let mut sig_map: HashMap<String, (i64, i64)> = HashMap::new();
+    let sig_rows: Vec<(String, String, Option<i64>)> = if let Some(gid) = cleaned_game {
+        conn.prepare(
+            "SELECT s.signal_type, f.action, f.rationale_agreed \
+             FROM clip_signals s \
+             JOIN clips c ON c.id = s.clip_id \
+             JOIN clip_feedback f ON f.clip_id = c.id \
+             WHERE LOWER(c.game_id) = LOWER(?1)",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map(rusqlite::params![gid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default()
+    } else {
+        conn.prepare(
+            "SELECT s.signal_type, f.action, f.rationale_agreed \
+             FROM clip_signals s \
+             JOIN clips c ON c.id = s.clip_id \
+             JOIN clip_feedback f ON f.clip_id = c.id",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .ok()
+                .map(|it| it.filter_map(|r| r.ok()).collect())
+        })
+        .unwrap_or_default()
+    };
+
+    for (sig_type, action, agreed_raw) in sig_rows {
+        let is_rejected = action == "reject" || agreed_raw == Some(0);
+        let is_approved = !is_rejected
+            && (action == "approve" || action == "favorite" || agreed_raw == Some(1));
+        if !is_approved && !is_rejected {
+            continue;
+        }
+        let entry = sig_map.entry(sig_type).or_insert((0, 0));
+        if is_approved {
+            entry.0 += 1;
+        } else {
+            entry.1 += 1;
+        }
+    }
+
+    let mut signal_breakdown_vec: Vec<(String, i64, i64)> = sig_map
+        .into_iter()
+        .map(|(k, (app, rej))| (k, app, rej))
+        .collect();
+    signal_breakdown_vec.sort_by(|a, b| (b.1 + b.2).cmp(&(a.1 + a.2)).then_with(|| a.0.cmp(&b.0)));
+
+    let signal_breakdown: Vec<serde_json::Value> = signal_breakdown_vec
+        .into_iter()
+        .map(|(signal_type, app, rej)| {
+            serde_json::json!({
+                "signal_type": signal_type,
+                "approved_count": app,
+                "rejected_count": rej,
+                "approval_rate": pct(app, app + rej),
+            })
+        })
+        .collect();
+
+    drop(conn);
+
+    let summary = clipper::teaching::get_feedback_summary(&state.db, cleaned_game, 40);
+    let signal_weights = summary
+        .get("signal_weights")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+
+    Ok(serde_json::json!({
+        "game_id": cleaned_game,
+        "total_feedback": total_feedback,
+        "approved_count": approved_count,
+        "rejected_count": rejected_count,
+        "agreed_count": agreed_count,
+        "disagreed_count": disagreed_count,
+        "approval_rate": approval_rate,
+        "agreement_rate": agreement_rate,
+        "trend_points": trend_points,
+        "recent_critiques": recent_critiques,
+        "signal_weights": signal_weights,
+        "signal_breakdown": signal_breakdown,
+    }))
 }
 
 #[tauri::command]
@@ -3016,12 +3286,32 @@ async fn execute_video_processing(
     let est_duration_ms = tokio::task::spawn_blocking(move || probe_video_duration_ms(&vp_for_probe))
         .await
         .unwrap_or(600_000);
-    let telemetry_events = clipper::telemetry::match_events_for_video(
+    let mut telemetry_events = clipper::telemetry::match_events_for_video(
         &state.db,
         resolved_game_id.as_deref(),
         &video_path,
         est_duration_ms,
     );
+
+    // Optional Medal bookmarks & APM spikes (zero overhead when Medal is absent or disabled)
+    if read_bool_pref(&state.db, "medal_telemetry_enabled", true) {
+        let vp_medal = video_path.clone();
+        let medal_events = tokio::task::spawn_blocking(move || {
+            clipper::telemetry::read_medal_events_for_video(&vp_medal, None)
+        })
+        .await
+        .unwrap_or_default();
+        for ev in medal_events {
+            telemetry_events.push(serde_json::json!({
+                "timestamp_ms": ev.timestamp_ms,
+                "event_type": ev.event_type,
+                "label": ev.label,
+                "importance": ev.confidence,
+                "confidence": ev.confidence,
+                "source": ev.source,
+            }));
+        }
+    }
 
     let viral_benchmark = resolved_game_id.as_deref().map(|gid| {
         clipper::viral::load_cached_viral_benchmark(&state.db, gid)
@@ -4955,6 +5245,181 @@ async fn evolve_game_skill(
 }
 
 #[tauri::command]
+async fn run_agentic_skill_revision(
+    game_id: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let safe_id = clipper::skills::sanitize_game_id(&game_id);
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    let current_md = clipper::skills::load_game_skill(&app_data_dir, &safe_id)
+        .map(|s| s.content)
+        .unwrap_or_else(|| default_game_skill_template(&safe_id));
+
+    let feedback_summary = clipper::teaching::get_feedback_summary(&state.db, Some(&safe_id), 25);
+
+    // Load last 15 human-graded clips for this game (with signals & motion context)
+    let graded_clips: Vec<serde_json::Value> = {
+        let conn = state.db.conn()?;
+        type GradedRow = (
+            String,
+            Option<String>,
+            Option<f64>,
+            Option<String>,
+            String,
+            Option<i64>,
+            Option<String>,
+        );
+        let mut stmt = conn
+            .prepare(
+                "SELECT c.id, c.title, c.composite_score, c.transcript, f.action, f.rationale_agreed, f.written_reason \
+                 FROM clip_feedback f \
+                 JOIN clips c ON c.id = f.clip_id \
+                 WHERE LOWER(c.game_id) = LOWER(?1) \
+                 ORDER BY f.feedback_at DESC, f.rowid DESC \
+                 LIMIT 15",
+            )
+            .map_err(|e| format!("DB error: {}", e))?;
+
+        let rows: Vec<GradedRow> = stmt
+            .query_map(rusqlite::params![&safe_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .map_err(|e| format!("Query error: {}", e))?
+            .filter_map(|r| r.ok())
+            .collect();
+        drop(stmt);
+
+        let mut sig_stmt = conn
+            .prepare(
+                "SELECT signal_type, signal_value FROM clip_signals WHERE clip_id = ?1 ORDER BY signal_value DESC LIMIT 12",
+            )
+            .ok();
+
+        rows.into_iter()
+            .map(
+                |(id, title, composite_score, transcript, action, agreed_raw, written_reason)| {
+                    let mut signals_json: Vec<serde_json::Value> = Vec::new();
+                    let mut motion_score: Option<f64> = None;
+                    if let Some(ref mut s_stmt) = sig_stmt {
+                        if let Ok(s_rows) = s_stmt.query_map(rusqlite::params![&id], |sr| {
+                            Ok((sr.get::<_, String>(0)?, sr.get::<_, f64>(1)?))
+                        }) {
+                            for (stype, sval) in s_rows.flatten() {
+                                if motion_score.is_none() && stype.to_lowercase().contains("motion") {
+                                    motion_score = Some(sval);
+                                }
+                                signals_json.push(serde_json::json!({
+                                    "signal_type": stype,
+                                    "signal_value": sval,
+                                }));
+                            }
+                        }
+                    }
+                    serde_json::json!({
+                        "id": id,
+                        "title": title,
+                        "composite_score": composite_score,
+                        "motion_score": motion_score,
+                        "signals": signals_json,
+                        "transcript": transcript,
+                        "action": action,
+                        "rationale_agreed": agreed_raw.map(|v| v != 0),
+                        "written_reason": written_reason,
+                    })
+                },
+            )
+            .collect()
+    };
+
+    let ollama_url = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+    let ollama_model = {
+        let m = read_string_pref(&state.db, "ollama_model", "qwen3:8b");
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            "qwen3:8b".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let sidecar = SIDECAR_STATE
+        .get()
+        .ok_or_else(|| "Sidecar is not running; cannot run agentic skill revision.".to_string())?;
+
+    let body = serde_json::json!({
+        "game_id": &safe_id,
+        "current_markdown": &current_md,
+        "feedback_summary": &feedback_summary,
+        "graded_clips": &graded_clips,
+        "ollama_url": &ollama_url,
+        "ollama_model": &ollama_model,
+    });
+
+    clipper::sidecar::sidecar_request(sidecar, "POST", "/skills/agentic-revise", Some(body)).await
+}
+
+#[tauri::command]
+fn apply_agentic_skill_proposal(
+    game_id: String,
+    proposed_markdown: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let trimmed = proposed_markdown.trim();
+    if trimmed.is_empty() {
+        return Err("Proposed skill markdown cannot be empty.".to_string());
+    }
+    let safe_id = clipper::skills::sanitize_game_id(&game_id);
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    let existing_ver = clipper::skills::load_game_skill(&app_data_dir, &safe_id)
+        .map(|s| s.version)
+        .unwrap_or(0);
+    let proposed_ver = clipper::skills::extract_game_skill_version(trimmed);
+    let final_md = if existing_ver > 0 && proposed_ver <= existing_ver {
+        let next_ver = existing_ver + 1;
+        let needle = format!("version: {}", proposed_ver);
+        if trimmed.contains(&needle) {
+            trimmed.replacen(&needle, &format!("version: {}", next_ver), 1)
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        trimmed.to_string()
+    };
+
+    let mut saved = clipper::skills::save_game_skill(&app_data_dir, &safe_id, &final_md)?;
+    saved.feedback_since_evolution = 0;
+
+    Ok(serde_json::json!({
+        "skill": &saved,
+        "game_id": &saved.game_id,
+        "game_name": &saved.game_name,
+        "version": saved.version,
+        "content": &saved.content,
+        "path": &saved.path,
+        "history_count": saved.history_count,
+        "updated_at": &saved.updated_at,
+    }))
+}
+
+#[tauri::command]
 fn revert_game_skill(
     game_id: String,
     state: tauri::State<'_, AppState>,
@@ -5050,7 +5515,36 @@ fn get_telemetry_status(state: tauri::State<'_, AppState>) -> Result<serde_json:
         .path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."));
-    Ok(clipper::telemetry::get_telemetry_status(&state.db, &app_data_dir))
+    let mut status = clipper::telemetry::get_telemetry_status(&state.db, &app_data_dir);
+    let medal_enabled = read_bool_pref(&state.db, "medal_telemetry_enabled", true);
+    let (medal_installed, medal_clips_indexed) = clipper::telemetry::get_medal_status(None);
+
+    if let Some(obj) = status.as_object_mut() {
+        obj.insert("medal_installed".to_string(), serde_json::json!(medal_installed));
+        obj.insert("medal_enabled".to_string(), serde_json::json!(medal_enabled));
+        obj.insert(
+            "medal_clips_indexed".to_string(),
+            serde_json::json!(medal_clips_indexed),
+        );
+        if medal_installed && medal_enabled {
+            if let Some(arr) = obj.get_mut("active_collectors").and_then(|v| v.as_array_mut()) {
+                arr.push(serde_json::json!("Medal Bookmarks (Optional)"));
+            }
+        }
+        if let Some(collectors) = obj.get_mut("collectors").and_then(|v| v.as_object_mut()) {
+            collectors.insert(
+                "medal".to_string(),
+                serde_json::json!({
+                    "installed": medal_installed,
+                    "enabled": medal_enabled,
+                    "clips_indexed": medal_clips_indexed,
+                    "optional": true,
+                    "safe_with": "Read-only Medal clips.json bookmarks & APM"
+                }),
+            );
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -6184,10 +6678,13 @@ pub fn run() {
             list_clips,
             get_clip_status_counts,
             list_pending_review_clips,
+            get_pending_counts_by_game,
+            save_clip_edited_path,
             get_clip,
             update_clip_status,
             submit_clip_feedback,
             get_feedback_summary,
+            get_ai_feedback_dashboard,
             get_mood_profiles,
             get_sidecar_status,
             get_log_path,
@@ -6205,6 +6702,8 @@ pub fn run() {
             generate_game_skill,
             save_game_skill,
             evolve_game_skill,
+            run_agentic_skill_revision,
+            apply_agentic_skill_proposal,
             revert_game_skill,
             get_game_calibration,
             sync_game_viral_benchmarks,

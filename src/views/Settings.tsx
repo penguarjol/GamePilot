@@ -102,6 +102,16 @@ interface TelemetryStatus {
   recent_events_count: number;
   league_live: boolean;
   cs2_gsi_installed: boolean;
+  medal_detected?: boolean;
+  medal_clips_indexed?: number;
+  medal_telemetry_enabled?: boolean;
+  collectors?: {
+    medal?: {
+      detected?: boolean;
+      clips_indexed?: number;
+      enabled?: boolean;
+    };
+  };
 }
 
 interface BrandPreset {
@@ -190,6 +200,7 @@ export function Settings() {
   const [presetDiscordFit, setPresetDiscordFit] = useState<boolean>(false);
   const [savingPreset, setSavingPreset] = useState<boolean>(false);
   const [telemetryStatus, setTelemetryStatus] = useState<TelemetryStatus | null>(null);
+  const [medalTelemetryEnabled, setMedalTelemetryEnabled] = useState<boolean>(true);
   const [generatingCs2Gsi, setGeneratingCs2Gsi] = useState<boolean>(false);
   const [postizUrl, setPostizUrl] = useState("https://api.postiz.com");
   const [postizApiKey, setPostizApiKey] = useState("");
@@ -305,10 +316,39 @@ export function Settings() {
 
   const loadTelemetryStatus = useCallback(async () => {
     try {
-      const st = await invoke<TelemetryStatus>("get_telemetry_status");
-      setTelemetryStatus(st);
+      const [st, medalPref] = await Promise.all([
+        invoke<TelemetryStatus>("get_telemetry_status").catch(() => null),
+        invoke<string | null>("get_preference", { key: "medal_telemetry_enabled" }).catch(() => null),
+      ]);
+      if (st) {
+        setTelemetryStatus(st);
+      }
+      if (medalPref !== null) {
+        setMedalTelemetryEnabled(medalPref !== "false");
+      } else if (typeof st?.medal_telemetry_enabled === "boolean") {
+        setMedalTelemetryEnabled(st.medal_telemetry_enabled);
+      }
     } catch { /* ignore */ }
   }, []);
+
+  const handleToggleMedalTelemetry = async (checked: boolean) => {
+    setMedalTelemetryEnabled(checked);
+    try {
+      await invoke("set_preference", {
+        key: "medal_telemetry_enabled",
+        value: checked ? "true" : "false",
+      });
+      toast.success(
+        checked
+          ? "Medal Bookmarks & APM telemetry enabled"
+          : "Medal Bookmarks & APM telemetry disabled"
+      );
+      await loadTelemetryStatus();
+    } catch (err) {
+      setMedalTelemetryEnabled(!checked);
+      toast.error(`Failed to save Medal telemetry setting: ${err}`);
+    }
+  };
 
   const initClipperConfig = useCallback(async () => {
     try {
@@ -1965,6 +2005,49 @@ export function Settings() {
               Active collectors: <span className="text-foreground">{telemetryStatus.active_collectors.join(", ")}</span>
             </p>
           )}
+          <Separator />
+          {(() => {
+            const medalDetected = Boolean(
+              telemetryStatus?.medal_detected ?? telemetryStatus?.collectors?.medal?.detected
+            );
+            const medalClipsIndexed =
+              telemetryStatus?.medal_clips_indexed ??
+              telemetryStatus?.collectors?.medal?.clips_indexed ??
+              0;
+            return (
+              <div
+                data-testid="medal-telemetry-toggle"
+                className="flex items-center justify-between gap-4 rounded-lg border border-border/70 bg-muted/30 px-3 py-2.5"
+              >
+                <div className="space-y-0.5">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`w-2 h-2 rounded-full ${
+                        medalDetected ? "bg-green-500" : "bg-muted-foreground/50"
+                      }`}
+                    />
+                    <p className="text-sm font-medium">Medal Bookmarks &amp; APM (Optional)</p>
+                    <Badge
+                      variant={medalDetected ? "default" : "secondary"}
+                      className="text-[10px]"
+                    >
+                      {medalDetected
+                        ? `Detected (${medalClipsIndexed} clips indexed)`
+                        : "Not installed — OBS/Twitch users unaffected"}
+                    </Badge>
+                  </div>
+                  <p className="text-xs text-muted-foreground">
+                    Reads Medal&apos;s local bookmark &amp; APM store when present to boost highlight anchoring.
+                  </p>
+                </div>
+                <Switch
+                  checked={medalTelemetryEnabled}
+                  onCheckedChange={handleToggleMedalTelemetry}
+                  aria-label="Medal Bookmarks & APM (Optional)"
+                />
+              </div>
+            );
+          })()}
         </CardContent>
       </Card>
 

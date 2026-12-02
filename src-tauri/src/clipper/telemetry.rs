@@ -21,6 +21,15 @@ pub struct GameTelemetryEvent {
     pub source: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GameEvent {
+    pub timestamp_ms: i64,
+    pub event_type: String,
+    pub label: String,
+    pub confidence: f64,
+    pub source: String,
+}
+
 pub fn store_game_event(
     db: &Database,
     event: &GameTelemetryEvent,
@@ -589,6 +598,239 @@ pub fn match_events_for_video(
     match_events_in_window(db, game_id, video_start_ms, safe_dur)
 }
 
+/// Optional read-only Medal store directory (`%APPDATA%\Medal\store`).
+pub fn default_medal_store_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("Medal").join("store"))
+}
+
+fn normalize_medal_path(path: &str) -> String {
+    path.trim()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_lowercase()
+}
+
+fn medal_file_name(path: &str) -> Option<String> {
+    let norm = normalize_medal_path(path);
+    norm.rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Optional read-only parser for Medal's `clips.json`.
+/// Matches a clip entry by normalized case-insensitive `FilePath` or exact filename,
+/// extracts bookmarks (`time >= 0.0`), and extracts up to 3 `actionsPerMinute` burst spikes
+/// (> 2x median non-zero APM) at seconds that do not already have a bookmark.
+pub fn parse_medal_clips_json(json_text: &str, video_path: &str) -> Vec<GameEvent> {
+    let cleaned = json_text
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches('\0')
+        .trim();
+    if cleaned.is_empty() || video_path.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) else {
+        return Vec::new();
+    };
+    let Some(root_obj) = val.as_object() else {
+        return Vec::new();
+    };
+
+    let target_norm = normalize_medal_path(video_path);
+    let target_name = medal_file_name(video_path);
+
+    let mut exact_match: Option<&serde_json::Value> = None;
+    let mut name_match: Option<&serde_json::Value> = None;
+
+    for (_uuid, entry) in root_obj {
+        let Some(fp) = entry
+            .get("FilePath")
+            .or_else(|| entry.get("filePath"))
+            .and_then(|v| v.as_str())
+        else {
+            continue;
+        };
+        let fp_norm = normalize_medal_path(fp);
+        if fp_norm == target_norm {
+            exact_match = Some(entry);
+            break;
+        }
+        if name_match.is_none() {
+            if let (Some(ref tn), Some(en)) = (&target_name, medal_file_name(fp)) {
+                if &en == tn {
+                    name_match = Some(entry);
+                }
+            }
+        }
+    }
+
+    let Some(clip) = exact_match.or(name_match) else {
+        return Vec::new();
+    };
+
+    let game_title = clip
+        .get("GameTitle")
+        .or_else(|| clip.get("gameTitle"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Medal Bookmark");
+
+    let clip_event_name = clip
+        .get("metadata")
+        .and_then(|m| m.get("eventobj"))
+        .and_then(|e| e.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut events: Vec<GameEvent> = Vec::new();
+    let mut bookmarked_seconds: HashSet<i64> = HashSet::new();
+
+    if let Some(bookmarks) = clip.get("bookmarks").and_then(|v| v.as_array()) {
+        for bm in bookmarks {
+            let Some(time_s) = bm.get("time").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            if !time_s.is_finite() || time_s < 0.0 {
+                continue;
+            }
+            let timestamp_ms = (time_s * 1000.0).round() as i64;
+            let bm_sec = time_s.floor() as i64;
+            bookmarked_seconds.insert(bm_sec);
+            bookmarked_seconds.insert((timestamp_ms + 500) / 1000);
+
+            let label = bm
+                .get("metadata")
+                .and_then(|m| m.get("eventobj"))
+                .and_then(|e| e.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    bm.get("label")
+                        .and_then(|l| l.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or(clip_event_name)
+                .unwrap_or(game_title)
+                .to_string();
+
+            events.push(GameEvent {
+                timestamp_ms,
+                event_type: "medal_bookmark".to_string(),
+                label,
+                confidence: 0.95,
+                source: "medal".to_string(),
+            });
+        }
+    }
+
+    // Extract up to 3 actionsPerMinute burst spikes (> 2x median non-zero APM) where no bookmark exists
+    if let Some(apm_arr) = clip
+        .get("metadata")
+        .and_then(|m| m.get("actionsPerMinute"))
+        .and_then(|v| v.as_array())
+    {
+        let values: Vec<(usize, f64)> = apm_arr
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let val = item.as_f64().or_else(|| {
+                    item.get("value")
+                        .or_else(|| item.get("apm"))
+                        .and_then(|x| x.as_f64())
+                })?;
+                if val.is_finite() {
+                    Some((idx, val))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        let mut non_zero: Vec<f64> = values
+            .iter()
+            .map(|&(_, v)| v)
+            .filter(|&v| v > 0.0)
+            .collect();
+        if !non_zero.is_empty() {
+            non_zero.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mid = non_zero.len() / 2;
+            let median = if non_zero.len() % 2 == 1 {
+                non_zero[mid]
+            } else {
+                (non_zero[mid - 1] + non_zero[mid]) / 2.0
+            };
+            let threshold = median * 2.0;
+
+            let mut spikes: Vec<(usize, f64)> = values
+                .into_iter()
+                .filter(|&(sec_idx, val)| {
+                    val > 0.0
+                        && val > threshold
+                        && !bookmarked_seconds.contains(&(sec_idx as i64))
+                })
+                .collect();
+            spikes.sort_by(|a, b| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+            for (sec_idx, val) in spikes.into_iter().take(3) {
+                events.push(GameEvent {
+                    timestamp_ms: (sec_idx as i64) * 1000,
+                    event_type: "medal_apm_spike".to_string(),
+                    label: format!("High APM Burst ({:.0} APM)", val),
+                    confidence: 0.85,
+                    source: "medal".to_string(),
+                });
+            }
+        }
+    }
+
+    events.sort_by_key(|e| e.timestamp_ms);
+    events
+}
+
+/// Safely read Medal's `clips.json` for a given video path. Returns empty vec if Medal is absent or unreadable.
+pub fn read_medal_events_for_video(video_path: &str, store_dir: Option<&Path>) -> Vec<GameEvent> {
+    let Some(dir) = store_dir.map(PathBuf::from).or_else(default_medal_store_dir) else {
+        return Vec::new();
+    };
+    let clips_json = dir.join("clips.json");
+    if !clips_json.exists() {
+        return Vec::new();
+    }
+    let Ok(text) = std::fs::read_to_string(&clips_json) else {
+        return Vec::new();
+    };
+    parse_medal_clips_json(&text, video_path)
+}
+
+/// Optional read-only check of Medal installation status: `(clips_json_exists, indexed_clip_count)`.
+pub fn get_medal_status(store_dir: Option<&Path>) -> (bool, usize) {
+    let Some(dir) = store_dir.map(PathBuf::from).or_else(default_medal_store_dir) else {
+        return (false, 0);
+    };
+    let clips_json = dir.join("clips.json");
+    if !clips_json.exists() {
+        return (false, 0);
+    }
+    let count = std::fs::read_to_string(&clips_json)
+        .ok()
+        .and_then(|text| {
+            let cleaned = text.trim_start_matches('\u{feff}').trim();
+            serde_json::from_str::<serde_json::Value>(cleaned).ok()
+        })
+        .and_then(|v| v.as_object().map(|m| m.len()))
+        .unwrap_or(0);
+    (true, count)
+}
+
 /// Write standard Valve `gamestate_integration_gamepilot.cfg` (read-only official GSI).
 /// Writes to CS2's `cfg` directory if discovered, otherwise `app_data_dir/telemetry/gamestate_integration_gamepilot.cfg`.
 pub fn generate_cs2_gsi_config(app_data_dir: &Path) -> Result<(PathBuf, u16), String> {
@@ -954,6 +1196,103 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains(&format!("http://127.0.0.1:{}", CS2_GSI_PORT)));
         assert!(text.contains("player_match_stats"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn parses_medal_clips_json_bookmarks_and_apm_spikes() {
+        let sample_json = r#"{
+            "1111-2222-3333": {
+                "FilePath": "E:\\Medal\\Clips\\League of Legends\\MedalTVLeague20261201.mp4",
+                "GameTitle": "League of Legends",
+                "metadata": {
+                    "eventobj": { "name": "Multikill", "tags": { "streak": 3 } },
+                    "actionsPerMinute": [0, 40, 45, 50, 50, 140, 180, 45, 160, 200, 130]
+                },
+                "bookmarks": [
+                    {
+                        "time": 6.0,
+                        "label": null,
+                        "metadata": {
+                            "eventobj": { "name": "Enemy Slain", "priority": 1300, "tags": { "role": "adc" } }
+                        }
+                    },
+                    {
+                        "time": 24.99,
+                        "label": "Baron Steal"
+                    },
+                    {
+                        "time": -1.5,
+                        "label": "Invalid Negative"
+                    }
+                ]
+            }
+        }"#;
+
+        // Exact path match (case-insensitive + slash-normalized)
+        let events = parse_medal_clips_json(
+            sample_json,
+            "e:/medal/clips/league of legends/medaltvleague20261201.mp4",
+        );
+        // Expected:
+        // Bookmarks: 6000ms ("Enemy Slain"), 24990ms ("Baron Steal")
+        // Non-zero APM values: [40, 45, 45, 50, 50, 130, 140, 160, 180, 200] -> median = (50+130)/2 = 90 -> threshold = 180
+        // Values > 180: sec 9 (200). Sec 6 (180) is not > 180 AND is bookmarked anyway.
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].timestamp_ms, 6000);
+        assert_eq!(events[0].event_type, "medal_bookmark");
+        assert_eq!(events[0].label, "Enemy Slain");
+        assert_eq!(events[0].confidence, 0.95);
+        assert_eq!(events[0].source, "medal");
+
+        assert_eq!(events[1].timestamp_ms, 9000);
+        assert_eq!(events[1].event_type, "medal_apm_spike");
+        assert!(events[1].label.contains("200"));
+        assert_eq!(events[1].source, "medal");
+
+        assert_eq!(events[2].timestamp_ms, 24990);
+        assert_eq!(events[2].event_type, "medal_bookmark");
+        assert_eq!(events[2].label, "Baron Steal");
+
+        // Filename-only fallback match
+        let by_name = parse_medal_clips_json(
+            sample_json,
+            r"C:\DifferentFolder\MedalTVLeague20261201.mp4",
+        );
+        assert_eq!(by_name.len(), 3);
+
+        // Non-matching OBS / ShadowPlay recording returns empty vec
+        let obs_events = parse_medal_clips_json(
+            sample_json,
+            r"D:\OBS\2026-12-01_21-00-00.mkv",
+        );
+        assert!(obs_events.is_empty());
+    }
+
+    #[test]
+    fn medal_store_reads_safely_when_present_or_missing() {
+        let tmp_dir = std::env::temp_dir().join(format!("gp_medal_test_{}", uuid::Uuid::new_v4()));
+        // Missing dir -> (false, 0) and empty events
+        assert_eq!(get_medal_status(Some(&tmp_dir)), (false, 0));
+        assert!(read_medal_events_for_video("any.mp4", Some(&tmp_dir)).is_empty());
+
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let clips_json = tmp_dir.join("clips.json");
+        std::fs::write(
+            &clips_json,
+            r#"{
+                "a": { "FilePath": "D:\\Clips\\match.mp4", "GameTitle": "Valorant", "bookmarks": [{ "time": 12.5 }] },
+                "b": { "FilePath": "D:\\Clips\\other.mp4", "GameTitle": "CS2", "bookmarks": [] }
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(get_medal_status(Some(&tmp_dir)), (true, 2));
+        let evs = read_medal_events_for_video(r"D:\Clips\match.mp4", Some(&tmp_dir));
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].timestamp_ms, 12_500);
+        assert_eq!(evs[0].label, "Valorant");
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

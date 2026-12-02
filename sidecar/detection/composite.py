@@ -124,6 +124,7 @@ async def run_detection(
     caption_color_mode: str = "simple",
     custom_glossary: Optional[str] = None,
     proofread_captions: bool = True,
+    enable_ocr: bool = True,
 ) -> dict:
     """Run requested detection signals with per-game skills, durable stage checkpointing,
     multi-track audio, visual motion fallback, telemetry fusion, Smart Whisper, batched/vision
@@ -466,6 +467,25 @@ async def run_detection(
                 telemetry_events=telemetry_events,
             )
             _attach_speaker_ids_to_clips(clips, transcript_segments)
+
+            # Local HUD / killfeed OCR before LLM scoring (non-fatal)
+            if clips and enable_ocr:
+                _check_cancel()
+                try:
+                    from .ocr import extract_clip_hud_ocr
+                    _emit("scoring", 0.69, "Scanning clip HUD & killfeed banners with local OCR...", active_device, len(clips))
+                    clips = await asyncio.to_thread(
+                        extract_clip_hud_ocr,
+                        str(path),
+                        clips,
+                        cancel_event,
+                    )
+                    if any(c.get("ocr_text") for c in clips) and "ocr" not in signals_used:
+                        signals_used.append("ocr")
+                except InterruptedError:
+                    raise
+                except Exception:
+                    pass
 
             # Score clips with local Ollama (Qwen3 / optional Vision-LLM)
             used_llm = False

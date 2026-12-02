@@ -1039,8 +1039,11 @@ export function ClipEditor() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const clipId = searchParams.get("clipId");
+  const fromReview = searchParams.get("fromReview") === "1";
+  const reviewGame = searchParams.get("reviewGame") || "";
 
   const [clip, setClip] = useState<Clip | null>(null);
+  const [reviewActionBusy, setReviewActionBusy] = useState(false);
   const [moments, setMoments] = useState<KeyMoment[]>([]);
   const [compSegments, setCompSegments] = useState<CompositionOverlayItem[]>([]);
   const [selectedOverlayId, setSelectedOverlayId] = useState<string | null>(null);
@@ -1826,6 +1829,116 @@ export function ClipEditor() {
 
   const handleDiscard = () => navigate(-1);
 
+  const reviewReturnUrl = `/review${reviewGame ? `?game=${encodeURIComponent(reviewGame)}` : ""}`;
+
+  const advanceToNextReviewClip = async (finishedClipId: string) => {
+    try {
+      const pending = await invoke<Clip[]>("list_pending_review_clips", {
+        gameId: reviewGame || null,
+        limit: 10,
+      });
+      const next = (Array.isArray(pending) ? pending : []).find(c => c.id !== finishedClipId);
+      if (next) {
+        navigate(
+          `/editor?clipId=${next.id}&fromReview=1${reviewGame ? `&reviewGame=${encodeURIComponent(reviewGame)}` : ""}`
+        );
+        return;
+      }
+    } catch {
+      /* fallback to review queue */
+    }
+    toast.info("Review queue finished!");
+    navigate(reviewReturnUrl);
+  };
+
+  const handleRenderApproveAndNext = async () => {
+    if (!clip || reviewActionBusy) return;
+    setReviewActionBusy(true);
+    try {
+      let editedClipPath = customPreviewPath;
+      if (!editedClipPath) {
+        setRenderingPreview(true);
+        toast.info("Rendering edits before approving...");
+        try {
+          const { startMs, endMs } = effectiveTrimRangeMs();
+          const result = await invoke<{ preview_path: string }>("render_clip_preview", {
+            options: {
+              video_path: clip.source_video,
+              start_ms: startMs,
+              end_ms: endMs,
+              vertical_crop: format === "9:16",
+              burn_captions: captionsOn,
+              codec: "h264",
+              quality: "original",
+              ...buildStudioOptions(),
+            },
+          });
+          if (result?.preview_path) {
+            editedClipPath = result.preview_path;
+            setCustomPreviewPath(result.preview_path);
+            setViewMode("custom");
+          }
+        } finally {
+          setRenderingPreview(false);
+        }
+      }
+      if (!editedClipPath) {
+        toast.error("Render produced no output path");
+        return;
+      }
+      await invoke("save_clip_edited_path", {
+        clipId: clip.id,
+        editedClipPath,
+      });
+      await invoke("update_clip_status", { clipId: clip.id, newStatus: "approved" });
+      await invoke("submit_clip_feedback", {
+        feedbackJson: JSON.stringify({
+          id: crypto.randomUUID(),
+          clip_id: clip.id,
+          action: "approve",
+          rating: null,
+          rationale_agreed: null,
+          written_reason: null,
+          feedback_at: new Date().toISOString(),
+        }),
+      });
+      toast.success("Rendered, saved & approved — loading next clip");
+      await advanceToNextReviewClip(clip.id);
+    } catch (e) {
+      toast.error(`Render & Approve failed: ${e}`);
+    } finally {
+      setReviewActionBusy(false);
+    }
+  };
+
+  const handleReviewDecisionAndNext = async (decision: "approve" | "reject") => {
+    if (!clip || reviewActionBusy) return;
+    setReviewActionBusy(true);
+    try {
+      await invoke("update_clip_status", {
+        clipId: clip.id,
+        newStatus: decision === "reject" ? "rejected" : "approved",
+      });
+      await invoke("submit_clip_feedback", {
+        feedbackJson: JSON.stringify({
+          id: crypto.randomUUID(),
+          clip_id: clip.id,
+          action: decision,
+          rating: null,
+          rationale_agreed: null,
+          written_reason: null,
+          feedback_at: new Date().toISOString(),
+        }),
+      });
+      toast.success(decision === "reject" ? "Clip rejected — loading next" : "Clip approved — loading next");
+      await advanceToNextReviewClip(clip.id);
+    } catch (e) {
+      toast.error(`Review action failed: ${e}`);
+    } finally {
+      setReviewActionBusy(false);
+    }
+  };
+
   const handleVideoLoadedMetadata = () => {
     if (!clip || !videoRef.current) return;
     videoRef.current.playbackRate = playbackSpeed;
@@ -1955,6 +2068,62 @@ export function ClipEditor() {
           </Button>
         </div>
       </div>
+
+      {fromReview && clip && (
+        <div
+          data-testid="editor-review-bar"
+          className="flex items-center justify-between gap-3 flex-wrap rounded-lg border border-amber-500/35 bg-card/95 px-3.5 py-2.5 shadow-sm"
+        >
+          <div className="flex items-center gap-2 text-xs">
+            <span className="inline-block h-2 w-2 rounded-full bg-amber-400" />
+            <span className="font-semibold text-foreground">Editing from Review Queue</span>
+            {reviewGame && (
+              <Badge variant="secondary" className="text-[11px] capitalize">
+                {reviewGame}
+              </Badge>
+            )}
+          </div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <Button
+              data-testid="editor-render-approve-next"
+              size="sm"
+              className="h-8 text-xs bg-amber-500 hover:bg-amber-400 text-zinc-950 font-semibold"
+              disabled={reviewActionBusy || renderingPreview}
+              onClick={handleRenderApproveAndNext}
+            >
+              {reviewActionBusy && renderingPreview ? "Rendering..." : "Render, Approve & Next →"}
+            </Button>
+            <Button
+              data-testid="editor-approve-next"
+              size="sm"
+              variant="default"
+              className="h-8 text-xs"
+              disabled={reviewActionBusy || renderingPreview}
+              onClick={() => handleReviewDecisionAndNext("approve")}
+            >
+              Approve &amp; Next
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 text-xs"
+              disabled={reviewActionBusy || renderingPreview}
+              onClick={() => handleReviewDecisionAndNext("reject")}
+            >
+              Reject &amp; Next
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-8 text-xs"
+              disabled={reviewActionBusy}
+              onClick={() => navigate(reviewReturnUrl)}
+            >
+              Back to Review
+            </Button>
+          </div>
+        </div>
+      )}
 
       {!clipId && (
         <Card className={BENTO_CARD}>

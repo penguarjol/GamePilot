@@ -20,6 +20,8 @@ import { ProcessingQueue } from "@/views/ProcessingQueue";
 import { ReviewQueue } from "@/views/ReviewQueue";
 import { ClipEditor } from "@/views/ClipEditor";
 import { DistributionHub } from "@/views/DistributionHub";
+import { StudioOverview } from "@/views/StudioOverview";
+import { AiBrain } from "@/views/AiBrain";
 import "@/index.css";
 
 document.documentElement.classList.add("dark");
@@ -40,11 +42,13 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
             <Route path="diagnostics" element={<Diagnostics />} />
             <Route path="recommendations" element={<Recommendations />} />
             <Route path="sessions" element={<Sessions />} />
+            <Route path="studio" element={<StudioOverview />} />
             <Route path="clips" element={<ClipsDashboard />} />
             <Route path="review" element={<ReviewQueue />} />
             <Route path="processing" element={<ProcessingQueue />} />
             <Route path="editor" element={<ClipEditor />} />
             <Route path="distribution" element={<DistributionHub />} />
+            <Route path="ai-brain" element={<AiBrain />} />
             <Route path="settings" element={<Settings />} />
           </Route>
         </Routes>

@@ -36,6 +36,12 @@ pub struct ClipStatusCounts {
     pub processed: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GamePendingCount {
+    pub game_id: String,
+    pub count: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipSignal {
     pub id: String,
@@ -107,6 +113,10 @@ pub fn update_edited_clip_path(db: &Database, clip_id: &str, edited_path: &str) 
     Ok(())
 }
 
+pub fn update_clip_edited_path(db: &Database, clip_id: &str, edited_path: &str) -> Result<(), String> {
+    update_edited_clip_path(db, clip_id, edited_path)
+}
+
 pub fn list_clips(db: &Database, game_id: Option<&str>, status: Option<&str>, limit: u32) -> Result<Vec<Clip>, String> {
     let conn = db.conn()?;
     let mut conditions = vec!["1=1".to_string()];
@@ -173,6 +183,30 @@ pub fn get_clip_status_counts(db: &Database) -> Result<ClipStatusCounts, String>
     }
 
     Ok(counts)
+}
+
+pub fn get_pending_counts_by_game(db: &Database) -> Result<Vec<GamePendingCount>, String> {
+    let conn = db.conn()?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT COALESCE(NULLIF(TRIM(LOWER(game_id)), ''), 'unknown') AS gid, COUNT(*) \
+             FROM clips \
+             WHERE status IN ('detected', 'scored') \
+             GROUP BY gid \
+             ORDER BY COUNT(*) DESC, gid ASC",
+        )
+        .map_err(|e| format!("DB error: {}", e))?;
+
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(GamePendingCount {
+                game_id: row.get(0)?,
+                count: row.get(1)?,
+            })
+        })
+        .map_err(|e| format!("Query error: {}", e))?;
+
+    Ok(rows.filter_map(|r| r.ok()).collect())
 }
 
 pub fn list_pending_review_clips(
@@ -345,8 +379,9 @@ pub fn infer_game_from_path(video_path: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        create_clip, get_clip_status_counts, infer_game_from_path, list_pending_review_clips, Clip,
-        ClipStatusCounts,
+        create_clip, get_clip, get_clip_status_counts, get_pending_counts_by_game,
+        infer_game_from_path, list_pending_review_clips, update_clip_edited_path, Clip,
+        ClipStatusCounts, GamePendingCount,
     };
     use crate::db::Database;
 
@@ -446,5 +481,55 @@ mod tests {
         let league_pending = list_pending_review_clips(&db, Some("LEAGUE"), 50).unwrap();
         let league_ids: Vec<&str> = league_pending.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(league_ids, vec!["pend-2", "pend-1"]);
+    }
+
+    #[test]
+    fn pending_counts_by_game_groups_case_insensitively_and_handles_nulls() {
+        let db = Database::open_in_memory().expect("in-memory db");
+
+        create_clip(&db, &make_test_clip("c1", Some("League"), "detected", Some(70.0))).unwrap();
+        create_clip(&db, &make_test_clip("c2", Some("  league "), "scored", Some(80.0))).unwrap();
+        create_clip(&db, &make_test_clip("c3", Some("valorant"), "scored", Some(75.0))).unwrap();
+        create_clip(&db, &make_test_clip("c4", None, "detected", Some(60.0))).unwrap();
+        create_clip(&db, &make_test_clip("c5", Some("   "), "scored", Some(65.0))).unwrap();
+        // Non-pending statuses must be excluded
+        create_clip(&db, &make_test_clip("c6", Some("valorant"), "approved", Some(90.0))).unwrap();
+        create_clip(&db, &make_test_clip("c7", Some("cs2"), "rejected", Some(30.0))).unwrap();
+
+        let counts = get_pending_counts_by_game(&db).unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                GamePendingCount {
+                    game_id: "league".to_string(),
+                    count: 2,
+                },
+                GamePendingCount {
+                    game_id: "unknown".to_string(),
+                    count: 2,
+                },
+                GamePendingCount {
+                    game_id: "valorant".to_string(),
+                    count: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn updates_clip_edited_path_persisted_in_db() {
+        let db = Database::open_in_memory().expect("in-memory db");
+        create_clip(&db, &make_test_clip("edit-1", Some("league"), "scored", Some(85.0))).unwrap();
+
+        let before = get_clip(&db, "edit-1").unwrap();
+        assert_eq!(before.edited_clip_path, None);
+
+        update_clip_edited_path(&db, "edit-1", r"C:\Exports\edit-1_final.mp4").unwrap();
+
+        let after = get_clip(&db, "edit-1").unwrap();
+        assert_eq!(
+            after.edited_clip_path.as_deref(),
+            Some(r"C:\Exports\edit-1_final.mp4")
+        );
     }
 }

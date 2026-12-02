@@ -321,13 +321,101 @@ def _clamp(val: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, val))
 
 
+_KEYWORD_ALLOWED_RE = re.compile(r"^[a-z0-9][a-z0-9' -]*[a-z0-9]$")
+
+_BANNED_KEYWORD_TOKENS = frozenset({
+    "checkpointed",
+    "e2e",
+    "placeholder",
+    "untitled",
+    "localhost",
+    "http",
+    "https",
+    "json",
+    "null",
+    "none",
+    "undefined",
+    "error",
+    "exception",
+    "debug",
+    "todo",
+    "lorem",
+    "ipsum",
+    "test",
+    "sample",
+    "fuck",
+    "fucking",
+    "fucked",
+    "shit",
+    "shitting",
+    "bitch",
+    "asshole",
+})
+
+_BANNED_KEYWORD_EXACT = frozenset({
+    "clip",
+    "clips",
+    "highlight",
+    "highlights",
+    "video",
+    "game",
+    "gaming",
+    "the",
+    "and",
+    "this",
+    "that",
+    "what",
+    "who",
+    "why",
+    "how",
+    "when",
+    "where",
+    "yeah",
+    "okay",
+    "like",
+    "just",
+    "really",
+    "actually",
+    "literally",
+    "bro",
+    "dude",
+    "man",
+})
+
+
+def sanitize_keyword(raw: Any) -> Optional[str]:
+    """Enforce strict keyword hygiene: <= 3 words, <= 24 chars, lowercase, no punctuation/sentence fragments."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip().strip("\"'`").lower()
+    s = " ".join(s.split())
+    if not s or len(s) < 2 or len(s) > 24:
+        return None
+    if not _KEYWORD_ALLOWED_RE.match(s):
+        return None
+    if s.count("'") > 1 or "--" in s or "''" in s:
+        return None
+    if not any("a" <= ch <= "z" for ch in s):
+        return None
+    words = s.split()
+    if not words or len(words) > 3:
+        return None
+    if s in _BANNED_KEYWORD_EXACT:
+        return None
+    for w in words:
+        token = w.strip("'-")
+        if not token or token in _BANNED_KEYWORD_TOKENS:
+            return None
+    return s
+
+
 def _normalize_keywords(items: Any, fallback: list[str]) -> list[str]:
     if not isinstance(items, (list, tuple)):
         return list(fallback)
     out: list[str] = []
     seen: set[str] = set()
     for x in items:
-        s = str(x).strip().strip("\"'").lower()
+        s = sanitize_keyword(x)
         if s and s not in seen:
             seen.add(s)
             out.append(s)
@@ -940,3 +1028,837 @@ def evolve_game_skill(
         "changes_summary": heur_summary,
         "source": "heuristic",
     }
+
+
+# ── 4-Agent Circular Skill Revision Loop ─────────────────────────────────────
+
+_APPROVED_GRADES = frozenset({
+    "approved", "approve", "keep", "kept", "agree", "agreed",
+    "good", "positive", "like", "liked", "up", "thumbs_up",
+})
+_REJECTED_GRADES = frozenset({
+    "rejected", "reject", "skip", "skipped", "disagree", "disagreed",
+    "bad", "negative", "dislike", "disliked", "down", "thumbs_down", "dismissed",
+})
+
+_SIGNAL_DIMENSIONS = ("audio", "motion", "scene", "reaction", "telemetry", "ocr")
+
+_ACTION_KILL_HINTS = (
+    "double kill", "triple kill", "quadra", "pentakill", "penta kill", "ace",
+    "clutch", "headshot", "snipe", "squad wipe", "team wipe", "one tap",
+    "baron", "dragon steal", "outplayed", "eliminated", "knocked", "victory",
+    "chicken dinner", "wallbang", "flick", "1v3", "1v4", "1v5", "4k", "5k",
+)
+_ACTION_FAIL_HINTS = (
+    "whiff", "whiffed", "choked", "throw", "int", "inting", "missed smite",
+    "team flash", "third partied", "head eyes", "extract camped", "karma",
+    "grey screen", "bled out", "mortdogged", "lowroll",
+)
+_ACTION_HYPE_HINTS = (
+    "oh my god", "no way", "clip that", "let's go", "insane", "cracked",
+    "sheesh", "clean", "huge", "holy", "we hit", "watch this",
+)
+
+
+def _classify_clip_grade(clip: dict[str, Any]) -> Optional[str]:
+    if not isinstance(clip, dict):
+        return None
+    for key in ("decision", "user_decision", "status", "grade", "feedback_type", "verdict", "label_grade"):
+        val = clip.get(key)
+        if isinstance(val, str):
+            low = val.strip().lower()
+            if low in _APPROVED_GRADES:
+                return "approved"
+            if low in _REJECTED_GRADES:
+                return "rejected"
+    for bkey in ("approved", "is_approved"):
+        if isinstance(clip.get(bkey), bool):
+            return "approved" if clip[bkey] else "rejected"
+    return None
+
+
+def _unit_float(val: Any) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+        if num != num or abs(num) == float("inf"):
+            return None
+        if num > 1.0 and num <= 100.0:
+            num = num / 100.0
+        return _clamp(num, 0.0, 1.0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_clip_signal_vector(clip: dict[str, Any]) -> dict[str, float]:
+    """Extract normalized [0.0, 1.0] signal strengths for audio, motion, scene, reaction, telemetry, ocr."""
+    vec: dict[str, Optional[float]] = {k: None for k in _SIGNAL_DIMENSIONS}
+
+    for container_key in ("signal_scores", "signal_profile"):
+        prof = clip.get(container_key)
+        if isinstance(prof, dict):
+            for k in _SIGNAL_DIMENSIONS:
+                if vec[k] is None and k in prof:
+                    vec[k] = _unit_float(prof.get(k))
+            if vec["telemetry"] is None and "medal" in prof:
+                vec["telemetry"] = _unit_float(prof.get("medal"))
+            if vec["reaction"] is None and "whisper" in prof:
+                vec["reaction"] = _unit_float(prof.get("whisper"))
+
+    for k in _SIGNAL_DIMENSIONS:
+        if vec[k] is None:
+            for alt in (f"{k}_score", f"{k}_strength", k):
+                if alt in clip and not isinstance(clip[alt], (list, dict, str)):
+                    val = _unit_float(clip.get(alt))
+                    if val is not None:
+                        vec[k] = val
+                        break
+
+    raw_signals = clip.get("signals")
+    sig_set = {str(s).strip().lower() for s in raw_signals if str(s).strip()} if isinstance(raw_signals, (list, tuple)) else set()
+    sig_summary = str(clip.get("signal_summary") or "").lower()
+
+    if vec["audio"] is None:
+        if "audio" in sig_set or "audio" in sig_summary or "loud" in sig_summary or "db" in sig_summary:
+            vec["audio"] = 0.82
+        else:
+            vec["audio"] = 0.15
+
+    if vec["motion"] is None:
+        if "motion" in sig_set or "high motion" in sig_summary or "motion" in sig_summary:
+            vec["motion"] = 0.82
+        else:
+            vec["motion"] = 0.15
+
+    if vec["scene"] is None:
+        if "scene" in sig_set or "scene" in sig_summary or "cut" in sig_summary:
+            vec["scene"] = 0.80
+        else:
+            vec["scene"] = 0.15
+
+    transcript = str(clip.get("transcript") or "").strip()
+    if vec["reaction"] is None:
+        if "reaction" in sig_set or "whisper" in sig_set or "reaction" in sig_summary:
+            vec["reaction"] = 0.82
+        elif len(transcript.split()) >= 3:
+            vec["reaction"] = 0.65
+        else:
+            vec["reaction"] = 0.12
+
+    if vec["telemetry"] is None:
+        has_tel = (
+            bool(clip.get("telemetry_events"))
+            or bool(clip.get("medal_events"))
+            or "telemetry" in sig_set
+            or "medal" in sig_set
+            or "telemetry" in sig_summary
+            or "medal" in sig_summary
+        )
+        vec["telemetry"] = 1.0 if has_tel else 0.0
+
+    ocr_flags = clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else {}
+    ocr_text = str(clip.get("ocr_text") or "").strip()
+    if vec["ocr"] is None:
+        if ocr_flags.get("is_highlight_banner") or "ocr" in sig_set:
+            vec["ocr"] = 1.0
+        elif ocr_flags.get("is_non_gameplay"):
+            vec["ocr"] = 0.0
+        elif ocr_text:
+            vec["ocr"] = 0.45
+        else:
+            vec["ocr"] = 0.0
+
+    return {k: round(float(vec[k] if vec[k] is not None else 0.0), 4) for k in _SIGNAL_DIMENSIONS}
+
+
+def _score_clip_with_skill(clip: dict[str, Any], params: dict[str, Any]) -> float:
+    """Deterministic clip quality score in [0.0, 1.0] under a given Game Skill frontmatter."""
+    vec = _extract_clip_signal_vector(clip)
+    score = (
+        float(params.get("audio_weight", 0.25)) * vec["audio"]
+        + float(params.get("motion_weight", 0.30)) * vec["motion"]
+        + float(params.get("scene_weight", 0.15)) * vec["scene"]
+        + float(params.get("reaction_weight", 0.30)) * vec["reaction"]
+    )
+
+    text_blob = f"{clip.get('transcript') or ''} {clip.get('ocr_text') or ''}".lower()
+    if text_blob.strip():
+        kw_hit = False
+        for lk in _LIST_KEYS:
+            for kw in (params.get(lk) or []):
+                if kw and kw in text_blob:
+                    kw_hit = True
+                    break
+            if kw_hit:
+                break
+        if kw_hit:
+            score += 0.08
+
+    if vec["telemetry"] >= 0.5:
+        score += 0.10
+
+    ocr_flags = clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else {}
+    if ocr_flags.get("is_highlight_banner"):
+        score += 0.10
+    elif ocr_flags.get("is_non_gameplay") and vec["telemetry"] < 0.5:
+        score -= 0.25
+
+    return round(_clamp(score, 0.0, 1.0), 4)
+
+
+def _extract_json_object(raw: str) -> Optional[dict[str, Any]]:
+    txt = (raw or "").strip()
+    if not txt:
+        return None
+    fence_m = re.match(r"^```(?:json)?\s*\r?\n(.*?)\r?\n```\s*$", txt, flags=re.DOTALL | re.IGNORECASE)
+    if fence_m:
+        txt = fence_m.group(1).strip()
+    try:
+        obj = json.loads(txt)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        start = txt.find("{")
+        end = txt.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                obj = json.loads(txt[start:end + 1])
+                return obj if isinstance(obj, dict) else None
+            except Exception:
+                return None
+        return None
+
+
+def _run_agent_1_signal_auditor(
+    current_parsed: dict[str, Any],
+    feedback_summary: dict[str, Any],
+    graded_clips: list[dict[str, Any]],
+    ollama_url: Optional[str],
+    model_name: Optional[str],
+    cancel_event: Optional[threading.Event],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Agent 1: Analyze signal lift across approved vs rejected clips and propose clamped weights."""
+    approved_vecs: list[dict[str, float]] = []
+    rejected_vecs: list[dict[str, float]] = []
+    rejected_reasons: list[str] = []
+
+    for clip in graded_clips:
+        grade = _classify_clip_grade(clip)
+        if grade is None:
+            continue
+        vec = _extract_clip_signal_vector(clip)
+        if grade == "approved":
+            approved_vecs.append(vec)
+        else:
+            rejected_vecs.append(vec)
+            reason = str(clip.get("written_reason") or clip.get("reason") or clip.get("feedback_reason") or "").strip()
+            if reason:
+                rejected_reasons.append(reason.lower())
+
+    for ex in (feedback_summary.get("rejected_examples") or []):
+        if isinstance(ex, dict):
+            reason = str(ex.get("written_reason") or ex.get("reason") or "").strip()
+            if reason:
+                rejected_reasons.append(reason.lower())
+
+    signal_lift: dict[str, dict[str, float]] = {}
+    for sig in _SIGNAL_DIMENSIONS:
+        app_mean = sum(v[sig] for v in approved_vecs) / len(approved_vecs) if approved_vecs else 0.0
+        rej_mean = sum(v[sig] for v in rejected_vecs) / len(rejected_vecs) if rejected_vecs else 0.0
+        lift = (app_mean - rej_mean) if (approved_vecs and rejected_vecs) else 0.0
+        signal_lift[sig] = {
+            "approved_mean": round(app_mean, 4),
+            "rejected_mean": round(rej_mean, 4),
+            "lift": round(lift, 4),
+        }
+
+    sw = feedback_summary.get("signal_weights") if isinstance(feedback_summary.get("signal_weights"), dict) else {}
+    proposed: dict[str, Any] = {
+        k: float(current_parsed.get(k, _DEFAULT_PARAMS[k]))
+        for k in _WEIGHT_KEYS
+    }
+    proposed["audio_threshold_db"] = float(current_parsed.get("audio_threshold_db", _DEFAULT_PARAMS["audio_threshold_db"]))
+    proposed["audio_min_gap_s"] = float(current_parsed.get("audio_min_gap_s", _DEFAULT_PARAMS["audio_min_gap_s"]))
+    proposed["clip_pre_pad_s"] = float(current_parsed.get("clip_pre_pad_s", _DEFAULT_PARAMS["clip_pre_pad_s"]))
+
+    weight_specs = (
+        ("audio_weight", "audio", "audio_scale"),
+        ("motion_weight", "motion", "motion_scale"),
+        ("scene_weight", "scene", "scene_scale"),
+        ("reaction_weight", "reaction", "reaction_scale"),
+    )
+    findings: list[str] = []
+    for w_key, sig_key, scale_key in weight_specs:
+        factor = 1.0
+        lift_val = signal_lift[sig_key]["lift"]
+        if approved_vecs and rejected_vecs and abs(lift_val) >= 0.05:
+            factor *= _clamp(1.0 + lift_val * 1.15, 0.45, 1.75)
+            direction = "positive" if lift_val > 0 else "negative"
+            findings.append(f"{sig_key} shows {direction} lift ({lift_val:+.2f})")
+        if scale_key in sw:
+            try:
+                sc = _clamp(float(sw[scale_key]), 0.55, 1.45)
+                if abs(sc - 1.0) >= 0.05:
+                    factor *= 1.0 + (sc - 1.0) * 0.55
+            except (TypeError, ValueError):
+                pass
+        proposed[w_key] = _clamp(proposed[w_key] * factor, 0.05, 0.70)
+
+    reasons_blob = " ".join(rejected_reasons)
+    if (signal_lift["audio"]["lift"] < -0.15) or ("loud" in reasons_blob) or ("scream" in reasons_blob):
+        proposed["audio_threshold_db"] = round(_clamp(proposed["audio_threshold_db"] + 1.0, -24.0, -8.0), 2)
+        proposed["audio_min_gap_s"] = round(_clamp(proposed["audio_min_gap_s"] + 0.5, 3.0, 12.0), 2)
+        findings.append("Tightened audio peak threshold to suppress loud-only false positives")
+    if "too long" in reasons_blob or "slow" in reasons_blob or "dead air" in reasons_blob:
+        proposed["clip_pre_pad_s"] = round(_clamp(proposed["clip_pre_pad_s"] - 1.0, 2.0, 14.0), 2)
+        findings.append("Trimmed clip pre-padding for tighter hooks")
+
+    _normalize_weights(proposed)
+
+    used_llm = False
+    summary = (
+        f"Audited {len(approved_vecs)} approved and {len(rejected_vecs)} rejected clips; "
+        + ("; ".join(findings[:3]) if findings else "maintained balanced signal weights.")
+    )
+
+    if ollama_url and model_name:
+        sys_prompt = (
+            "You are Agent 1 (Signal Auditor) in a 4-agent clip-detection skill revision loop. "
+            "Given current YAML weights and approved-vs-rejected signal lift, propose refined weights "
+            "that sum to 1.0 and concise audit findings. Respond ONLY with valid JSON: "
+            '{"audio_weight": float, "motion_weight": float, "scene_weight": float, "reaction_weight": float, '
+            '"audio_threshold_db": float, "findings": [str], "summary": str}'
+        )
+        user_prompt = json.dumps({
+            "game_name": current_parsed["game_name"],
+            "current_weights": {k: current_parsed[k] for k in _WEIGHT_KEYS},
+            "deterministic_proposal": {k: proposed[k] for k in _WEIGHT_KEYS},
+            "signal_lift": signal_lift,
+            "approved_count": len(approved_vecs),
+            "rejected_count": len(rejected_vecs),
+            "feedback_signal_weights": sw,
+        }, indent=2)
+        try:
+            raw = _call_ollama_text(
+                ollama_url, model_name, sys_prompt, user_prompt,
+                json_mode=True, timeout_s=45, cancel_event=cancel_event,
+            )
+            obj = _extract_json_object(raw)
+            if obj:
+                llm_weights_ok = False
+                for w_key in _WEIGHT_KEYS:
+                    if w_key in obj and not isinstance(obj[w_key], bool):
+                        try:
+                            val = float(obj[w_key])
+                            if val == val and val >= 0.0:
+                                proposed[w_key] = _clamp(val, 0.05, 0.75)
+                                llm_weights_ok = True
+                        except (TypeError, ValueError):
+                            pass
+                if llm_weights_ok:
+                    _normalize_weights(proposed)
+                if "audio_threshold_db" in obj and not isinstance(obj["audio_threshold_db"], bool):
+                    try:
+                        proposed["audio_threshold_db"] = round(_clamp(float(obj["audio_threshold_db"]), -24.0, -8.0), 2)
+                    except (TypeError, ValueError):
+                        pass
+                if isinstance(obj.get("findings"), list):
+                    llm_findings = [str(x).strip() for x in obj["findings"][:5] if str(x).strip()]
+                    if llm_findings:
+                        findings = llm_findings
+                llm_sum = str(obj.get("summary") or "").strip()
+                if llm_sum:
+                    summary = llm_sum
+                used_llm = True
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+
+    agent_record = {
+        "id": "signal_auditor",
+        "name": "Signal Auditor",
+        "status": "completed",
+        "used_llm": used_llm,
+        "summary": summary,
+        "output": {
+            "approved_count": len(approved_vecs),
+            "rejected_count": len(rejected_vecs),
+            "signal_lift": signal_lift,
+            "proposed_weights": {k: proposed[k] for k in _WEIGHT_KEYS},
+            "audio_threshold_db": proposed["audio_threshold_db"],
+            "audio_min_gap_s": proposed["audio_min_gap_s"],
+            "clip_pre_pad_s": proposed["clip_pre_pad_s"],
+            "findings": findings,
+        },
+    }
+    return proposed, agent_record
+
+
+def _run_agent_2_context_critic(
+    current_parsed: dict[str, Any],
+    feedback_summary: dict[str, Any],
+    graded_clips: list[dict[str, Any]],
+    ollama_url: Optional[str],
+    model_name: Optional[str],
+    cancel_event: Optional[threading.Event],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Agent 2: Review transcripts, OCR text, and rejection reasons to propose clean keywords & FP rules."""
+    kill_kws = _normalize_keywords(current_parsed.get("kill_keywords"), _DEFAULT_PARAMS["kill_keywords"])
+    fail_kws = _normalize_keywords(current_parsed.get("fail_keywords"), _DEFAULT_PARAMS["fail_keywords"])
+    hype_kws = _normalize_keywords(current_parsed.get("hype_keywords"), _DEFAULT_PARAMS["hype_keywords"])
+
+    approved_texts: list[str] = []
+    rejected_texts: list[str] = []
+    reject_reasons: list[str] = []
+    ocr_positive_hits: list[str] = []
+    ocr_negative_hits: list[str] = []
+
+    for clip in graded_clips:
+        grade = _classify_clip_grade(clip)
+        transcript = str(clip.get("transcript") or "").strip()
+        ocr_text = str(clip.get("ocr_text") or "").strip()
+        ocr_flags = clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else {}
+        reason = str(clip.get("written_reason") or clip.get("reason") or clip.get("feedback_reason") or "").strip()
+
+        if grade == "approved":
+            if transcript:
+                approved_texts.append(transcript)
+            if ocr_text:
+                approved_texts.append(ocr_text)
+            for hit in (ocr_flags.get("positive_hits") or []):
+                ocr_positive_hits.append(str(hit))
+        elif grade == "rejected":
+            if transcript:
+                rejected_texts.append(transcript)
+            if ocr_text:
+                rejected_texts.append(ocr_text)
+            if reason:
+                reject_reasons.append(reason)
+            for hit in (ocr_flags.get("negative_hits") or []):
+                ocr_negative_hits.append(str(hit))
+
+    for ex in (feedback_summary.get("rejected_examples") or []):
+        if isinstance(ex, dict):
+            r = str(ex.get("written_reason") or ex.get("reason") or "").strip()
+            if r:
+                reject_reasons.append(r)
+
+    def _append_clean(target: list[str], candidates: list[str]) -> list[str]:
+        existing = set(target)
+        added: list[str] = []
+        for raw in candidates:
+            clean = sanitize_keyword(raw)
+            if clean and clean not in existing and len(target) < 40:
+                existing.add(clean)
+                target.append(clean)
+                added.append(clean)
+        return added
+
+    approved_blob = " ".join(approved_texts).lower()
+    add_kill_cands = list(ocr_positive_hits) + [kw for kw in _ACTION_KILL_HINTS if kw in approved_blob]
+    add_fail_cands = [kw for kw in _ACTION_FAIL_HINTS if kw in approved_blob]
+    add_hype_cands = [kw for kw in _ACTION_HYPE_HINTS if kw in approved_blob]
+
+    false_positive_rules: list[str] = []
+    reasons_blob = (" ".join(reject_reasons) + " " + " ".join(rejected_texts) + " " + " ".join(ocr_negative_hits)).lower()
+    fp_rule_checks = (
+        (("killcam", "spectating", "replay"), "Suppress killcam, replay, and spectating HUD banners."),
+        (("loading", "lobby", "matchmaking", "queue", "main menu"), "Skip loading screens, lobbies, queues, and menu downtime."),
+        (("loud", "scream", "noise", "mic peak"), "Do not promote loud audio spikes without gameplay or comedic payoff."),
+        (("dead air", "quiet", "nothing happened", "boring", "no speech"), "Downrank clips with dead air or no meaningful speech/action."),
+        (("too long", "slow", "cut late", "rambling"), "Tighten clip start/end bounds around the decisive moment."),
+        (("grey screen", "death screen", "respawn"), "Penalize post-death grey-screen ranting unless genuinely comedic."),
+    )
+    for triggers, rule in fp_rule_checks:
+        if any(t in reasons_blob for t in triggers):
+            false_positive_rules.append(rule)
+
+    used_llm = False
+    summary = ""
+
+    if ollama_url and model_name:
+        sys_prompt = (
+            "You are Agent 2 (Context & Transcript Critic) in a 4-agent skill revision loop. "
+            "Review approved/rejected transcripts, HUD OCR text, and creator reject reasons. "
+            "Propose ONLY clean, short gaming keywords (STRICTLY <= 3 words, <= 24 chars, lowercase, "
+            "no punctuation, no sentence fragments) and concise false-positive rules. "
+            "Respond ONLY with valid JSON: "
+            '{"add_kill_keywords": [str], "add_fail_keywords": [str], "add_hype_keywords": [str], '
+            '"remove_keywords": [str], "false_positive_rules": [str], "summary": str}'
+        )
+        user_prompt = json.dumps({
+            "game_name": current_parsed["game_name"],
+            "current_keywords": {
+                "kill_keywords": kill_kws[:20],
+                "fail_keywords": fail_kws[:20],
+                "hype_keywords": hype_kws[:20],
+            },
+            "approved_snippets": approved_texts[:8],
+            "rejected_snippets": rejected_texts[:8],
+            "reject_reasons": reject_reasons[:10],
+            "ocr_positive_hits": ocr_positive_hits[:10],
+            "ocr_negative_hits": ocr_negative_hits[:10],
+        }, indent=2)
+        try:
+            raw = _call_ollama_text(
+                ollama_url, model_name, sys_prompt, user_prompt,
+                json_mode=True, timeout_s=45, cancel_event=cancel_event,
+            )
+            obj = _extract_json_object(raw)
+            if obj:
+                if isinstance(obj.get("add_kill_keywords"), list):
+                    add_kill_cands.extend(str(x) for x in obj["add_kill_keywords"])
+                if isinstance(obj.get("add_fail_keywords"), list):
+                    add_fail_cands.extend(str(x) for x in obj["add_fail_keywords"])
+                if isinstance(obj.get("add_hype_keywords"), list):
+                    add_hype_cands.extend(str(x) for x in obj["add_hype_keywords"])
+                if isinstance(obj.get("remove_keywords"), list):
+                    remove_set = {str(x).strip().lower() for x in obj["remove_keywords"] if str(x).strip()}
+                    if remove_set:
+                        kill_kws = [k for k in kill_kws if k not in remove_set] or list(_DEFAULT_PARAMS["kill_keywords"])
+                        fail_kws = [k for k in fail_kws if k not in remove_set] or list(_DEFAULT_PARAMS["fail_keywords"])
+                        hype_kws = [k for k in hype_kws if k not in remove_set] or list(_DEFAULT_PARAMS["hype_keywords"])
+                if isinstance(obj.get("false_positive_rules"), list):
+                    for r in obj["false_positive_rules"][:6]:
+                        rs = " ".join(str(r or "").split()).strip()
+                        if rs and rs not in false_positive_rules:
+                            false_positive_rules.append(rs[:180])
+                summary = str(obj.get("summary") or "").strip()
+                used_llm = True
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+
+    added_kill = _append_clean(kill_kws, add_kill_cands)
+    added_fail = _append_clean(fail_kws, add_fail_cands)
+    added_hype = _append_clean(hype_kws, add_hype_cands)
+
+    if not summary:
+        total_added = len(added_kill) + len(added_fail) + len(added_hype)
+        summary = (
+            f"Sanitized keywords (+{total_added} clean terms) and distilled "
+            f"{len(false_positive_rules)} false-positive guardrail(s) from {len(reject_reasons)} critique(s)."
+        )
+
+    payload = {
+        "kill_keywords": kill_kws,
+        "fail_keywords": fail_kws,
+        "hype_keywords": hype_kws,
+        "false_positive_rules": false_positive_rules,
+    }
+    agent_record = {
+        "id": "context_critic",
+        "name": "Context & Transcript Critic",
+        "status": "completed",
+        "used_llm": used_llm,
+        "summary": summary,
+        "output": {
+            "added_kill_keywords": added_kill,
+            "added_fail_keywords": added_fail,
+            "added_hype_keywords": added_hype,
+            "false_positive_rules": false_positive_rules,
+            "reject_reasons_reviewed": len(reject_reasons),
+        },
+    }
+    return payload, agent_record
+
+
+def _run_agent_3_rubric_architect(
+    current_parsed: dict[str, Any],
+    new_version: int,
+    agent1_params: dict[str, Any],
+    agent2_payload: dict[str, Any],
+    agent1_record: dict[str, Any],
+    agent2_record: dict[str, Any],
+    ollama_url: Optional[str],
+    model_name: Optional[str],
+    cancel_event: Optional[threading.Event],
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    """Agent 3: Synthesize Agents 1 & 2 into a complete clamped proposed_markdown skill."""
+    proposed_params = dict(current_parsed)
+    proposed_params["version"] = new_version
+    for k in _WEIGHT_KEYS:
+        proposed_params[k] = agent1_params[k]
+    for k in ("audio_threshold_db", "audio_min_gap_s", "clip_pre_pad_s"):
+        if k in agent1_params:
+            proposed_params[k] = agent1_params[k]
+    for lk in _LIST_KEYS:
+        proposed_params[lk] = list(agent2_payload[lk])
+
+    pref_lines = [
+        "## Learned Creator Preferences",
+        f"_Revised in v{new_version} via 4-Agent Skill Revision Loop_",
+        (
+            f"- Signal weights: audio {proposed_params['audio_weight']:.2f}, "
+            f"motion {proposed_params['motion_weight']:.2f}, "
+            f"scene {proposed_params['scene_weight']:.2f}, "
+            f"reaction {proposed_params['reaction_weight']:.2f}."
+        ),
+    ]
+    for finding in (agent1_record["output"].get("findings") or [])[:4]:
+        pref_lines.append(f"- Signal audit: {finding}")
+    for rule in (agent2_payload.get("false_positive_rules") or [])[:5]:
+        pref_lines.append(f"- False-positive rule: {rule}")
+
+    learned_section = "\n".join(pref_lines)
+    used_llm = False
+    summary = f"Synthesized v{new_version} skill frontmatter and Learned Creator Preferences rubric."
+
+    if ollama_url and model_name:
+        sys_prompt = (
+            "You are Agent 3 (Rubric Architect) in a 4-agent skill revision loop. "
+            "Write crisp Markdown bullet points (no heading) for the `## Learned Creator Preferences` "
+            "section synthesizing Agent 1's weight changes and Agent 2's false-positive rules. "
+            'Respond ONLY with valid JSON: {"learned_preferences_md": str, "summary": str}'
+        )
+        user_prompt = json.dumps({
+            "game_name": current_parsed["game_name"],
+            "new_version": new_version,
+            "agent1_summary": agent1_record["summary"],
+            "agent1_weights": agent1_record["output"]["proposed_weights"],
+            "agent2_summary": agent2_record["summary"],
+            "false_positive_rules": agent2_payload["false_positive_rules"],
+        }, indent=2)
+        try:
+            raw = _call_ollama_text(
+                ollama_url, model_name, sys_prompt, user_prompt,
+                json_mode=True, timeout_s=45, cancel_event=cancel_event,
+            )
+            obj = _extract_json_object(raw)
+            if obj:
+                pref_md = str(obj.get("learned_preferences_md") or "").strip()
+                if pref_md:
+                    if not pref_md.startswith("## Learned Creator Preferences"):
+                        learned_section = (
+                            f"## Learned Creator Preferences\n"
+                            f"_Revised in v{new_version} via 4-Agent Skill Revision Loop ({model_name})_\n\n"
+                            f"{pref_md}"
+                        )
+                    else:
+                        learned_section = pref_md
+                llm_sum = str(obj.get("summary") or "").strip()
+                if llm_sum:
+                    summary = llm_sum
+                used_llm = True
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+
+    new_body = _upsert_markdown_section(
+        str(current_parsed.get("body") or ""),
+        "## Learned Creator Preferences",
+        learned_section,
+    )
+    proposed_markdown = render_game_skill_markdown(proposed_params, body=new_body)
+    proposed_parsed = parse_game_skill(proposed_markdown)
+
+    agent_record = {
+        "id": "rubric_architect",
+        "name": "Rubric Architect",
+        "status": "completed",
+        "used_llm": used_llm,
+        "summary": summary,
+        "output": {
+            "proposed_version": proposed_parsed["version"],
+            "body_length": len(proposed_parsed.get("body") or ""),
+            "has_learned_preferences": "## Learned Creator Preferences" in proposed_markdown,
+        },
+    }
+    return proposed_markdown, proposed_parsed, agent_record
+
+
+def _run_agent_4_accuracy_judge(
+    current_parsed: dict[str, Any],
+    proposed_parsed: dict[str, Any],
+    graded_clips: list[dict[str, Any]],
+    ollama_url: Optional[str],
+    model_name: Optional[str],
+    cancel_event: Optional[threading.Event],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Agent 4: Backtest current vs proposed YAML weights on graded_clips and report exact accuracy delta."""
+    threshold = 0.50
+    evaluated = 0
+    before_correct = 0
+    after_correct = 0
+
+    for clip in graded_clips:
+        grade = _classify_clip_grade(clip)
+        if grade is None:
+            continue
+        evaluated += 1
+        want_approved = grade == "approved"
+        s_before = _score_clip_with_skill(clip, current_parsed)
+        s_after = _score_clip_with_skill(clip, proposed_parsed)
+        if (s_before >= threshold) == want_approved:
+            before_correct += 1
+        if (s_after >= threshold) == want_approved:
+            after_correct += 1
+
+    if evaluated > 0:
+        before_pct = round((before_correct / evaluated) * 100.0, 1)
+        after_pct = round((after_correct / evaluated) * 100.0, 1)
+        delta_pct = round(after_pct - before_pct, 1)
+        if delta_pct > 0:
+            verdict = "improved"
+        elif delta_pct < 0:
+            verdict = "regressed"
+        else:
+            verdict = "neutral"
+    else:
+        before_pct = 0.0
+        after_pct = 0.0
+        delta_pct = 0.0
+        verdict = "no_data"
+
+    backtest = {
+        "before_accuracy_pct": before_pct,
+        "after_accuracy_pct": after_pct,
+        "delta_pct": delta_pct,
+        "evaluated_clips": evaluated,
+        "before_correct": before_correct,
+        "after_correct": after_correct,
+        "verdict": verdict,
+    }
+
+    used_llm = False
+    if evaluated == 0:
+        summary = "No graded clips supplied for backtest; proposed revision passed static schema and hygiene checks."
+    else:
+        summary = (
+            f"Backtested {evaluated} graded clip(s): accuracy moved from {before_pct:.1f}% "
+            f"to {after_pct:.1f}% ({delta_pct:+.1f}%, verdict: {verdict})."
+        )
+
+    if ollama_url and model_name and evaluated > 0:
+        sys_prompt = (
+            "You are Agent 4 (Backtest Accuracy Judge). Summarize the exact backtest metrics in 1 concise sentence "
+            "without altering any numbers. Respond ONLY with valid JSON: {\"summary\": str}"
+        )
+        user_prompt = json.dumps({
+            "game_name": proposed_parsed["game_name"],
+            "backtest": backtest,
+        }, indent=2)
+        try:
+            raw = _call_ollama_text(
+                ollama_url, model_name, sys_prompt, user_prompt,
+                json_mode=True, timeout_s=30, cancel_event=cancel_event,
+            )
+            obj = _extract_json_object(raw)
+            if obj and str(obj.get("summary") or "").strip():
+                summary = str(obj["summary"]).strip()
+                used_llm = True
+        except InterruptedError:
+            raise
+        except Exception:
+            pass
+
+    agent_record = {
+        "id": "accuracy_judge",
+        "name": "Backtest Accuracy Judge",
+        "status": "completed",
+        "used_llm": used_llm,
+        "summary": summary,
+        "output": dict(backtest),
+    }
+    return backtest, agent_record
+
+
+def run_agentic_skill_revision(
+    game_id: str,
+    current_markdown: str,
+    feedback_summary: Optional[dict] = None,
+    graded_clips: Optional[list[dict]] = None,
+    ollama_url: Optional[str] = None,
+    ollama_model: str = "qwen3:8b",
+    cancel_event: Optional[threading.Event] = None,
+) -> dict[str, Any]:
+    """Run the 4-Agent Circular Skill Revision Loop (Signal Auditor -> Context Critic ->
+    Rubric Architect -> Backtest Accuracy Judge) with local Ollama or deterministic fallback."""
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Cancelled by user")
+
+    if (current_markdown or "").strip():
+        current_parsed = parse_game_skill(current_markdown)
+        slug = _slugify_game_id(game_id or current_parsed.get("game_id"))
+        current_parsed["game_id"] = slug
+        normalized_current_md = render_game_skill_markdown(current_parsed)
+        current_parsed = parse_game_skill(normalized_current_md)
+    else:
+        preset = get_preset_game_skill(game_id)
+        current_parsed = preset["parsed"]
+        slug = current_parsed["game_id"]
+        normalized_current_md = preset["markdown"]
+
+    current_version = int(current_parsed.get("version", 1))
+    proposed_version = current_version + 1
+    fb = dict(feedback_summary) if isinstance(feedback_summary, dict) else {}
+    clips_list = [c for c in (graded_clips or []) if isinstance(c, dict)]
+
+    resolved_model: Optional[str] = None
+    if ollama_url:
+        from .llm_scorer import _check_ollama_model
+        resolved_model = _check_ollama_model(ollama_url, ollama_model)
+
+    def _run_pipeline() -> dict[str, Any]:
+        agent1_params, agent1_rec = _run_agent_1_signal_auditor(
+            current_parsed, fb, clips_list, ollama_url, resolved_model, cancel_event,
+        )
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled by user")
+
+        agent2_payload, agent2_rec = _run_agent_2_context_critic(
+            current_parsed, fb, clips_list, ollama_url, resolved_model, cancel_event,
+        )
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled by user")
+
+        proposed_md, proposed_parsed, agent3_rec = _run_agent_3_rubric_architect(
+            current_parsed, proposed_version, agent1_params, agent2_payload,
+            agent1_rec, agent2_rec, ollama_url, resolved_model, cancel_event,
+        )
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("Cancelled by user")
+
+        backtest, agent4_rec = _run_agent_4_accuracy_judge(
+            current_parsed, proposed_parsed, clips_list, ollama_url, resolved_model, cancel_event,
+        )
+
+        weight_diff: dict[str, dict[str, float]] = {}
+        for wk in _WEIGHT_KEYS:
+            b = round(float(current_parsed.get(wk, 0.0)), 4)
+            a = round(float(proposed_parsed.get(wk, 0.0)), 4)
+            weight_diff[wk] = {"before": b, "after": a, "delta": round(a - b, 4)}
+
+        keyword_diff: dict[str, dict[str, list[str]]] = {}
+        for lk in _LIST_KEYS:
+            before_set = set(current_parsed.get(lk) or [])
+            after_set = set(proposed_parsed.get(lk) or [])
+            keyword_diff[lk] = {
+                "added": sorted(after_set - before_set),
+                "removed": sorted(before_set - after_set),
+            }
+
+        agents = [agent1_rec, agent2_rec, agent3_rec, agent4_rec]
+        used_llm = any(bool(a.get("used_llm")) for a in agents)
+
+        return {
+            "game_id": slug,
+            "current_version": current_version,
+            "proposed_version": int(proposed_parsed.get("version", proposed_version)),
+            "current_markdown": normalized_current_md,
+            "proposed_markdown": proposed_md,
+            "weight_diff": weight_diff,
+            "keyword_diff": keyword_diff,
+            "agents": agents,
+            "backtest": backtest,
+            "used_llm": used_llm,
+        }
+
+    if ollama_url and resolved_model:
+        from .gpu_gate import acquire_gpu_stage
+        with acquire_gpu_stage("ollama", ollama_url=ollama_url, cancel_event=cancel_event):
+            return _run_pipeline()
+    return _run_pipeline()

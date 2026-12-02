@@ -71,6 +71,7 @@ class DetectRequest(BaseModel):
     caption_color_mode: str = "simple"
     custom_glossary: Optional[str] = None
     proofread_captions: bool = True
+    enable_ocr: bool = True
 
 
 class DetectResponse(BaseModel):
@@ -209,6 +210,7 @@ def _detect_kwargs(req: DetectRequest, **extra) -> dict:
         "caption_color_mode": req.caption_color_mode,
         "custom_glossary": req.custom_glossary,
         "proofread_captions": req.proofread_captions,
+        "enable_ocr": req.enable_ocr,
     }
     payload.update(extra)
     return payload
@@ -780,6 +782,17 @@ class SkillEvolveRequest(BaseModel):
     ollama_model: str = "qwen3:8b"
 
 
+class AgenticSkillReviseRequest(BaseModel):
+    game_id: str
+    current_markdown: Optional[str] = None
+    current_skill_md: Optional[str] = None
+    feedback_summary: Optional[dict] = None
+    feedback_context: Optional[dict] = None
+    graded_clips: Optional[list[dict]] = None
+    ollama_url: Optional[str] = None
+    ollama_model: str = "qwen3:8b"
+
+
 class CompileRequest(BaseModel):
     clip_paths: list[str]
     output_path: str
@@ -868,6 +881,30 @@ async def evolve_skill_endpoint(req: SkillEvolveRequest):
     if inspect.iscoroutinefunction(evolve_game_skill):
         return await evolve_game_skill(**kwargs)
     return await asyncio.to_thread(evolve_game_skill, **kwargs)
+
+
+@app.post("/skills/agentic-revise", dependencies=[Depends(verify_token)])
+async def agentic_revise_skill_endpoint(req: AgenticSkillReviseRequest):
+    import asyncio
+    from detection.game_skills import run_agentic_skill_revision
+
+    current_md = req.current_markdown if req.current_markdown is not None else (req.current_skill_md or "")
+    fb_summary = req.feedback_summary if req.feedback_summary is not None else req.feedback_context
+
+    kwargs = _filter_kwargs_for_callable(
+        run_agentic_skill_revision,
+        {
+            "game_id": req.game_id,
+            "current_markdown": current_md,
+            "feedback_summary": fb_summary,
+            "graded_clips": req.graded_clips,
+            "ollama_url": req.ollama_url,
+            "ollama_model": req.ollama_model,
+        },
+    )
+    if inspect.iscoroutinefunction(run_agentic_skill_revision):
+        return await run_agentic_skill_revision(**kwargs)
+    return await asyncio.to_thread(run_agentic_skill_revision, **kwargs)
 
 
 @app.post("/compile", dependencies=[Depends(verify_token)])

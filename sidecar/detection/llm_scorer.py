@@ -416,6 +416,9 @@ def _format_clip_spec(clip: dict, telemetry_events: Optional[list[dict]] = None)
     tel_labels = _overlapping_telemetry_labels(clip, telemetry_events)
     if tel_labels:
         lines.append(f"Verified game telemetry: {', '.join(tel_labels[:6])}")
+    ocr_text = str(clip.get("ocr_text") or "").strip()
+    if ocr_text:
+        lines.append(f"On-screen HUD OCR text: {ocr_text[:300]}")
     lines.append(f"Spoken voice transcript: {transcript if transcript else '(no clear speech detected)'}")
     if ext_transcript:
         lines.append(f"Extended surrounding transcript (for cut timing & context):\n{ext_transcript}")
@@ -770,6 +773,14 @@ def _apply_llm_result_to_clip(
 
     mood_fit_raw = llm.get("mood_fit")
     mood_fit = mood_fit_raw if isinstance(mood_fit_raw, dict) else {}
+    raw_tel = clip.get("telemetry_events")
+    medal_events = [
+        ev for ev in raw_tel
+        if isinstance(ev, dict) and (
+            str(ev.get("source") or "").lower() == "medal"
+            or str(ev.get("event_type") or "").lower() == "medal_bookmark"
+        )
+    ] if isinstance(raw_tel, list) else []
     rationale_obj = {
         "what_happened": str(llm.get("what_happened") or "").strip(),
         "why_scored": str(llm.get("why_scored") or "").strip(),
@@ -785,6 +796,9 @@ def _apply_llm_result_to_clip(
         "montage_role": montage_role,
         "chain_with_next": clip["chain_with_next"],
         "edit_plan": normalized_plan,
+        "ocr_text": str(clip.get("ocr_text") or "").strip(),
+        "ocr_flags": clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else None,
+        "medal_events": medal_events,
         "llm_model": model_name,
         "skill_name": skill_name or "Default Gaming",
         "llm_prompt": sent_prompt,

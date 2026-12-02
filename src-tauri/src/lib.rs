@@ -2727,6 +2727,307 @@ fn get_pending_counts_by_game(
     clipper::clips::get_pending_counts_by_game(&state.db)
 }
 
+struct ClearPendingQueueResult {
+    cleared_clips: usize,
+    source_videos: Vec<String>,
+}
+
+fn normalize_path_key(path: &str) -> String {
+    let normalized = path.trim().replace('\\', "/");
+    let stripped = normalized.strip_prefix("//?/").unwrap_or(&normalized);
+    stripped.to_lowercase()
+}
+
+fn clear_pending_review_queue_in_db(
+    db: &Database,
+    app_data_dir: &std::path::Path,
+    game_id: Option<&str>,
+) -> Result<ClearPendingQueueResult, String> {
+    let filtered_game = game_id
+        .map(str::trim)
+        .filter(|g| !g.is_empty());
+
+    struct PendingRow {
+        id: String,
+        source_video: String,
+        clip_path: Option<String>,
+        edited_clip_path: Option<String>,
+        thumbnail_path: Option<String>,
+    }
+
+    let pending_rows: Vec<PendingRow> = {
+        let conn = db.conn()?;
+        if let Some(gid) = filtered_game {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, source_video, clip_path, edited_clip_path, thumbnail_path \
+                     FROM clips \
+                     WHERE status IN ('detected', 'scored') AND LOWER(game_id) = LOWER(?1)",
+                )
+                .map_err(|e| format!("DB error: {}", e))?;
+            let rows = stmt
+                .query_map(rusqlite::params![gid], |row| {
+                    Ok(PendingRow {
+                        id: row.get(0)?,
+                        source_video: row.get(1)?,
+                        clip_path: row.get(2)?,
+                        edited_clip_path: row.get(3)?,
+                        thumbnail_path: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("Query error: {}", e))?;
+            rows.filter_map(|r| r.ok()).collect()
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, source_video, clip_path, edited_clip_path, thumbnail_path \
+                     FROM clips \
+                     WHERE status IN ('detected', 'scored')",
+                )
+                .map_err(|e| format!("DB error: {}", e))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok(PendingRow {
+                        id: row.get(0)?,
+                        source_video: row.get(1)?,
+                        clip_path: row.get(2)?,
+                        edited_clip_path: row.get(3)?,
+                        thumbnail_path: row.get(4)?,
+                    })
+                })
+                .map_err(|e| format!("Query error: {}", e))?;
+            rows.filter_map(|r| r.ok()).collect()
+        }
+    };
+
+    if pending_rows.is_empty() {
+        return Ok(ClearPendingQueueResult {
+            cleared_clips: 0,
+            source_videos: Vec::new(),
+        });
+    }
+
+    let mut source_videos: Vec<String> = Vec::new();
+    let mut seen_existing: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut checkpoint_match_keys: std::collections::HashSet<String> =
+        std::collections::HashSet::new();
+    let mut files_to_remove: Vec<PathBuf> = Vec::new();
+
+    for row in &pending_rows {
+        let sv_trimmed = row.source_video.trim();
+        if !sv_trimmed.is_empty() {
+            let key = normalize_path_key(sv_trimmed);
+            checkpoint_match_keys.insert(key.clone());
+            if let Ok(canon) = std::fs::canonicalize(sv_trimmed) {
+                checkpoint_match_keys.insert(normalize_path_key(&canon.to_string_lossy()));
+            }
+            if std::path::Path::new(sv_trimmed).exists() && seen_existing.insert(key) {
+                source_videos.push(sv_trimmed.to_string());
+            }
+        }
+
+        if let Some(ref cp) = row.clip_path {
+            let t = cp.trim();
+            if !t.is_empty() {
+                files_to_remove.push(PathBuf::from(t));
+                if t.len() > 4 && t[t.len() - 4..].eq_ignore_ascii_case(".mp4") {
+                    let ai_edit = format!("{}_ai_edit.mp4", &t[..t.len() - 4]);
+                    files_to_remove.push(PathBuf::from(ai_edit));
+                }
+            }
+        }
+        if let Some(ref ep) = row.edited_clip_path {
+            let t = ep.trim();
+            if !t.is_empty() {
+                files_to_remove.push(PathBuf::from(t));
+            }
+        }
+        if let Some(ref tp) = row.thumbnail_path {
+            let t = tp.trim();
+            if !t.is_empty() {
+                files_to_remove.push(PathBuf::from(t));
+            }
+        }
+    }
+
+    // Delete ONLY the collected pending clip IDs and their child rows — never approved/rejected/posted!
+    {
+        let conn = db.conn()?;
+        for row in &pending_rows {
+            let cid = &row.id;
+            conn.execute(
+                "DELETE FROM clip_signals WHERE clip_id = ?1",
+                rusqlite::params![cid],
+            )
+            .map_err(|e| format!("Failed to delete clip_signals: {}", e))?;
+            conn.execute(
+                "DELETE FROM clip_scores WHERE clip_id = ?1",
+                rusqlite::params![cid],
+            )
+            .map_err(|e| format!("Failed to delete clip_scores: {}", e))?;
+            conn.execute(
+                "DELETE FROM clip_feedback WHERE clip_id = ?1",
+                rusqlite::params![cid],
+            )
+            .map_err(|e| format!("Failed to delete clip_feedback: {}", e))?;
+            conn.execute(
+                "DELETE FROM distribution_log WHERE clip_id = ?1",
+                rusqlite::params![cid],
+            )
+            .map_err(|e| format!("Failed to delete distribution_log: {}", e))?;
+            conn.execute(
+                "DELETE FROM compositions WHERE clip_id = ?1",
+                rusqlite::params![cid],
+            )
+            .map_err(|e| format!("Failed to delete compositions: {}", e))?;
+            let _ = conn.execute(
+                "DELETE FROM clip_feature_snapshots WHERE clip_id = ?1",
+                rusqlite::params![cid],
+            );
+            conn.execute(
+                "DELETE FROM clips WHERE id = ?1",
+                rusqlite::params![cid],
+            )
+            .map_err(|e| format!("Failed to delete pending clip: {}", e))?;
+        }
+    }
+
+    // Best-effort removal of deleted pending clip artifacts from disk
+    let mut seen_files: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for path in files_to_remove {
+        let key = normalize_path_key(&path.to_string_lossy());
+        if seen_files.insert(key) && path.is_file() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    // Delete stale checkpoint JSON files matching cleared source videos so reprocessing runs fresh
+    let checkpoint_dir = app_data_dir.join("checkpoints");
+    if checkpoint_dir.is_dir() && !checkpoint_match_keys.is_empty() {
+        if let Ok(entries) = std::fs::read_dir(&checkpoint_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                if let Some(vp) = parsed.get("video_path").and_then(|v| v.as_str()) {
+                    let vp_key = normalize_path_key(vp);
+                    let canon_key = std::fs::canonicalize(vp)
+                        .ok()
+                        .map(|c| normalize_path_key(&c.to_string_lossy()));
+                    if checkpoint_match_keys.contains(&vp_key)
+                        || canon_key
+                            .as_ref()
+                            .is_some_and(|ck| checkpoint_match_keys.contains(ck))
+                    {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ClearPendingQueueResult {
+        cleared_clips: pending_rows.len(),
+        source_videos,
+    })
+}
+
+#[tauri::command]
+async fn clear_pending_review_queue(
+    game_id: Option<String>,
+    reprocess: bool,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let app_data_dir = state
+        .app_handle
+        .path()
+        .app_data_dir()
+        .unwrap_or_else(|_| PathBuf::from("."));
+
+    let cleared = clear_pending_review_queue_in_db(&state.db, &app_data_dir, game_id.as_deref())?;
+
+    let (requeued, queued_count) = if reprocess && !cleared.source_videos.is_empty() {
+        let batch_res =
+            process_batch_videos(cleared.source_videos.clone(), None, None, state).await?;
+        let count = batch_res
+            .get("queued")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        (count > 0, count)
+    } else {
+        (false, 0)
+    };
+
+    Ok(serde_json::json!({
+        "cleared_clips": cleared.cleared_clips,
+        "source_videos": cleared.source_videos,
+        "requeued": requeued,
+        "queued_count": queued_count,
+    }))
+}
+
+#[tauri::command]
+async fn suggest_review_note(
+    clip_id: String,
+    verdict: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let clip = clipper::clips::get_clip(&state.db, &clip_id)?;
+    let ollama_url = {
+        let v = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+        if v.trim().is_empty() {
+            "http://localhost:11434".to_string()
+        } else {
+            v
+        }
+    };
+    let ollama_model = read_ollama_model_pref(&state.db);
+
+    let sidecar = SIDECAR_STATE
+        .get()
+        .ok_or_else(|| "Sidecar is not running; cannot suggest review note.".to_string())?;
+
+    let body = serde_json::json!({
+        "clip_id": &clip.id,
+        "verdict": &verdict,
+        "title": &clip.title,
+        "game_id": &clip.game_id,
+        "composite_score": clip.composite_score,
+        "transcript": &clip.transcript,
+        "rationale": &clip.rationale,
+        "duration_ms": clip.duration_ms,
+        "ollama_url": &ollama_url,
+        "ollama_model": &ollama_model,
+    });
+
+    clipper::sidecar::sidecar_request(sidecar, "POST", "/clips/suggest-review-note", Some(body))
+        .await
+}
+
+#[tauri::command]
+async fn analyze_montage_music(music_path: String) -> Result<serde_json::Value, String> {
+    let trimmed = music_path.trim();
+    if trimmed.is_empty() {
+        return Err("music_path is required".to_string());
+    }
+    let sidecar = SIDECAR_STATE
+        .get()
+        .ok_or_else(|| "Sidecar is not running; cannot analyze montage music.".to_string())?;
+
+    let body = serde_json::json!({
+        "music_path": trimmed,
+    });
+
+    clipper::sidecar::sidecar_request(sidecar, "POST", "/audio/analyze-music", Some(body)).await
+}
+
 #[tauri::command]
 fn save_clip_edited_path(
     clip_id: String,
@@ -6958,6 +7259,9 @@ pub fn run() {
             get_clip_status_counts,
             list_pending_review_clips,
             get_pending_counts_by_game,
+            clear_pending_review_queue,
+            suggest_review_note,
+            analyze_montage_music,
             save_clip_edited_path,
             get_clip,
             update_clip_status,
@@ -7595,6 +7899,187 @@ mod job_lifecycle_tests {
         assert_eq!(history[2]["version"], 3);
         assert_eq!(history[2]["filename"], "league.md");
         assert!(history[2]["content"].as_str().unwrap().contains("League v3"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_pending_review_queue_deletes_only_filtered_pending_clips_and_preserves_reviewed() {
+        let dir = std::env::temp_dir().join(format!("gp_clear_queue_{}", uuid::Uuid::new_v4()));
+        let ckpt_dir = dir.join("checkpoints");
+        std::fs::create_dir_all(&ckpt_dir).unwrap();
+        let db = Database::open_in_memory().unwrap();
+
+        let lol_vod = dir.join("league_match.mp4");
+        let pubg_vod = dir.join("pubg_match.mp4");
+        let missing_vod = dir.join("deleted_match.mp4");
+        std::fs::write(&lol_vod, b"fake lol vod").unwrap();
+        std::fs::write(&pubg_vod, b"fake pubg vod").unwrap();
+
+        let lol_clip_file = dir.join("lol_pending_1.mp4");
+        let lol_edit_file = dir.join("lol_pending_1_ai_edit.mp4");
+        let lol_thumb_file = dir.join("lol_pending_1.jpg");
+        let lol_approved_file = dir.join("lol_approved.mp4");
+        std::fs::write(&lol_clip_file, b"clip").unwrap();
+        std::fs::write(&lol_edit_file, b"edit").unwrap();
+        std::fs::write(&lol_thumb_file, b"thumb").unwrap();
+        std::fs::write(&lol_approved_file, b"keep").unwrap();
+
+        let lol_ckpt = ckpt_dir.join("aaa111.json");
+        let pubg_ckpt = ckpt_dir.join("bbb222.json");
+        std::fs::write(
+            &lol_ckpt,
+            serde_json::json!({ "video_path": lol_vod.to_string_lossy().to_string() }).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &pubg_ckpt,
+            serde_json::json!({ "video_path": pubg_vod.to_string_lossy().to_string() }).to_string(),
+        )
+        .unwrap();
+
+        let make_clip = |id: &str,
+                         game: &str,
+                         status: &str,
+                         source: &std::path::Path,
+                         clip_path: Option<&std::path::Path>,
+                         thumb_path: Option<&std::path::Path>| {
+            clipper::clips::Clip {
+                id: id.to_string(),
+                session_id: None,
+                game_id: Some(game.to_string()),
+                source_video: source.to_string_lossy().to_string(),
+                clip_path: clip_path.map(|p| p.to_string_lossy().to_string()),
+                edited_clip_path: None,
+                start_time_ms: 0,
+                end_time_ms: 10_000,
+                duration_ms: Some(10_000),
+                status: status.to_string(),
+                composite_score: Some(72.0),
+                decima_confidence: Some(0.8),
+                thumbnail_path: thumb_path.map(|p| p.to_string_lossy().to_string()),
+                title: Some(id.to_string()),
+                transcript: None,
+                transcript_segments: None,
+                rationale: None,
+                mood_scores: None,
+                format_recommendation: None,
+                collection_theme: None,
+                created_at: chrono::Utc::now().to_rfc3339(),
+                medal_event_count: None,
+            }
+        };
+
+        // 3 pending League clips (2 referencing existing lol_vod, 1 referencing missing_vod)
+        clipper::clips::create_clip(
+            &db,
+            &make_clip(
+                "lol-p1",
+                "league",
+                "detected",
+                &lol_vod,
+                Some(&lol_clip_file),
+                Some(&lol_thumb_file),
+            ),
+        )
+        .unwrap();
+        clipper::clips::create_clip(
+            &db,
+            &make_clip("lol-p2", "League", "scored", &lol_vod, None, None),
+        )
+        .unwrap();
+        clipper::clips::create_clip(
+            &db,
+            &make_clip("lol-p3", "league", "scored", &missing_vod, None, None),
+        )
+        .unwrap();
+
+        // Approved & rejected League clips that MUST survive
+        clipper::clips::create_clip(
+            &db,
+            &make_clip(
+                "lol-app",
+                "league",
+                "approved",
+                &lol_vod,
+                Some(&lol_approved_file),
+                None,
+            ),
+        )
+        .unwrap();
+        clipper::clips::create_clip(
+            &db,
+            &make_clip("lol-rej", "league", "rejected", &lol_vod, None, None),
+        )
+        .unwrap();
+
+        // Pending PUBG clip that MUST survive when filtering by league
+        clipper::clips::create_clip(
+            &db,
+            &make_clip("pubg-p1", "pubg", "scored", &pubg_vod, None, None),
+        )
+        .unwrap();
+
+        // Attach signals & feedback to verify pending child rows are cleaned and reviewed feedback survives
+        {
+            let conn = db.conn().unwrap();
+            conn.execute(
+                "INSERT INTO clip_signals (id, clip_id, signal_type, signal_value, timestamp_ms) VALUES ('sig-1', 'lol-p1', 'audio', 0.9, 5000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clip_feedback (id, clip_id, action, rationale_agreed, written_reason) VALUES ('fb-app', 'lol-app', 'approve', 1, 'great play')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO clip_feedback (id, clip_id, action, rationale_agreed, written_reason) VALUES ('fb-rej', 'lol-rej', 'reject', 0, 'too quiet')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let res = clear_pending_review_queue_in_db(&db, &dir, Some("league")).unwrap();
+        assert_eq!(res.cleared_clips, 3);
+        assert_eq!(
+            res.source_videos,
+            vec![lol_vod.to_string_lossy().to_string()],
+            "should return deduplicated existing source videos only"
+        );
+
+        // Pending clip files & matching checkpoint deleted
+        assert!(!lol_clip_file.exists());
+        assert!(!lol_edit_file.exists());
+        assert!(!lol_thumb_file.exists());
+        assert!(!lol_ckpt.exists());
+
+        // Approved clip file & unrelated PUBG checkpoint preserved
+        assert!(lol_approved_file.exists());
+        assert!(pubg_ckpt.exists());
+
+        // DB state: pending League clips deleted, approved/rejected League & pending PUBG preserved
+        assert!(clipper::clips::get_clip(&db, "lol-p1").is_err());
+        assert!(clipper::clips::get_clip(&db, "lol-p2").is_err());
+        assert!(clipper::clips::get_clip(&db, "lol-p3").is_err());
+        assert_eq!(clipper::clips::get_clip(&db, "lol-app").unwrap().status, "approved");
+        assert_eq!(clipper::clips::get_clip(&db, "lol-rej").unwrap().status, "rejected");
+        assert_eq!(clipper::clips::get_clip(&db, "pubg-p1").unwrap().status, "scored");
+
+        let conn = db.conn().unwrap();
+        let fb_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM clip_feedback", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fb_count, 2, "approved & rejected feedback must be preserved");
+
+        let sig_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM clip_signals WHERE clip_id = 'lol-p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(sig_count, 0, "deleted pending clip signals must be removed");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

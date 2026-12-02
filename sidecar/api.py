@@ -1021,6 +1021,44 @@ class RankerTrainRequest(BaseModel):
     groups: Optional[list[str]] = None
 
 
+class SuggestReviewNoteRequest(BaseModel):
+    clip: dict
+    verdict: str = "reject"
+    ollama_url: Optional[str] = None
+    ollama_model: str = "qwen3:8b"
+
+
+class AnalyzeMusicRequest(BaseModel):
+    music_path: str
+
+
+@app.post("/clips/suggest-review-note", dependencies=[Depends(verify_token)])
+async def suggest_review_note_endpoint(req: SuggestReviewNoteRequest):
+    import asyncio
+    from detection.llm_scorer import suggest_review_note
+
+    return await asyncio.to_thread(
+        suggest_review_note,
+        clip=req.clip,
+        verdict=req.verdict,
+        ollama_url=req.ollama_url,
+        ollama_model=req.ollama_model,
+    )
+
+
+@app.post("/audio/analyze-music", dependencies=[Depends(verify_token)])
+async def analyze_music_endpoint(req: AnalyzeMusicRequest):
+    import asyncio
+    from processing.compilation import analyze_music_track
+
+    try:
+        return await asyncio.to_thread(analyze_music_track, req.music_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.post("/eval/backtest", dependencies=[Depends(verify_token)])
 async def eval_backtest_endpoint(req: EvalBacktestRequest):
     import asyncio

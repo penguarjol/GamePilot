@@ -5,6 +5,14 @@ use std::collections::HashMap;
 const MAX_AUDIENCE_FOLLOWERS: u64 = 5_000_000;
 const CACHE_TTL_DAYS: i64 = 7;
 
+fn default_montage_cut_len_s() -> f64 {
+    3.5
+}
+
+fn default_montage_bpm_range() -> String {
+    "120-140 BPM".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViralBenchmark {
     pub game_id: String,
@@ -15,6 +23,12 @@ pub struct ViralBenchmark {
     pub trending_topics: Vec<String>,
     pub sample_count: usize,
     pub fetched_at: String,
+    #[serde(default = "default_montage_cut_len_s")]
+    pub montage_cut_len_s: f64,
+    #[serde(default = "default_montage_bpm_range")]
+    pub montage_bpm_range: String,
+    #[serde(default)]
+    pub montage_patterns: Vec<String>,
 }
 
 fn normalize_game_key(game_id: &str) -> String {
@@ -77,6 +91,14 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 3.2,
+            montage_bpm_range: "128-145 BPM".into(),
+            montage_patterns: vec![
+                "Sync kill impact to bass drop".into(),
+                "0.5s pre-kill anticipation ramp".into(),
+                "Cut on beat every 2-4 bars".into(),
+                "Flash/ult combo hard-cut into pentakill payoff".into(),
+            ],
         },
         "pubg" => ViralBenchmark {
             game_id: key,
@@ -101,6 +123,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 3.8,
+            montage_bpm_range: "120-138 BPM".into(),
+            montage_patterns: vec![
+                "Sync bolt-action shot & headshot knock to bass drop".into(),
+                "0.6s scope-in anticipation ramp".into(),
+                "Cut on beat between squad wipes and vehicle flips".into(),
+            ],
         },
         "tft" => ViralBenchmark {
             game_id: key,
@@ -125,6 +154,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 4.0,
+            montage_bpm_range: "110-128 BPM".into(),
+            montage_patterns: vec![
+                "Sync 3-star 5-cost star-up flash to beat drop".into(),
+                "Quick-cut rolldown shop hits on every bar".into(),
+                "Hold 2s on board-wipe cast payoff".into(),
+            ],
         },
         "tarkov" => ViralBenchmark {
             game_id: key,
@@ -149,6 +185,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 3.6,
+            montage_bpm_range: "118-135 BPM".into(),
+            montage_patterns: vec![
+                "Sync head-eyes one-tap to heavy percussion hit".into(),
+                "0.5s ADS/peek anticipation before drop".into(),
+                "Cut on beat into loot-check or extract flex".into(),
+            ],
         },
         "cs2" => ViralBenchmark {
             game_id: key,
@@ -173,6 +216,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 2.8,
+            montage_bpm_range: "128-150 BPM".into(),
+            montage_patterns: vec![
+                "Sync Deagle/AWP one-tap impact to bass drop".into(),
+                "0.4s flick anticipation ramp".into(),
+                "Cut on beat every 2 bars across multi-kill chains".into(),
+            ],
         },
         "valorant" => ViralBenchmark {
             game_id: key,
@@ -197,6 +247,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 2.8,
+            montage_bpm_range: "128-150 BPM".into(),
+            montage_patterns: vec![
+                "Sync kill banner sound & finisher to bass drop".into(),
+                "0.4s pre-flick velocity ramp".into(),
+                "Cut on beat every 2-4 bars with agent ult transitions".into(),
+            ],
         },
         "minecraft" => ViralBenchmark {
             game_id: key,
@@ -221,6 +278,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 3.4,
+            montage_bpm_range: "120-140 BPM".into(),
+            montage_patterns: vec![
+                "Sync MLG water bucket / clutch landing to beat drop".into(),
+                "Quick-cut PvP combos on every 2 bars".into(),
+                "Hold brief reaction beat after trap payoff".into(),
+            ],
         },
         "arc-raiders" => ViralBenchmark {
             game_id: key,
@@ -244,6 +308,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 3.5,
+            montage_bpm_range: "124-142 BPM".into(),
+            montage_patterns: vec![
+                "Sync ARC boss break & squad wipe to synth drop".into(),
+                "0.5s pre-breach anticipation ramp".into(),
+                "Cut on beat between extraction firefights".into(),
+            ],
         },
         _ => ViralBenchmark {
             game_id: if key.is_empty() { "generic".into() } else { key.clone() },
@@ -271,6 +342,13 @@ pub fn builtin_viral_benchmark(game_id: &str) -> ViralBenchmark {
             ],
             sample_count: 10,
             fetched_at: now,
+            montage_cut_len_s: 3.5,
+            montage_bpm_range: "120-140 BPM".into(),
+            montage_patterns: vec![
+                "Sync kill impact to bass drop".into(),
+                "0.5s pre-kill anticipation ramp".into(),
+                "Cut on beat every 2-4 bars".into(),
+            ],
         },
     }
 }
@@ -395,6 +473,34 @@ pub fn parse_reddit_listing(
         (compute_median(&mut durations) * 10.0).round() / 10.0
     };
 
+    let mut montage_patterns = builtin.montage_patterns;
+    let mut extracted_edits = 0usize;
+    for (_, title, _, flair) in &posts {
+        if extracted_edits >= 2 {
+            break;
+        }
+        let title_low = title.to_lowercase();
+        let flair_low = flair.as_deref().unwrap_or("").to_lowercase();
+        let is_montage_post = [
+            "montage",
+            "fragmovie",
+            "edit",
+            "compilation",
+            "beat sync",
+            "synced",
+        ]
+        .iter()
+        .any(|kw| title_low.contains(kw) || flair_low.contains(kw));
+        if is_montage_post {
+            let short: String = title.chars().take(72).collect();
+            let note = format!("Trending edit: {}", short);
+            if !montage_patterns.contains(&note) {
+                montage_patterns.push(note);
+                extracted_edits += 1;
+            }
+        }
+    }
+
     Ok(ViralBenchmark {
         game_id: normalize_game_key(game_id),
         source: format!("reddit:r/{}", subreddit),
@@ -404,6 +510,9 @@ pub fn parse_reddit_listing(
         trending_topics,
         sample_count: posts.len(),
         fetched_at: chrono::Utc::now().to_rfc3339(),
+        montage_cut_len_s: builtin.montage_cut_len_s,
+        montage_bpm_range: builtin.montage_bpm_range,
+        montage_patterns,
     })
 }
 
@@ -585,23 +694,27 @@ pub fn parse_scrapebadger_videos(
         .map(|h| h.trim_start_matches('#').to_string())
         .collect();
 
+    let builtin = builtin_viral_benchmark(game_id);
     Ok(ViralBenchmark {
         game_id: normalize_game_key(game_id),
         source: "scrapebadger".into(),
         median_duration_s,
         top_hooks: if top_hooks.is_empty() {
-            builtin_viral_benchmark(game_id).top_hooks
+            builtin.top_hooks
         } else {
             top_hooks
         },
         hashtags: if hashtags.is_empty() {
-            builtin_viral_benchmark(game_id).hashtags
+            builtin.hashtags
         } else {
             hashtags
         },
         trending_topics,
         sample_count: scored.len(),
         fetched_at: chrono::Utc::now().to_rfc3339(),
+        montage_cut_len_s: builtin.montage_cut_len_s,
+        montage_bpm_range: builtin.montage_bpm_range,
+        montage_patterns: builtin.montage_patterns,
     })
 }
 
@@ -668,6 +781,7 @@ pub async fn fetch_scrapebadger_viral_benchmark(
 
 pub fn load_cached_viral_benchmark(db: &Database, game_id: &str) -> Option<ViralBenchmark> {
     let key = normalize_game_key(game_id);
+    let builtin = builtin_viral_benchmark(&key);
     let conn = db.conn().ok()?;
     conn.query_row(
         "SELECT game_id, source, median_duration_s, top_hooks_json, hashtags_json, trending_topics_json, sample_count, fetched_at \
@@ -692,6 +806,9 @@ pub fn load_cached_viral_benchmark(db: &Database, game_id: &str) -> Option<Viral
                     .unwrap_or_default(),
                 sample_count: row.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0) as usize,
                 fetched_at: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                montage_cut_len_s: builtin.montage_cut_len_s,
+                montage_bpm_range: builtin.montage_bpm_range.clone(),
+                montage_patterns: builtin.montage_patterns.clone(),
             })
         },
     )
@@ -867,6 +984,9 @@ mod tests {
             trending_topics: vec!["snipes".into()],
             sample_count: 12,
             fetched_at: chrono::Utc::now().to_rfc3339(),
+            montage_cut_len_s: 3.8,
+            montage_bpm_range: "120-138 BPM".into(),
+            montage_patterns: vec!["Sync bolt-action shot to drop".into()],
         };
         save_viral_benchmark(&db, &initial).unwrap();
 
@@ -877,5 +997,66 @@ mod tests {
         assert_eq!(cached.source, "scrapebadger");
         assert_eq!(cached.median_duration_s, 21.5);
         assert_eq!(cached.sample_count, 12);
+        assert_eq!(cached.montage_cut_len_s, 3.8);
+        assert!(!cached.montage_patterns.is_empty());
+    }
+
+    #[test]
+    fn montage_benchmarks_have_game_specific_defaults_and_serde_backcompat() {
+        let league = builtin_viral_benchmark("league");
+        assert_eq!(league.montage_cut_len_s, 3.2);
+        assert!(!league.montage_bpm_range.is_empty());
+        assert!(!league.montage_patterns.is_empty());
+
+        let pubg = builtin_viral_benchmark("pubg");
+        assert_eq!(pubg.montage_cut_len_s, 3.8);
+
+        let valorant = builtin_viral_benchmark("valorant");
+        let cs2 = builtin_viral_benchmark("cs2");
+        assert_eq!(valorant.montage_cut_len_s, 2.8);
+        assert_eq!(cs2.montage_cut_len_s, 2.8);
+        assert_eq!(cs2.montage_bpm_range, "128-150 BPM");
+
+        let tft = builtin_viral_benchmark("tft");
+        assert_eq!(tft.montage_cut_len_s, 4.0);
+
+        // Existing cached JSON without montage fields deserializes seamlessly via #[serde(default)]
+        let legacy_json = serde_json::json!({
+            "game_id": "league",
+            "source": "builtin",
+            "median_duration_s": 22.0,
+            "top_hooks": ["Outplay"],
+            "hashtags": ["#leagueoflegends"],
+            "trending_topics": ["outplays"],
+            "sample_count": 5,
+            "fetched_at": "2026-12-01T00:00:00Z"
+        });
+        let deserialized: ViralBenchmark = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(deserialized.montage_cut_len_s, 3.5);
+        assert_eq!(deserialized.montage_bpm_range, "120-140 BPM");
+        assert!(deserialized.montage_patterns.is_empty());
+
+        // Reddit listing preserves montage defaults and extracts montage/edit posts
+        let listing = serde_json::json!({
+            "data": {
+                "children": [
+                    {
+                        "data": {
+                            "title": "Season 15 Lee Sin Beat Sync Montage Edit",
+                            "score": 5200,
+                            "num_comments": 240,
+                            "link_flair_text": "Montage",
+                            "media": { "reddit_video": { "duration": 30.0 } }
+                        }
+                    }
+                ]
+            }
+        });
+        let bm = parse_reddit_listing("league", "leagueoflegends", &listing).unwrap();
+        assert_eq!(bm.montage_cut_len_s, 3.2);
+        assert!(bm
+            .montage_patterns
+            .iter()
+            .any(|p| p.contains("Trending edit: Season 15 Lee Sin Beat Sync Montage Edit")));
     }
 }

@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useNavigate } from "react-router-dom";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, Music, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -154,6 +154,79 @@ interface NativeMusicAsset {
   path: string;
 }
 
+interface MontageMusicAnalysisResponse {
+  bpm?: number;
+  duration_s?: number;
+  duration_ms?: number;
+  beat_drops?: number | number[];
+  beat_drop_count?: number;
+  drop_count?: number;
+  beats_count?: number;
+  fits_clips?: number;
+  recommended_clip_count?: number;
+  estimated_clips?: number;
+}
+
+interface NormalizedMusicAnalysis {
+  bpm: number;
+  durationS: number;
+  beatDrops: number;
+  fitsClips: number;
+  isFallback: boolean;
+}
+
+function normalizeMusicAnalysis(
+  raw: MontageMusicAnalysisResponse | null | undefined,
+  isFallback: boolean
+): NormalizedMusicAnalysis {
+  const bpm =
+    typeof raw?.bpm === "number" && Number.isFinite(raw.bpm) && raw.bpm > 0
+      ? Math.round(raw.bpm)
+      : 128;
+  const durationS =
+    typeof raw?.duration_s === "number" && Number.isFinite(raw.duration_s) && raw.duration_s > 0
+      ? raw.duration_s
+      : typeof raw?.duration_ms === "number" && Number.isFinite(raw.duration_ms) && raw.duration_ms > 0
+        ? raw.duration_ms / 1000
+        : 0;
+  const beatDrops =
+    typeof raw?.beat_drop_count === "number" && Number.isFinite(raw.beat_drop_count)
+      ? Math.max(0, Math.round(raw.beat_drop_count))
+      : typeof raw?.drop_count === "number" && Number.isFinite(raw.drop_count)
+        ? Math.max(0, Math.round(raw.drop_count))
+        : typeof raw?.beat_drops === "number" && Number.isFinite(raw.beat_drops)
+          ? Math.max(0, Math.round(raw.beat_drops))
+          : Array.isArray(raw?.beat_drops)
+            ? raw.beat_drops.length
+            : durationS > 0
+              ? Math.max(2, Math.round(durationS / 16))
+              : 4;
+  const fitsClips =
+    typeof raw?.fits_clips === "number" && Number.isFinite(raw.fits_clips) && raw.fits_clips > 0
+      ? Math.round(raw.fits_clips)
+      : typeof raw?.recommended_clip_count === "number" &&
+          Number.isFinite(raw.recommended_clip_count) &&
+          raw.recommended_clip_count > 0
+        ? Math.round(raw.recommended_clip_count)
+        : typeof raw?.estimated_clips === "number" &&
+            Number.isFinite(raw.estimated_clips) &&
+            raw.estimated_clips > 0
+          ? Math.round(raw.estimated_clips)
+          : durationS > 0
+            ? Math.max(3, Math.round(durationS / 6))
+            : 6;
+
+  return { bpm, durationS, beatDrops, fitsClips, isFallback };
+}
+
+function formatMusicDuration(durationS: number): string {
+  if (!Number.isFinite(durationS) || durationS <= 0) return "Auto";
+  const total = Math.round(durationS);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return mins > 0 ? `${mins}:${secs.toString().padStart(2, "0")}` : `${secs}s`;
+}
+
 interface AccordionGroup {
   key: string;
   testIdKey: string;
@@ -220,6 +293,8 @@ export function ClipsDashboard() {
   const [montageMusicPath, setMontageMusicPath] = useState("");
   const [montageBeatSync, setMontageBeatSync] = useState(false);
   const [montageSpeedRamp, setMontageSpeedRamp] = useState(false);
+  const [musicAnalysis, setMusicAnalysis] = useState<NormalizedMusicAnalysis | null>(null);
+  const [analyzingMusic, setAnalyzingMusic] = useState(false);
   const [montageIntro, setMontageIntro] = useState<MontageIntroCard>({ enabled: false });
   const [savedIntroDraft, setSavedIntroDraft] = useState<{
     title: string;
@@ -270,6 +345,37 @@ export function ClipsDashboard() {
       .then((res) => setLocalMusic(Array.isArray(res?.local_music) ? res.local_music : []))
       .catch(() => setLocalMusic([]));
   }, []);
+
+  useEffect(() => {
+    const trimmed = montageMusicPath.trim();
+    if (!trimmed) {
+      setMusicAnalysis(null);
+      setAnalyzingMusic(false);
+      setMontageBeatSync(false);
+      return;
+    }
+
+    let active = true;
+    setMontageBeatSync(true);
+    setAnalyzingMusic(true);
+
+    invoke<MontageMusicAnalysisResponse>("analyze_montage_music", { musicPath: trimmed })
+      .then((res) => {
+        if (!active) return;
+        setMusicAnalysis(normalizeMusicAnalysis(res, false));
+      })
+      .catch(() => {
+        if (!active) return;
+        setMusicAnalysis(normalizeMusicAnalysis(null, true));
+      })
+      .finally(() => {
+        if (active) setAnalyzingMusic(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [montageMusicPath]);
 
   const availableGames = Array.from(
     new Set(clips.map((c) => c.game_id).filter((g): g is string => Boolean(g)))
@@ -470,6 +576,7 @@ export function ClipsDashboard() {
     const montageLabel = `${group.gameLabel} · ${group.theme}`;
     toast.info(`Building "${montageLabel}" montage from ${group.count} clips...`);
     try {
+      const trimmedMusic = montageMusicPath.trim();
       const res = await invoke<CompilationResult>("build_themed_compilation", {
         theme: group.theme,
         gameId: group.gameId,
@@ -479,8 +586,8 @@ export function ClipsDashboard() {
         titleCard: montageIntro.enabled ? (montageIntro.title.trim() || montageLabel) : null,
         titleCardDurationS: montageIntro.enabled ? montageIntro.duration_s : null,
         titleCardStyle: montageIntro.enabled ? montageIntro.style : null,
-        musicPath: montageMusicPath.trim() || null,
-        beatSync: montageBeatSync,
+        musicPath: trimmedMusic || null,
+        beatSync: trimmedMusic ? true : montageBeatSync,
         speedRamp: montageSpeedRamp,
       });
       const secs = Math.round((res?.duration_ms ?? 0) / 1000);
@@ -687,60 +794,123 @@ export function ClipsDashboard() {
         </button>
 
         {montageAccordionOpen && (
-          <CardContent className="pt-0 pb-3.5 px-4 space-y-2.5 border-t border-border/50">
-            <div className="pt-3 flex items-center gap-2.5 flex-wrap rounded-md border border-border/60 bg-background/60 px-2.5 py-2 text-xs">
-              <span className="text-[11px] font-medium text-muted-foreground shrink-0">Beat-Synced Montage:</span>
-              <select
-                aria-label="Montage Music Track"
-                className="text-xs bg-muted border border-border rounded px-2 py-1 max-w-[200px]"
-                value={montageMusicPath}
-                onChange={(e) => setMontageMusicPath(e.target.value)}
-              >
-                <option value="">No music track</option>
-                {localMusic.map((m) => (
-                  <option key={m.path} value={m.path}>{m.name}</option>
-                ))}
-                {montageMusicPath && !localMusic.some((m) => m.path === montageMusicPath) && (
-                  <option value={montageMusicPath}>{videoBasename(montageMusicPath)}</option>
+          <CardContent className="pt-3 pb-3.5 px-4 space-y-3 border-t border-border/50">
+            {/* Step 1: Music-First Track Selection & Beat Analysis */}
+            <div className="rounded-lg border border-primary/25 bg-background/70 p-3 space-y-2.5">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <Badge variant="default" className="text-[10px] px-1.5 py-0">
+                    Step 1
+                  </Badge>
+                  <Music className="h-3.5 w-3.5 text-primary shrink-0" />
+                  <span className="text-xs font-semibold">Select Music Track</span>
+                  <span className="text-[11px] text-muted-foreground hidden sm:inline">
+                    Pick a song first to detect BPM &amp; sync highlight cuts to the beat
+                  </span>
+                </div>
+                {montageMusicPath && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-6 px-2 text-[11px] text-muted-foreground"
+                    onClick={() => setMontageMusicPath("")}
+                  >
+                    Clear Track
+                  </Button>
                 )}
-              </select>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="h-6 px-2 text-[11px]"
-                onClick={handleBrowseMontageMusic}
-              >
-                Browse Music...
-              </Button>
-              <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
-                <input
-                  type="checkbox"
-                  aria-label="Beat-Sync Montage"
-                  checked={montageBeatSync}
-                  onChange={(e) => setMontageBeatSync(e.target.checked)}
-                />
-                <span>Beat-Sync to Song</span>
-              </label>
-              <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
-                <input
-                  type="checkbox"
-                  aria-label="Speed-Ramp Montage"
-                  checked={montageSpeedRamp}
-                  onChange={(e) => setMontageSpeedRamp(e.target.checked)}
-                />
-                <span>Speed-Ramp Impacts</span>
-              </label>
-              <label className="flex items-center gap-1.5 cursor-pointer text-[11px] ml-auto">
-                <input
-                  type="checkbox"
-                  data-testid="montage-intro-toggle"
-                  aria-label="Include Intro Title Card"
-                  checked={montageIntro.enabled}
-                  onChange={(e) => handleToggleMontageIntro(e.target.checked)}
-                />
-                <span className="font-medium">Include Intro Title Card</span>
-              </label>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <select
+                  aria-label="Montage Music Track"
+                  className="text-xs bg-muted border border-border rounded px-2.5 py-1.5 min-w-[210px] max-w-[300px] flex-1"
+                  value={montageMusicPath}
+                  onChange={(e) => setMontageMusicPath(e.target.value)}
+                >
+                  <option value="">Choose from music library...</option>
+                  {localMusic.map((m) => (
+                    <option key={m.path} value={m.path}>{m.name}</option>
+                  ))}
+                  {montageMusicPath && !localMusic.some((m) => m.path === montageMusicPath) && (
+                    <option value={montageMusicPath}>{videoBasename(montageMusicPath)}</option>
+                  )}
+                </select>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2.5 text-xs"
+                  onClick={handleBrowseMontageMusic}
+                >
+                  Browse Audio File...
+                </Button>
+              </div>
+
+              {montageMusicPath.trim() && (
+                <div
+                  data-testid="montage-music-analysis"
+                  className="flex items-center gap-2 flex-wrap rounded-md border border-emerald-500/30 bg-emerald-500/5 px-2.5 py-1.5 text-[11px]"
+                >
+                  {analyzingMusic ? (
+                    <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                      Analyzing track BPM &amp; beat drops...
+                    </span>
+                  ) : musicAnalysis ? (
+                    <>
+                      <Badge variant="secondary" className="text-[11px] font-semibold tabular-nums border-emerald-500/40 bg-emerald-500/15 text-emerald-300">
+                        {musicAnalysis.bpm} BPM
+                      </Badge>
+                      <span className="text-muted-foreground tabular-nums">
+                        Duration: <strong className="text-foreground">{formatMusicDuration(musicAnalysis.durationS)}</strong>
+                      </span>
+                      <span className="text-muted-foreground">·</span>
+                      <span className="text-muted-foreground tabular-nums">
+                        <strong className="text-foreground">{musicAnalysis.beatDrops}</strong> Beat Drops detected
+                      </span>
+                      <span className="text-muted-foreground">·</span>
+                      <span className="text-muted-foreground tabular-nums">
+                        Fits <strong className="text-foreground">~{musicAnalysis.fitsClips} clips</strong>
+                      </span>
+                      {musicAnalysis.isFallback && (
+                        <span className="text-[10px] text-muted-foreground ml-auto">(estimated)</span>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              )}
+
+              <div className="flex items-center gap-3 flex-wrap pt-1 border-t border-border/50 text-xs">
+                <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                  <input
+                    type="checkbox"
+                    aria-label="Beat-Sync Montage"
+                    checked={montageBeatSync}
+                    onChange={(e) => setMontageBeatSync(e.target.checked)}
+                  />
+                  <span>Beat-Sync to Song</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer text-[11px]">
+                  <input
+                    type="checkbox"
+                    aria-label="Speed-Ramp Montage"
+                    checked={montageSpeedRamp}
+                    onChange={(e) => setMontageSpeedRamp(e.target.checked)}
+                  />
+                  <span>Speed-Ramp Impacts</span>
+                </label>
+                <label className="flex items-center gap-1.5 cursor-pointer text-[11px] ml-auto">
+                  <input
+                    type="checkbox"
+                    data-testid="montage-intro-toggle"
+                    aria-label="Include Intro Title Card"
+                    checked={montageIntro.enabled}
+                    onChange={(e) => handleToggleMontageIntro(e.target.checked)}
+                  />
+                  <span className="font-medium">Include Intro Title Card</span>
+                </label>
+              </div>
             </div>
 
             {montageIntro.enabled && (
@@ -814,33 +984,59 @@ export function ClipsDashboard() {
               </div>
             )}
 
+            {/* Step 2: Themed Montage Group Cards */}
             {themedGroups.length > 0 ? (
-              <div className="flex flex-wrap gap-2">
-                {themedGroups.map((group) => {
-                  const isBuilding = buildingThemeKey === group.key;
-                  return (
-                    <div
-                      key={group.key}
-                      className="flex items-center gap-2 rounded-md border border-border/70 bg-background/80 px-2.5 py-1.5 text-xs"
-                    >
-                      <Badge variant="outline" className="text-[10px] capitalize">
-                        {group.gameLabel}
-                      </Badge>
-                      <Badge variant="secondary" className="text-[11px]">
-                        {group.theme} ({group.count} clips)
-                      </Badge>
-                      <Button
-                        size="sm"
-                        variant="default"
-                        className="text-xs h-6 px-2.5"
-                        disabled={buildingThemeKey !== null}
-                        onClick={() => handleBuildMontage(group)}
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-2">
+                  <Badge variant="outline" className="text-[10px] px-1.5 py-0">
+                    Step 2
+                  </Badge>
+                  <span className="text-xs font-medium text-muted-foreground">
+                    Choose a Theme &amp; Build
+                  </span>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {themedGroups.map((group) => {
+                    const isBuilding = buildingThemeKey === group.key;
+                    const hasMusic = Boolean(montageMusicPath.trim());
+                    const buildBtnLabel = isBuilding
+                      ? "Building..."
+                      : hasMusic
+                        ? musicAnalysis
+                          ? `Build Beat-Synced Montage (${musicAnalysis.bpm} BPM)`
+                          : "Build Beat-Synced Montage"
+                        : "Build Montage";
+                    return (
+                      <div
+                        key={group.key}
+                        className="flex flex-col gap-1.5 rounded-md border border-border/70 bg-background/80 px-2.5 py-2 text-xs"
                       >
-                        {isBuilding ? "Building..." : "Build Montage"}
-                      </Button>
-                    </div>
-                  );
-                })}
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <Badge variant="outline" className="text-[10px] capitalize">
+                            {group.gameLabel}
+                          </Badge>
+                          <Badge variant="secondary" className="text-[11px]">
+                            {group.theme} ({group.count} clips)
+                          </Badge>
+                          <Button
+                            size="sm"
+                            variant="default"
+                            className="text-xs h-6 px-2.5"
+                            disabled={buildingThemeKey !== null}
+                            onClick={() => handleBuildMontage(group)}
+                          >
+                            {buildBtnLabel}
+                          </Button>
+                        </div>
+                        {!hasMusic && (
+                          <span className="text-[10px] text-muted-foreground">
+                            Pick a song above to beat-sync cuts
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
             ) : (
               <p className="text-[11px] text-muted-foreground">

@@ -749,6 +749,153 @@ def _parse_optional_finite_float(val: object) -> Optional[float]:
     return None
 
 
+def compute_viral_fit_score(clip: dict, viral_benchmark: Optional[dict]) -> dict:
+    """Compare a clip's pacing, score, prosody, visuals, OCR, and keywords against a viral benchmark."""
+    bench = viral_benchmark if isinstance(viral_benchmark, dict) else {}
+    has_bench = bool(bench)
+    benchmark_source = (
+        str(bench.get("source") or bench.get("benchmark_source") or "viral_benchmark").strip()
+        if has_bench
+        else "default_heuristic"
+    )
+
+    dur_ms = clip.get("duration_ms")
+    if dur_ms is None:
+        s_ms = int(clip.get("start_time_ms", 0) or 0)
+        e_ms = int(clip.get("end_time_ms", s_ms + 15000) or (s_ms + 15000))
+        dur_ms = max(1000, e_ms - s_ms)
+    duration_s = max(0.5, float(dur_ms) / 1000.0)
+
+    median_dur_s = 18.0
+    raw_median = bench.get("median_duration_s")
+    if raw_median is not None:
+        try:
+            parsed_m = float(raw_median)
+            if parsed_m > 1.0:
+                median_dur_s = parsed_m
+        except (TypeError, ValueError):
+            pass
+
+    low_bound_s = max(4.0, median_dur_s * 0.55)
+    high_bound_s = max(median_dur_s + 8.0, median_dur_s * 1.55)
+
+    base_raw = clip.get("calibrated_score")
+    if base_raw is None:
+        base_raw = clip.get("composite_score", 50.0)
+    try:
+        score = float(base_raw)
+        if 0.0 < score <= 1.0:
+            score *= 100.0
+    except (TypeError, ValueError):
+        score = 50.0
+
+    reasons: list[str] = []
+
+    if duration_s < low_bound_s:
+        duration_fit = "too_short"
+        score -= 14.0
+        reasons.append(f"Too short ({duration_s:.0f}s vs ~{median_dur_s:.0f}s viral median)")
+    elif duration_s > high_bound_s:
+        duration_fit = "too_long"
+        score -= 18.0
+        reasons.append(f"Runs long ({duration_s:.0f}s vs ~{median_dur_s:.0f}s viral median)")
+    else:
+        duration_fit = "ideal"
+        score += 10.0
+        reasons.append(f"Ideal pacing ({duration_s:.0f}s matches ~{median_dur_s:.0f}s viral median)")
+
+    raw_montage_cut = bench.get("montage_cut_len_s")
+    if raw_montage_cut is not None:
+        try:
+            cut_s = float(raw_montage_cut)
+            if cut_s > 0.5 and str(clip.get("format_recommendation") or "").lower() == "montage":
+                if abs(duration_s - cut_s) <= max(2.5, cut_s * 0.6):
+                    score += 5.0
+                    reasons.append(f"Fits montage cut pacing (~{cut_s:.1f}s)")
+        except (TypeError, ValueError):
+            pass
+
+    prosody = clip.get("prosody") if isinstance(clip.get("prosody"), dict) else {}
+    raw_exc = prosody.get("excitement_score")
+    if raw_exc is not None:
+        try:
+            exc = float(raw_exc)
+            if exc >= 0.65:
+                score += 8.0
+                reasons.append("High vocal excitement")
+            elif exc <= 0.20:
+                score -= 5.0
+                reasons.append("Low vocal energy")
+        except (TypeError, ValueError):
+            pass
+
+    visual_state = clip.get("visual_state") if isinstance(clip.get("visual_state"), dict) else {}
+    is_death = bool(visual_state.get("is_death_screen"))
+    if is_death:
+        score -= 32.0
+        reasons.append("Death screen detected")
+    else:
+        raw_lobby = visual_state.get("static_lobby_ratio")
+        if raw_lobby is not None:
+            try:
+                if float(raw_lobby) >= 0.55:
+                    score -= 20.0
+                    reasons.append("Static lobby/menu screen")
+            except (TypeError, ValueError):
+                pass
+
+    ocr_flags = clip.get("ocr_flags") if isinstance(clip.get("ocr_flags"), dict) else {}
+    pos_ocr_keys = ("kill", "kill_feed", "victory", "clutch", "ace", "multikill", "headshot", "objective", "has_kill_feed")
+    neg_ocr_keys = ("is_loading", "is_menu", "is_lobby", "is_death", "death_screen")
+    if any(bool(ocr_flags.get(k)) for k in pos_ocr_keys):
+        score += 8.0
+        reasons.append("HUD kill/objective confirmation")
+    if any(bool(ocr_flags.get(k)) for k in neg_ocr_keys):
+        score -= 18.0
+        reasons.append("HUD indicates menu/loading/death")
+
+    haystack = " ".join(
+        str(clip.get(k) or "") for k in ("title", "label", "transcript")
+    ).lower()
+    if haystack.strip() and has_bench:
+        bench_terms: list[str] = []
+        for field in ("top_hooks", "opening_hooks", "trending_topics", "hashtags", "trending_hashtags"):
+            vals = bench.get(field)
+            if isinstance(vals, list):
+                for v in vals[:12]:
+                    txt = str(v or "").strip().lstrip("#").lower()
+                    if txt:
+                        bench_terms.append(txt)
+        matched_terms: list[str] = []
+        for term in bench_terms:
+            if len(term) >= 3 and term in haystack:
+                if term not in matched_terms:
+                    matched_terms.append(term)
+            else:
+                for tok in term.split():
+                    tok_clean = tok.strip(".,!?\"'()[]{}")
+                    if len(tok_clean) >= 4 and tok_clean in haystack and tok_clean not in matched_terms:
+                        matched_terms.append(tok_clean)
+        if matched_terms:
+            bonus = min(12.0, 6.0 + 3.0 * (len(matched_terms) - 1))
+            score += bonus
+            reasons.append(f"Matches trending hook/topic: {', '.join(matched_terms[:3])}")
+
+    if is_death:
+        score = min(score, 42.0)
+
+    viral_fit_score = int(round(max(0.0, min(100.0, score))))
+    if not reasons:
+        reasons.append(f"Scored {viral_fit_score}/100 against {benchmark_source}")
+
+    return {
+        "viral_fit_score": viral_fit_score,
+        "duration_fit": duration_fit,
+        "benchmark_source": benchmark_source,
+        "reasons": reasons[:5],
+    }
+
+
 def _apply_llm_result_to_clip(
     clip: dict,
     llm: dict,
@@ -757,6 +904,7 @@ def _apply_llm_result_to_clip(
     sent_prompt: str,
     raw_output: str,
     all_transcript_segments: Optional[list[dict]] = None,
+    viral_benchmark: Optional[dict] = None,
 ) -> None:
     base_moods = clip.get("mood_scores") or {"skill": 45, "funny": 45, "montage": 45, "viral": 45}
     llm_moods: dict[str, int] = {
@@ -941,6 +1089,10 @@ def _apply_llm_result_to_clip(
         rationale_obj["prosody"] = clip["prosody"]
     if isinstance(clip.get("feature_attributions"), dict):
         rationale_obj["feature_attributions"] = clip["feature_attributions"]
+    if isinstance(viral_benchmark, dict) and viral_benchmark:
+        viral_fit = compute_viral_fit_score(clip, viral_benchmark)
+        clip["viral_fit"] = viral_fit
+        rationale_obj["viral_fit"] = viral_fit
     clip["rationale"] = json.dumps(rationale_obj)
 
 
@@ -1087,6 +1239,7 @@ def score_clips_with_ollama(
                             batch_prompt,
                             json.dumps(llm),
                             all_transcript_segments=transcript_segments,
+                            viral_benchmark=viral_benchmark,
                         )
                         scored_count += 1
                         continue
@@ -1123,6 +1276,7 @@ def score_clips_with_ollama(
                                         v_prompt,
                                         v_raw,
                                         all_transcript_segments=transcript_segments,
+                                        viral_benchmark=viral_benchmark,
                                     )
                                     scored_count += 1
                                     continue
@@ -1161,6 +1315,7 @@ def score_clips_with_ollama(
                                 sent_prompt,
                                 raw_output,
                                 all_transcript_segments=transcript_segments,
+                                viral_benchmark=viral_benchmark,
                             )
                             scored_count += 1
                     except InterruptedError:
@@ -1223,6 +1378,7 @@ def score_clips_with_ollama(
                                 v_prompt,
                                 v_raw,
                                 all_transcript_segments=transcript_segments,
+                                viral_benchmark=viral_benchmark,
                             )
                             _attach_ranker_prediction(clip, ranker, game_id)
                             clip["vision_escalated"] = True
@@ -1430,3 +1586,172 @@ def proofread_caption_segments(
         return out
 
     return out
+
+
+def suggest_review_note(
+    clip: dict,
+    verdict: str = "reject",
+    ollama_url: Optional[str] = None,
+    ollama_model: str = "qwen3:8b",
+) -> dict:
+    """Return instant contextual 1-click chips and a crisp 1-sentence approve/reject review note.
+
+    Uses local Ollama (num_ctx=2048, timeout_s=12, think=False, format='json') when reachable to refine
+    the 1-sentence note; otherwise falls back instantaneously to a deterministic signal-grounded note.
+    """
+    c = clip if isinstance(clip, dict) else {}
+    raw_v = str(verdict or "reject").strip().lower()
+    clean_verdict = "approve" if raw_v in ("approve", "approved", "keep", "up", "like") else "reject"
+
+    visual_state = c.get("visual_state") if isinstance(c.get("visual_state"), dict) else {}
+    ocr_flags = c.get("ocr_flags") if isinstance(c.get("ocr_flags"), dict) else {}
+    prosody = c.get("prosody") if isinstance(c.get("prosody"), dict) else {}
+    transcript = str(c.get("transcript") or "").strip()
+    transcript_low = transcript.lower()
+
+    is_death = bool(visual_state.get("is_death_screen")) or float(visual_state.get("gray_death_ratio") or 0.0) >= 0.45
+    is_lobby = float(visual_state.get("static_lobby_ratio") or 0.0) >= 0.50 or any(
+        bool(ocr_flags.get(k)) for k in ("is_lobby", "is_menu", "is_loading")
+    )
+    center_motion = float(visual_state.get("center_motion_score") or 0.0)
+    excitement = float(prosody.get("excitement_score") or 0.0)
+    laughter = float(prosody.get("laughter_prob") or 0.0)
+
+    has_kill_ocr = any(
+        bool(ocr_flags.get(k))
+        for k in ("kill", "kill_feed", "has_kill_feed", "victory", "clutch", "ace", "multikill", "headshot", "objective")
+    )
+    has_clutch_words = any(
+        w in transcript_low
+        for w in ("clutch", "ace", "pentakill", "baron", "insane", "headshot", "1v", "one tap", "lets go", "let's go", "no way")
+    )
+
+    dur_ms = c.get("duration_ms")
+    if dur_ms is None:
+        s_ms = int(c.get("start_time_ms", 0) or 0)
+        e_ms = int(c.get("end_time_ms", s_ms + 15000) or (s_ms + 15000))
+        dur_ms = max(1000, e_ms - s_ms)
+    duration_s = max(0.5, float(dur_ms) / 1000.0)
+
+    chips: list[str] = []
+
+    def _add_chip(tag: str) -> None:
+        if tag not in chips and len(chips) < 5:
+            chips.append(tag)
+
+    if clean_verdict == "reject":
+        if is_death:
+            _add_chip("Death screen")
+            _add_chip("No active combat")
+        if is_lobby:
+            _add_chip("Lobby / menu")
+        if len(transcript) < 12:
+            _add_chip("Dead air / no comms")
+        if excitement < 0.30 and center_motion < 0.25:
+            _add_chip("Low action")
+        if duration_s > 45.0:
+            _add_chip("Too long / slow pacing")
+        elif duration_s < 6.0:
+            _add_chip("Cut off / too short")
+        for fallback_tag in ("Routine play", "Weak payoff", "Not standalone"):
+            if len(chips) >= 3:
+                break
+            _add_chip(fallback_tag)
+
+        if is_death:
+            suggested_note = "Gray death screen with no active combat — skip"
+        elif is_lobby:
+            suggested_note = "Static lobby or menu screen with no gameplay action — skip"
+        elif len(transcript) < 12 and center_motion < 0.25:
+            suggested_note = "Quiet moment with minimal gameplay action or vocal reaction — skip"
+        elif duration_s > 45.0:
+            suggested_note = "Clip runs too long without a tight standalone payoff — trim or skip"
+        else:
+            suggested_note = "Routine gameplay moment without a clear standalone hook or payoff — skip"
+    else:
+        if excitement >= 0.60:
+            _add_chip("High hype reaction")
+        if laughter >= 0.45:
+            _add_chip("Funny banter")
+        if has_kill_ocr:
+            _add_chip("Verified HUD kill")
+        if has_clutch_words:
+            _add_chip("Clutch play")
+        if center_motion >= 0.45:
+            _add_chip("High action")
+        if 8.0 <= duration_s <= 35.0:
+            _add_chip("Clean pacing")
+        for fallback_tag in ("Strong standalone", "Great comms", "Montage material"):
+            if len(chips) >= 3:
+                break
+            _add_chip(fallback_tag)
+
+        if excitement >= 0.60 and (has_clutch_words or has_kill_ocr):
+            suggested_note = "High vocal excitement during clutch play — strong standalone clip"
+        elif excitement >= 0.60:
+            suggested_note = "High vocal excitement and clear reaction — strong standalone clip"
+        elif laughter >= 0.45:
+            suggested_note = "Genuine laughter and entertaining comms — strong shareable clip"
+        elif has_kill_ocr:
+            suggested_note = "Verified HUD kill payoff with clean pacing — approve for highlight reel"
+        else:
+            suggested_note = "Strong gameplay highlight with clear entertainment value — approve"
+
+    source = "deterministic"
+    if ollama_url and str(ollama_url).strip():
+        resolved_model = _check_ollama_model(str(ollama_url), ollama_model)
+        if resolved_model:
+            base = str(ollama_url).rstrip("/")
+            sys_prompt = (
+                "You write one crisp, specific review note sentence (max 120 chars) for a gaming clip reviewer.\n"
+                "Ground the sentence strictly in the clip signals provided. No fluff or filler.\n"
+                'Respond ONLY with valid JSON: {"suggested_note": "..."}'
+            )
+            user_prompt = (
+                f"Verdict: {clean_verdict}\n"
+                f"Contextual tags: {', '.join(chips)}\n"
+                f"{_format_clip_spec(c)}\n"
+                f"Draft note: {suggested_note}"
+            )
+            payload = json.dumps({
+                "model": resolved_model,
+                "messages": [
+                    {"role": "system", "content": sys_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "stream": False,
+                "think": False,
+                "format": "json",
+                "keep_alive": "2m",
+                "options": {
+                    "num_ctx": 2048,
+                    "temperature": 0.2,
+                    "num_predict": 120,
+                },
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/api/chat",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                body = _urlopen_cancellable(req, timeout_s=12)
+                raw = json.loads(body.decode("utf-8"))
+                content = raw.get("message", {}).get("content", "")
+                if content:
+                    parsed = json.loads(content)
+                    if isinstance(parsed, dict):
+                        cand = " ".join(str(parsed.get("suggested_note") or "").strip().split())
+                        if 6 <= len(cand) <= 200:
+                            suggested_note = cand
+                            source = "ollama"
+            except Exception:
+                pass
+
+    return {
+        "verdict": clean_verdict,
+        "suggested_note": suggested_note,
+        "suggested_chips": chips[:5],
+        "source": source,
+    }

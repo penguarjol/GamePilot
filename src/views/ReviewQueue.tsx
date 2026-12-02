@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from "react";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { ChevronDown, ChevronRight } from "lucide-react";
+import { ChevronDown, ChevronRight, RotateCcw, Sparkles, Check, X } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -160,6 +160,13 @@ interface OcrFlagBadge {
   tone: "positive" | "negative" | "neutral";
 }
 
+interface ViralFitData {
+  viral_fit_score?: number;
+  duration_fit?: string;
+  benchmark_source?: string;
+  reasons?: string[];
+}
+
 interface RationaleData {
   what_happened: string;
   why_scored: string;
@@ -180,6 +187,55 @@ interface RationaleData {
     | { positive?: FeatureAttribution[]; negative?: FeatureAttribution[] }
     | null;
   uncertainty_score?: number | null;
+  viral_fit?: ViralFitData | null;
+}
+
+interface ClearPendingQueueResult {
+  cleared_count?: number;
+  cleared?: number;
+  queued_videos?: number;
+  reprocessed_videos?: number;
+  queued_count?: number;
+  reprocess_queued?: number;
+  videos_queued?: number;
+}
+
+interface SuggestedReviewNoteResult {
+  suggested_note?: string;
+  note?: string;
+  draft_note?: string;
+  suggested_chips?: string[];
+  chips?: string[];
+}
+
+function buildLocalFallbackSuggestion(clip: Clip): { note: string; chips: string[] } {
+  const rationale = parseRationale(clip.rationale);
+  const ocrFlags = extractOcrFlagBadges(rationale?.ocr_flags);
+  const hasNegativeOcr = ocrFlags.some(f => f.tone === "negative");
+  const durationS = clip.duration_ms ? clip.duration_ms / 1000 : 0;
+
+  const chips: string[] = [];
+  if (hasNegativeOcr) chips.push("Dead / spectating screen");
+  if (durationS > 0 && durationS < 6) chips.push("Cut off too early");
+  if (durationS > 45) chips.push("Too long / slow");
+  chips.push("Loud audio, no play");
+  chips.push("Funny banter — compilation only");
+  chips.push("Dead / spectating screen");
+  chips.push("Cut off too early");
+  chips.push("Missed the real play");
+
+  const uniqueChips = Array.from(new Set(chips)).slice(0, 6);
+
+  let note = "Low standalone highlight impact — audio or motion spike without a clear payoff play.";
+  if (hasNegativeOcr) {
+    note = "Clip captures a death, lobby, or spectating screen rather than an active highlight play.";
+  } else if (durationS > 0 && durationS < 6) {
+    note = "Clip cuts off too early before the highlight play resolves.";
+  } else if (clip.transcript && clip.transcript.trim().length > 0) {
+    note = "Voice banter or loud reaction triggered detection, but the play itself fits better in a compilation or skip.";
+  }
+
+  return { note, chips: uniqueChips };
 }
 
 function parseRationale(raw: string | null): RationaleData | null {
@@ -328,6 +384,21 @@ export function ReviewQueue() {
   const [skillVersion, setSkillVersion] = useState<number | null>(null);
   const [evolvingSkill, setEvolvingSkill] = useState(false);
   const [smartLearningOrder, setSmartLearningOrder] = useState(false);
+  const [clearDialogOpen, setClearDialogOpen] = useState(false);
+  const [clearingQueue, setClearingQueue] = useState(false);
+  const [suggestedNote, setSuggestedNote] = useState<string | null>(null);
+  const [suggestedChips, setSuggestedChips] = useState<string[]>([]);
+  const [loadingSuggestion, setLoadingSuggestion] = useState(false);
+  const [suggestionDismissed, setSuggestionDismissed] = useState(false);
+  const suggestionReqIdRef = useRef(0);
+  const [postRejectNote, setPostRejectNote] = useState<{
+    clipId: string;
+    gameId: string | null;
+    title: string;
+    note: string;
+    chips: string[];
+    loading: boolean;
+  } | null>(null);
 
   const loadCalibration = useCallback(async (gameId: string | null | undefined) => {
     const effectiveId = (gameId && gameId.trim()) ? gameId : "generic";
@@ -427,8 +498,60 @@ export function ReviewQueue() {
     loadCalibration(clip?.game_id);
   }, [clip?.game_id, loadCalibration]);
 
+  useEffect(() => {
+    suggestionReqIdRef.current += 1;
+    setSuggestedNote(null);
+    setSuggestedChips([]);
+    setLoadingSuggestion(false);
+    setSuggestionDismissed(false);
+  }, [clip?.id]);
+
+  const requestSuggestedNote = useCallback(async (targetClip: Clip, verdict: "reject" | "approve" = "reject") => {
+    const reqId = ++suggestionReqIdRef.current;
+    setLoadingSuggestion(true);
+    setSuggestionDismissed(false);
+    const fallback = buildLocalFallbackSuggestion(targetClip);
+    try {
+      const res = await invoke<SuggestedReviewNoteResult>("suggest_review_note", {
+        clipId: targetClip.id,
+        verdict,
+      });
+      if (reqId !== suggestionReqIdRef.current) return;
+      const drafted = (res?.suggested_note ?? res?.note ?? res?.draft_note ?? "").trim();
+      const rawChips = Array.isArray(res?.suggested_chips)
+        ? res.suggested_chips
+        : Array.isArray(res?.chips)
+          ? res.chips
+          : [];
+      const cleanChips = rawChips.map(c => String(c).trim()).filter(Boolean);
+      setSuggestedNote(drafted || fallback.note);
+      setSuggestedChips(cleanChips.length > 0 ? cleanChips : fallback.chips);
+    } catch {
+      if (reqId !== suggestionReqIdRef.current) return;
+      setSuggestedNote(fallback.note);
+      setSuggestedChips(fallback.chips);
+    } finally {
+      if (reqId === suggestionReqIdRef.current) {
+        setLoadingSuggestion(false);
+      }
+    }
+  }, []);
+
+  const handleToggleFeedback = useCallback(() => {
+    if (!clip) return;
+    setFeedbackOpen(prev => {
+      const next = !prev;
+      if (next && !suggestedNote && !loadingSuggestion) {
+        void requestSuggestedNote(clip, "reject");
+      }
+      return next;
+    });
+  }, [clip, suggestedNote, loadingSuggestion, requestSuggestedNote]);
+
   const handleAction = useCallback(async (action: "approve" | "reject" | "skip" | "favorite") => {
     if (!clip) return;
+    const hadWrittenNote = Boolean(feedbackText.trim());
+    const actedClip = clip;
 
     if (action !== "skip") {
       const newStatus = action === "reject" ? "rejected" : "approved";
@@ -471,6 +594,48 @@ export function ReviewQueue() {
         setCurrentIdx(i => (remaining.length === 0 ? 0 : Math.min(i, remaining.length - 1)));
         return remaining;
       });
+
+      if (action === "reject" && !hadWrittenNote) {
+        const fallback = buildLocalFallbackSuggestion(actedClip);
+        setPostRejectNote({
+          clipId: actedClip.id,
+          gameId: actedClip.game_id ?? null,
+          title: actedClip.title ?? "Rejected Clip",
+          note: fallback.note,
+          chips: fallback.chips,
+          loading: true,
+        });
+        invoke<SuggestedReviewNoteResult>("suggest_review_note", {
+          clipId: actedClip.id,
+          verdict: "reject",
+        })
+          .then(res => {
+            const drafted = (res?.suggested_note ?? res?.note ?? res?.draft_note ?? "").trim();
+            const rawChips = Array.isArray(res?.suggested_chips)
+              ? res.suggested_chips
+              : Array.isArray(res?.chips)
+                ? res.chips
+                : [];
+            const cleanChips = rawChips.map(c => String(c).trim()).filter(Boolean);
+            setPostRejectNote(curr =>
+              curr && curr.clipId === actedClip.id
+                ? {
+                    ...curr,
+                    note: drafted || curr.note,
+                    chips: cleanChips.length > 0 ? cleanChips : curr.chips,
+                    loading: false,
+                  }
+                : curr
+            );
+          })
+          .catch(() => {
+            setPostRejectNote(curr =>
+              curr && curr.clipId === actedClip.id ? { ...curr, loading: false } : curr
+            );
+          });
+      } else {
+        setPostRejectNote(null);
+      }
     }
   }, [clip, feedbackOpen, feedbackText, loadCalibration, loadPendingCounts]);
 
@@ -551,6 +716,123 @@ export function ReviewQueue() {
     });
   };
 
+  const handleApproveSuggestedNote = async (outcome: "reject" | "keep") => {
+    if (!clip || submittingFeedback) return;
+    const noteText = feedbackText.trim() || suggestedNote?.trim() || "User disagreed with AI rationale";
+    setSubmittingFeedback(true);
+    try {
+      const newStatus = outcome === "reject" ? "rejected" : "approved";
+      const action = outcome === "reject" ? "reject" : "approve";
+      await invoke("update_clip_status", { clipId: clip.id, newStatus });
+      await invoke("submit_clip_feedback", {
+        feedbackJson: JSON.stringify({
+          id: crypto.randomUUID(),
+          clip_id: clip.id,
+          action,
+          rating: outcome === "reject" ? 1 : 4,
+          rationale_agreed: false,
+          written_reason: noteText,
+          feedback_at: new Date().toISOString(),
+        }),
+      });
+      setFeedbackState(prev => ({ ...prev, [clip.id]: "disagreed" }));
+      setFeedbackOpen(false);
+      setFeedbackText("");
+      setInspectorOpen(false);
+      setPostRejectNote(null);
+      toast.success(
+        outcome === "reject"
+          ? "AI note approved & clip rejected — AI will learn from this"
+          : "AI note approved & clip kept — AI will learn from this"
+      );
+      loadCalibration(clip.game_id);
+      loadPendingCounts();
+      const reviewedId = clip.id;
+      setClips(prev => {
+        const remaining = prev.filter(c => c.id !== reviewedId);
+        setCurrentIdx(i => (remaining.length === 0 ? 0 : Math.min(i, remaining.length - 1)));
+        return remaining;
+      });
+    } catch (e) {
+      toast.error(`Failed to apply review note: ${e}`);
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  };
+
+  const handleSavePostRejectNote = async (overrideText?: string) => {
+    if (!postRejectNote || submittingFeedback) return;
+    const noteText = (overrideText ?? postRejectNote.note).trim();
+    if (!noteText) {
+      setPostRejectNote(null);
+      return;
+    }
+    setSubmittingFeedback(true);
+    try {
+      await invoke("submit_clip_feedback", {
+        feedbackJson: JSON.stringify({
+          id: crypto.randomUUID(),
+          clip_id: postRejectNote.clipId,
+          action: "reject",
+          rating: 1,
+          rationale_agreed: false,
+          written_reason: noteText,
+          feedback_at: new Date().toISOString(),
+        }),
+      });
+      toast.success("AI note attached to rejected clip — AI will learn from this");
+      loadCalibration(postRejectNote.gameId);
+      setPostRejectNote(null);
+    } catch (e) {
+      toast.error(`Failed to save review note: ${e}`);
+    } finally {
+      setSubmittingFeedback(false);
+    }
+  };
+
+  const handleClearPendingQueue = async (reprocess: boolean) => {
+    if (clearingQueue) return;
+    setClearingQueue(true);
+    const scopedGameId = !selectedGame || selectedGame === "all" ? null : selectedGame;
+    try {
+      const res = await invoke<ClearPendingQueueResult>("clear_pending_review_queue", {
+        gameId: scopedGameId,
+        reprocess,
+      });
+      const cleared = res?.cleared_count ?? res?.cleared ?? scopedPendingCount;
+      const queued =
+        res?.queued_videos ??
+        res?.reprocessed_videos ??
+        res?.queued_count ??
+        res?.reprocess_queued ??
+        res?.videos_queued ??
+        0;
+      if (reprocess) {
+        toast.success(
+          `Cleared ${cleared} pending ${cleared === 1 ? "clip" : "clips"}${
+            queued > 0
+              ? ` and queued ${queued} ${queued === 1 ? "video" : "videos"} for reprocessing with updated AI`
+              : " and queued reprocessing with updated AI"
+          }`
+        );
+      } else {
+        toast.success(
+          `Cleared ${cleared} pending ${cleared === 1 ? "clip" : "clips"} — approved/rejected clips & AI learning preserved`
+        );
+      }
+      setClearDialogOpen(false);
+      setFeedbackOpen(false);
+      setInspectorOpen(false);
+      setPostRejectNote(null);
+      setCurrentIdx(0);
+      await Promise.all([loadPending(selectedGame), loadPendingCounts()]);
+    } catch (e) {
+      toast.error(`Clear queue failed: ${e}`);
+    } finally {
+      setClearingQueue(false);
+    }
+  };
+
   const handleEvolveSkill = async () => {
     if (!clip || evolvingSkill) return;
     const targetGameId = clip.game_id || "generic";
@@ -593,6 +875,138 @@ export function ReviewQueue() {
   };
 
   const totalPendingCount = pendingCounts.reduce((acc, g) => acc + g.count, 0) || clips.length;
+  const scopedPendingCount =
+    selectedGame && selectedGame !== "all"
+      ? (pendingCounts.find(g => g.game_id.toLowerCase() === selectedGame.toLowerCase())?.count ?? clips.length)
+      : totalPendingCount;
+  const scopeLabel = selectedGame && selectedGame !== "all" ? formatGameLabel(selectedGame) : "All Games";
+
+  const clearReprocessButton = (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      data-testid="clear-reprocess-queue-btn"
+      disabled={scopedPendingCount === 0 || clearingQueue}
+      className="h-8 rounded-full px-3 text-xs gap-1.5"
+      onClick={() => setClearDialogOpen(prev => !prev)}
+      title="Clear pending review clips and optionally reprocess source videos with updated AI"
+    >
+      <RotateCcw className="h-3.5 w-3.5" />
+      <span>Clear &amp; Reprocess</span>
+    </Button>
+  );
+
+  const clearConfirmDialog = clearDialogOpen && (
+    <Card
+      role="dialog"
+      aria-label="Clear and reprocess pending review queue"
+      data-testid="clear-reprocess-dialog"
+      className="border-amber-500/40 bg-card/95 shadow-md"
+    >
+      <CardContent className="py-3.5 px-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-1">
+          <p className="text-sm font-semibold">
+            Clear {scopedPendingCount} pending {scopedPendingCount === 1 ? "clip" : "clips"} ({scopeLabel})?
+          </p>
+          <p className="text-xs text-muted-foreground">
+            Approved &amp; rejected clips and all AI learning history are preserved. Reprocessing re-scores the source videos with your updated AI skill.
+          </p>
+        </div>
+        <div className="flex items-center gap-2 flex-wrap shrink-0">
+          <Button
+            type="button"
+            size="sm"
+            variant="default"
+            className="h-8 text-xs"
+            disabled={clearingQueue}
+            onClick={() => handleClearPendingQueue(true)}
+          >
+            {clearingQueue ? "Working..." : "Clear & Reprocess with New AI"}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 text-xs"
+            disabled={clearingQueue}
+            onClick={() => handleClearPendingQueue(false)}
+          >
+            Clear Pending Only
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 text-xs"
+            disabled={clearingQueue}
+            onClick={() => setClearDialogOpen(false)}
+          >
+            Cancel
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+
+  const postRejectBanner = postRejectNote && (
+    <Card
+      data-testid="post-reject-ai-note"
+      className="border-primary/35 bg-primary/5 shadow-sm"
+    >
+      <CardContent className="py-2.5 px-3.5 space-y-2 text-xs">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1.5 font-medium">
+            <Sparkles className="h-3.5 w-3.5 text-primary shrink-0" />
+            <span>Quick AI Note for rejected clip &ldquo;{postRejectNote.title}&rdquo;</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              variant="default"
+              className="h-6 px-2.5 text-[11px] gap-1"
+              disabled={submittingFeedback}
+              onClick={() => handleSavePostRejectNote()}
+            >
+              <Check className="h-3 w-3" />
+              <span>Approve Note</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 text-[11px] gap-1"
+              onClick={() => setPostRejectNote(null)}
+            >
+              <X className="h-3 w-3" />
+              <span>Skip Note</span>
+            </Button>
+          </div>
+        </div>
+        <p className="text-muted-foreground">
+          {postRejectNote.loading ? "Drafting 1-sentence note..." : postRejectNote.note}
+        </p>
+        {postRejectNote.chips.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {postRejectNote.chips.map(chipLabel => (
+              <Button
+                key={chipLabel}
+                type="button"
+                size="sm"
+                variant="outline"
+                className="h-6 px-2 text-[10px]"
+                disabled={submittingFeedback}
+                onClick={() => handleSavePostRejectNote(chipLabel)}
+              >
+                {chipLabel}
+              </Button>
+            ))}
+          </div>
+        )}
+      </CardContent>
+    </Card>
+  );
 
   const gameFilterBar = (
     <div
@@ -629,7 +1043,12 @@ export function ReviewQueue() {
   if (clips.length === 0) {
     return (
       <div className="space-y-4">
-        <h2 className="text-2xl font-bold tracking-tight">Review</h2>
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <h2 className="text-2xl font-bold tracking-tight">Review</h2>
+          {clearReprocessButton}
+        </div>
+        {clearConfirmDialog}
+        {postRejectBanner}
         {(pendingCounts.length > 0 || selectedGame !== null) && gameFilterBar}
         <Card className={BENTO_CARD}>
           <CardContent className="py-16 text-center">
@@ -648,7 +1067,12 @@ export function ReviewQueue() {
   if (!clip) {
     return (
       <div className="space-y-4">
-        <h2 className="text-2xl font-bold tracking-tight">Review</h2>
+        <div className="flex items-center justify-between flex-wrap gap-2">
+          <h2 className="text-2xl font-bold tracking-tight">Review</h2>
+          {clearReprocessButton}
+        </div>
+        {clearConfirmDialog}
+        {postRejectBanner}
         {(pendingCounts.length > 0 || selectedGame !== null) && gameFilterBar}
         <Card className={BENTO_CARD}>
           <CardContent className="py-16 text-center">
@@ -670,12 +1094,109 @@ export function ReviewQueue() {
     0.01
   );
   const hasOcrData = ocrLines.length > 0 || ocrFlags.length > 0;
+  const viralFit = rationale?.viral_fit ?? null;
+  const hasViralFit = Boolean(
+    viralFit &&
+      (typeof viralFit.viral_fit_score === "number" ||
+        Boolean(viralFit.duration_fit) ||
+        (Array.isArray(viralFit.reasons) && viralFit.reasons.length > 0))
+  );
   const hasInspectorData = Boolean(
     rationale?.llm_prompt ||
       rationale?.llm_raw_output ||
       hasOcrData ||
+      hasViralFit ||
       medalEvents.length > 0 ||
       featureAttributions.length > 0
+  );
+  const activeCritiqueChips = suggestedChips.length > 0 ? suggestedChips : [...CRITIQUE_CHIPS];
+  const critiquePanel = feedbackOpen && (
+    <div className="space-y-2 pt-1">
+      {!suggestionDismissed && (loadingSuggestion || suggestedNote) && (
+        <div
+          data-testid="ai-suggested-note-card"
+          className="rounded-md border border-primary/35 bg-primary/5 p-2.5 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary">
+              <Sparkles className="h-3 w-3" />
+              AI-Suggested Note
+            </span>
+            {loadingSuggestion && (
+              <span className="text-[10px] text-muted-foreground">Drafting...</span>
+            )}
+          </div>
+          <p className="text-[11px] text-foreground/90 leading-snug">
+            {loadingSuggestion
+              ? "Analyzing clip signals & HUD cues to draft a 1-sentence note..."
+              : suggestedNote}
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            <Button
+              type="button"
+              size="sm"
+              data-testid="approve-ai-note-btn"
+              variant="default"
+              className="text-[11px] h-6 px-2 gap-1"
+              disabled={submittingFeedback || loadingSuggestion}
+              onClick={() => handleApproveSuggestedNote("reject")}
+            >
+              <Check className="h-3 w-3" />
+              <span>✓ Approve Note &amp; Reject</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              className="text-[11px] h-6 px-2 gap-1"
+              disabled={submittingFeedback || loadingSuggestion}
+              onClick={() => handleApproveSuggestedNote("keep")}
+            >
+              <span>✓ Approve Note &amp; Keep</span>
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="text-[11px] h-6 px-2"
+              disabled={submittingFeedback}
+              onClick={() => setSuggestionDismissed(true)}
+            >
+              ✕ Skip Note
+            </Button>
+          </div>
+        </div>
+      )}
+      <div className="flex flex-wrap gap-1" aria-label="Quick critique tags">
+        {activeCritiqueChips.map(chipLabel => {
+          const selected = feedbackText.toLowerCase().includes(chipLabel.toLowerCase());
+          return (
+            <Button
+              key={chipLabel}
+              type="button"
+              size="sm"
+              variant={selected ? "default" : "outline"}
+              className="text-[11px] h-6 px-2"
+              onClick={() => handleCritiqueChip(chipLabel)}
+            >
+              {chipLabel}
+            </Button>
+          );
+        })}
+      </div>
+      <textarea
+        className="w-full text-xs bg-muted rounded p-2 resize-none h-20"
+        placeholder="What did the AI get wrong? (e.g. better for a montage, weak standalone)"
+        value={feedbackText}
+        onChange={e => setFeedbackText(e.target.value)}
+      />
+      <div className="flex gap-1">
+        <Button size="sm" className="text-xs h-7" disabled={submittingFeedback} onClick={handleDisagreeSubmit}>
+          {submittingFeedback ? "Saving..." : "Submit Feedback"}
+        </Button>
+        <Button variant="ghost" size="sm" className="text-xs h-7" onClick={() => setFeedbackOpen(false)}>Cancel</Button>
+      </div>
+    </div>
   );
   const parsedMoods = parseMoodScores(clip.mood_scores as unknown as Record<string, number> | string | null);
   const moodScore = Math.round(parsedMoods?.[mood] ?? clip.composite_score ?? 0);
@@ -702,6 +1223,7 @@ export function ReviewQueue() {
           </p>
         </div>
         <div className="flex items-center gap-2 flex-wrap">
+          {clearReprocessButton}
           <Button
             type="button"
             size="sm"
@@ -728,6 +1250,8 @@ export function ReviewQueue() {
         </div>
       </div>
 
+      {clearConfirmDialog}
+      {postRejectBanner}
       {gameFilterBar}
 
       <div className="grid grid-cols-[1fr_340px] gap-4">
@@ -909,7 +1433,7 @@ export function ReviewQueue() {
                     size="sm"
                     className="text-xs h-7"
                     disabled={submittingFeedback}
-                    onClick={() => setFeedbackOpen(!feedbackOpen)}
+                    onClick={handleToggleFeedback}
                   >
                     {clipFbState === "disagreed" ? "Feedback saved" : "I disagree"}
                   </Button>
@@ -939,6 +1463,46 @@ export function ReviewQueue() {
                       <span>Model: <strong className="text-foreground">{rationale.llm_model ?? "qwen3:8b"}</strong></span>
                       <span>Skill: <strong className="text-foreground">{rationale.skill_name ?? "Default Gaming"}</strong></span>
                     </div>
+                    {hasViralFit && viralFit && (
+                      <div
+                        data-testid="review-inspector-viral-fit"
+                        className="rounded-md border border-border/70 bg-muted/40 p-2 space-y-1.5"
+                      >
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          {typeof viralFit.viral_fit_score === "number" && (
+                            <Badge
+                              variant="secondary"
+                              className={`text-[10px] tabular-nums ${
+                                viralFit.viral_fit_score >= 75
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : viralFit.viral_fit_score >= 50
+                                    ? "border-amber-500/40 bg-amber-500/15 text-amber-300"
+                                    : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              }`}
+                            >
+                              Viral Fit: {Math.round(viralFit.viral_fit_score)}/100
+                            </Badge>
+                          )}
+                          {viralFit.duration_fit && (
+                            <Badge variant="outline" className="text-[10px]">
+                              {viralFit.duration_fit}
+                            </Badge>
+                          )}
+                          {viralFit.benchmark_source && (
+                            <span className="text-[10px] text-muted-foreground ml-auto truncate">
+                              {viralFit.benchmark_source}
+                            </span>
+                          )}
+                        </div>
+                        {Array.isArray(viralFit.reasons) && viralFit.reasons.length > 0 && (
+                          <ul className="list-disc pl-4 space-y-0.5 text-[10px] text-muted-foreground">
+                            {viralFit.reasons.map((reason, idx) => (
+                              <li key={`${reason}-${idx}`}>{reason}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
                     {hasOcrData && (
                       <div data-testid="review-inspector-ocr">
                         <p className="text-[11px] font-medium mb-1">On-Screen HUD OCR Text</p>
@@ -1031,39 +1595,7 @@ export function ReviewQueue() {
                     )}
                   </div>
                 )}
-                {feedbackOpen && (
-                  <div className="space-y-2 pt-1">
-                    <div className="flex flex-wrap gap-1" aria-label="Quick critique tags">
-                      {CRITIQUE_CHIPS.map(chip => {
-                        const selected = feedbackText.toLowerCase().includes(chip.toLowerCase());
-                        return (
-                          <Button
-                            key={chip}
-                            type="button"
-                            size="sm"
-                            variant={selected ? "default" : "outline"}
-                            className="text-[11px] h-6 px-2"
-                            onClick={() => handleCritiqueChip(chip)}
-                          >
-                            {chip}
-                          </Button>
-                        );
-                      })}
-                    </div>
-                    <textarea
-                      className="w-full text-xs bg-muted rounded p-2 resize-none h-20"
-                      placeholder="What did the AI get wrong? (e.g. better for a montage, weak standalone)"
-                      value={feedbackText}
-                      onChange={e => setFeedbackText(e.target.value)}
-                    />
-                    <div className="flex gap-1">
-                      <Button size="sm" className="text-xs h-7" disabled={submittingFeedback} onClick={handleDisagreeSubmit}>
-                        {submittingFeedback ? "Saving..." : "Submit Feedback"}
-                      </Button>
-                      <Button variant="ghost" size="sm" className="text-xs h-7" onClick={() => setFeedbackOpen(false)}>Cancel</Button>
-                    </div>
-                  </div>
-                )}
+                {critiquePanel}
               </CardContent>
             </Card>
           )}
@@ -1080,7 +1612,7 @@ export function ReviewQueue() {
                     size="sm"
                     className="text-xs h-7"
                     disabled={submittingFeedback}
-                    onClick={() => setFeedbackOpen(!feedbackOpen)}
+                    onClick={handleToggleFeedback}
                   >
                     {clipFbState === "disagreed" ? "Feedback saved" : "I disagree"}
                   </Button>
@@ -1094,39 +1626,7 @@ export function ReviewQueue() {
                     {clipFbState === "agreed" ? "Agreed" : "Agree"}
                   </Button>
                 </div>
-                {feedbackOpen && (
-                  <div className="space-y-2 pt-1">
-                    <div className="flex flex-wrap gap-1" aria-label="Quick critique tags">
-                      {CRITIQUE_CHIPS.map(chip => {
-                        const selected = feedbackText.toLowerCase().includes(chip.toLowerCase());
-                        return (
-                          <Button
-                            key={chip}
-                            type="button"
-                            size="sm"
-                            variant={selected ? "default" : "outline"}
-                            className="text-[11px] h-6 px-2"
-                            onClick={() => handleCritiqueChip(chip)}
-                          >
-                            {chip}
-                          </Button>
-                        );
-                      })}
-                    </div>
-                    <textarea
-                      className="w-full text-xs bg-muted rounded p-2 resize-none h-20"
-                      placeholder="What did the AI get wrong? (e.g. better for a montage, weak standalone)"
-                      value={feedbackText}
-                      onChange={e => setFeedbackText(e.target.value)}
-                    />
-                    <div className="flex gap-1">
-                      <Button size="sm" className="text-xs h-7" disabled={submittingFeedback} onClick={handleDisagreeSubmit}>
-                        {submittingFeedback ? "Saving..." : "Submit Feedback"}
-                      </Button>
-                      <Button variant="ghost" size="sm" className="text-xs h-7" onClick={() => setFeedbackOpen(false)}>Cancel</Button>
-                    </div>
-                  </div>
-                )}
+                {critiquePanel}
               </CardContent>
             </Card>
           )}

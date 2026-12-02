@@ -687,19 +687,8 @@ async def run_detection(
                 clip["edited_clip_path"] = None
                 if idx < ai_edit_limit and clip.get("clip_path"):
                     _check_cancel()
-                    plan = clip.get("edit_plan") or {
-                        "captions_on": bool(clip.get("transcript_segments")),
-                        "caption_style": "bold",
-                        "transition": "fade",
-                        "zoom_peak": True,
-                        "vertical_crop": False,
-                        "voice_mod": "none",
-                        "meme_text": None,
-                        "meme_sticker_query": None,
-                        "sfx_cue": "none",
-                    }
+                    plan = clip.get("edit_plan") or {}
                     ai_dst = out_dir / f"{clip_id}_ai_edit.mp4"
-                    peak_rel_s = max(0.5, (int(clip["timestamp_ms"]) - int(clip["start_time_ms"])) / 1000.0)
 
                     render_kwargs: dict = {
                         "video_path": str(path),
@@ -707,28 +696,18 @@ async def run_detection(
                         "end_ms": int(clip["end_time_ms"]),
                         "output_path": str(ai_dst),
                         "vertical_crop": bool(brand.get("vertical_crop", plan.get("vertical_crop", False))),
-                        "burn_captions": bool(plan.get("captions_on", True)),
+                        "burn_captions": True,
                         "caption_style": str(brand.get("caption_style") or plan.get("caption_style", "bold")),
                         "caption_segments": clip.get("transcript_segments") or [],
-                        "voice_mod": str(plan.get("voice_mod", "none")),
-                        "transition": str(plan.get("transition", "fade")),
-                        "zoom_peak_s": peak_rel_s if plan.get("zoom_peak", True) else None,
+                        "voice_mod": "none",
+                        "transition": "cut",
+                        "zoom_peak_s": None,
                         "normalize_audio": True,
                         "cancel_event": cancel_event,
                     }
 
                     if speaker_profiles is not None:
                         render_kwargs["speaker_profiles"] = speaker_profiles
-
-                    if auto_stickers_sfx:
-                        auto_overlays: list[dict] = []
-                        if plan.get("meme_text"):
-                            render_kwargs["meme_text"] = str(plan["meme_text"])
-                            render_kwargs["meme_text_start_s"] = peak_rel_s
-                        if plan.get("sfx_cue") and plan.get("sfx_cue") != "none":
-                            auto_overlays.append({"type": "sfx", "preset_id": str(plan["sfx_cue"])})
-                        if auto_overlays:
-                            render_kwargs["overlays"] = auto_overlays
 
                     if brand:
                         if brand.get("watermark_text"):

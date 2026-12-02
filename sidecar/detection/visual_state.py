@@ -88,8 +88,9 @@ def analyze_frames_visual_state(frames_bgr: list[np.ndarray]) -> dict[str, Any]:
         hsv = cv2.cvtColor(center_crop, cv2.COLOR_BGR2HSV)
         sat = hsv[:, :, 1]
         sat_median = float(np.median(sat))
+        sat_p75 = float(np.percentile(sat, 75))
         sat_means.append(float(np.mean(sat)))
-        if sat_median < 28.0:
+        if sat_median < 28.0 or (sat_median < 62.0 and sat_p75 < 85.0):
             gray_death_count += 1
 
         red_vignettes.append(_compute_red_vignette(bgr))

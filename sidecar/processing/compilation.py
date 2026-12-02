@@ -486,6 +486,50 @@ def detect_music_beats(music_path: str) -> dict:
         wav_tmp.unlink(missing_ok=True)
 
 
+def analyze_music_track(music_path: str) -> dict:
+    """Analyze a music track (mp3/wav/m4a/ogg/flac) for BPM, beats, drops, and montage pacing."""
+    music_file = Path(str(music_path or "").strip())
+    if not str(music_path or "").strip() or not music_file.is_file():
+        raise FileNotFoundError(f"Music track not found: {music_path}")
+
+    try:
+        beats_info = detect_music_beats(str(music_file))
+    except Exception:
+        if music_file.suffix.lower() == ".wav":
+            beats_info = _detect_beats_numpy_fallback(music_file)
+        else:
+            raise
+
+    duration_s = round(max(0.0, float(beats_info.get("duration_s") or 0.0)), 3)
+    raw_bpm = float(beats_info.get("bpm") or 120.0)
+    bpm = round(raw_bpm if 40.0 <= raw_bpm <= 240.0 else 120.0, 2)
+
+    all_beats = [round(float(t), 3) for t in (beats_info.get("beat_timestamps") or [])]
+    beat_count = len(all_beats)
+    beat_times_s = all_beats[:120]
+    drop_times_s = [round(float(t), 3) for t in (beats_info.get("drop_timestamps") or [])][:40]
+
+    beat_period_s = 60.0 / bpm
+    beats_per_cut = 8 if bpm >= 135.0 else 4
+    recommended_cut_len_s = round(max(1.5, min(6.0, beat_period_s * beats_per_cut)), 2)
+
+    if duration_s > 0.0:
+        recommended_clip_count = max(1, min(30, int(round(duration_s / recommended_cut_len_s))))
+    else:
+        recommended_clip_count = 1
+
+    return {
+        "path": str(music_file),
+        "duration_s": duration_s,
+        "bpm": bpm,
+        "beat_count": beat_count,
+        "beat_times_s": beat_times_s,
+        "drop_times_s": drop_times_s,
+        "recommended_clip_count": recommended_clip_count,
+        "recommended_cut_len_s": recommended_cut_len_s,
+    }
+
+
 def _compute_speed_ramp_plan(
     dur_s: float,
     impact_ms: int,

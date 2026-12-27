@@ -3748,6 +3748,9 @@ async fn execute_video_processing(
         "speaker_profiles": load_speaker_profiles(&state.db),
         "caption_color_mode": caption_color_mode,
         "custom_glossary": custom_glossary,
+        "ai_provider": read_ai_provider_pref(&state.db),
+        "gemini_api_key": read_string_pref(&state.db, "gemini_api_key", ""),
+        "gemini_model": read_gemini_model_pref(&state.db),
     });
     if let (Some(vp), Some(obj)) = (voiceprint_path, body.as_object_mut()) {
         obj.insert("voiceprint_path".to_string(), serde_json::json!(vp));
@@ -4200,6 +4203,11 @@ fn get_clipper_config(
         "local_vfx_dir": local_vfx_dir.to_string_lossy().to_string(),
         "queue_paused": queue_paused,
         "watch_folders": watch_folders,
+        "ai_provider": read_ai_provider_pref(&state.db),
+        "gemini_api_key": read_string_pref(&state.db, "gemini_api_key", ""),
+        "gemini_model": read_gemini_model_pref(&state.db),
+        "whop_api_key": read_string_pref(&state.db, "whop_api_key", ""),
+        "whop_company_id": read_string_pref(&state.db, "whop_company_id", ""),
     }))
 }
 
@@ -4209,6 +4217,12 @@ fn set_clipper_config(
     value: String,
     state: tauri::State<'_, AppState>,
 ) -> Result<(), String> {
+    let value = if key == "ai_provider" {
+        normalize_ai_provider(&value)
+            .ok_or_else(|| format!("ai_provider must be one of {:?}, got '{}'", AI_PROVIDERS, value))?
+    } else {
+        value
+    };
     {
         let conn = state.db.conn()?;
         conn.execute(
@@ -7306,6 +7320,555 @@ fn setup_file_logger(log_dir: &std::path::Path) {
     log::info!("GamePilot v{} started. Log: {}", env!("CARGO_PKG_VERSION"), log_path.display());
 }
 
+// ---------------------------------------------------------------------------
+// AI provider (Local / Gemini / Hybrid) + Whop settings persistence
+// ---------------------------------------------------------------------------
+
+pub(crate) const AI_PROVIDERS: &[&str] = &["local", "gemini", "hybrid"];
+pub(crate) const DEFAULT_GEMINI_MODEL: &str = "gemini-helium";
+
+fn write_string_pref(db: &Database, key: &str, value: &str) -> Result<(), String> {
+    let conn = db.conn()?;
+    conn.execute(
+        "INSERT OR REPLACE INTO user_preferences (key, value, updated_at) VALUES (?1, ?2, datetime('now'))",
+        rusqlite::params![key, value],
+    )
+    .map_err(|e| format!("DB error: {}", e))?;
+    Ok(())
+}
+
+fn normalize_ai_provider(v: &str) -> Option<String> {
+    let low = v.trim().to_lowercase();
+    AI_PROVIDERS.contains(&low.as_str()).then_some(low)
+}
+
+fn read_ai_provider_pref(db: &Database) -> String {
+    normalize_ai_provider(&read_string_pref(db, "ai_provider", "local")).unwrap_or_else(|| "local".to_string())
+}
+
+fn read_gemini_model_pref(db: &Database) -> String {
+    let m = read_string_pref(db, "gemini_model", DEFAULT_GEMINI_MODEL);
+    if m.trim().is_empty() {
+        DEFAULT_GEMINI_MODEL.to_string()
+    } else {
+        m.trim().to_string()
+    }
+}
+
+fn build_ai_provider_settings(db: &Database) -> serde_json::Value {
+    let provider = read_ai_provider_pref(db);
+    let gemini_api_key = read_string_pref(db, "gemini_api_key", "");
+    let whop_api_key = read_string_pref(db, "whop_api_key", "");
+    let whop_company_id = read_string_pref(db, "whop_company_id", "");
+    serde_json::json!({
+        "ai_provider": provider,
+        "mode": provider,
+        "local_model": read_ollama_model_pref(db),
+        "ollama_url": read_string_pref(db, "ollama_url", "http://localhost:11434"),
+        "gemini_api_key": gemini_api_key,
+        "gemini_model": read_gemini_model_pref(db),
+        "gemini_configured": !gemini_api_key.trim().is_empty(),
+        "whop_api_key": whop_api_key,
+        "whop_company_id": whop_company_id,
+        "whop_configured": !whop_api_key.trim().is_empty(),
+    })
+}
+
+/// Apply a partial settings update. Accepts `ai_provider` or `mode`, `local_model`
+/// (alias `ollama_model`), `gemini_api_key`, `gemini_model`, `whop_api_key`, `whop_company_id`.
+fn apply_ai_provider_settings(db: &Database, settings: &serde_json::Value) -> Result<(), String> {
+    let obj = settings.as_object().ok_or("settings must be an object")?;
+    let get = |k: &str| obj.get(k).and_then(|v| v.as_str()).map(|s| s.trim().to_string());
+
+    if let Some(p) = get("ai_provider").or_else(|| get("mode")) {
+        let norm = normalize_ai_provider(&p)
+            .ok_or_else(|| format!("ai_provider must be one of {:?}, got '{}'", AI_PROVIDERS, p))?;
+        write_string_pref(db, "ai_provider", &norm)?;
+    }
+    if let Some(m) = get("local_model").or_else(|| get("ollama_model")).filter(|m| !m.is_empty()) {
+        write_string_pref(db, "ollama_model", &m)?;
+    }
+    if let Some(m) = get("gemini_model") {
+        let m = if m.is_empty() { DEFAULT_GEMINI_MODEL.to_string() } else { m };
+        write_string_pref(db, "gemini_model", &m)?;
+    }
+    for key in ["gemini_api_key", "whop_api_key", "whop_company_id"] {
+        if let Some(v) = get(key) {
+            write_string_pref(db, key, &v)?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn get_ai_provider_settings(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    Ok(build_ai_provider_settings(&state.db))
+}
+
+#[tauri::command]
+fn save_ai_provider_settings(
+    settings: serde_json::Value,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    apply_ai_provider_settings(&state.db, &settings)?;
+    Ok(build_ai_provider_settings(&state.db))
+}
+
+fn require_sidecar(feature: &str) -> Result<std::sync::Arc<clipper::sidecar::SidecarState>, String> {
+    SIDECAR_STATE
+        .get()
+        .cloned()
+        .ok_or_else(|| format!("Clip processing sidecar is not running; cannot {}. Restart it from Settings.", feature))
+}
+
+#[tauri::command]
+async fn test_gemini_connection(
+    api_key: Option<String>,
+    model: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let key = api_key
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| read_string_pref(&state.db, "gemini_api_key", "").trim().to_string());
+    if key.is_empty() {
+        return Err("Gemini API key is required. Paste it in Settings → AI Brain Provider.".to_string());
+    }
+    let model = model
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .unwrap_or_else(|| read_gemini_model_pref(&state.db));
+    let sidecar = require_sidecar("test Gemini")?;
+    let body = serde_json::json!({ "api_key": key, "model": model });
+    clipper::sidecar::sidecar_request(&sidecar, "POST", "/ai/test-gemini", Some(body)).await
+}
+
+#[tauri::command]
+async fn detect_best_local_model(state: tauri::State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let ollama_url = {
+        let v = read_string_pref(&state.db, "ollama_url", "http://localhost:11434");
+        if v.trim().is_empty() { "http://localhost:11434".to_string() } else { v.trim().to_string() }
+    };
+    let sidecar = require_sidecar("detect the best local model")?;
+    let path = format!("/ai/best-local-model?ollama_url={}", urlencoding::encode(&ollama_url));
+    clipper::sidecar::sidecar_request(&sidecar, "GET", &path, None).await
+}
+
+// ---------------------------------------------------------------------------
+// Auto-Meme & Soundboard Studio + Trending calibration (sidecar proxies)
+// ---------------------------------------------------------------------------
+
+fn merge_json_options(body: &mut serde_json::Value, options: Option<serde_json::Value>) {
+    if let (Some(serde_json::Value::Object(opts)), Some(obj)) = (options, body.as_object_mut()) {
+        for (k, v) in opts {
+            obj.entry(k).or_insert(v);
+        }
+    }
+}
+
+/// Snake_case sidecar body for a stored clip: `video_path`, `start_ms`, `end_ms`,
+/// `game_id`, `transcript`, `caption_segments`, `mood`.
+fn clip_meme_context(db: &Database, clip_id: &str) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let clip = clipper::clips::get_clip(db, clip_id)?;
+    let has_clip_file = clip
+        .clip_path
+        .as_deref()
+        .map(|p| !p.trim().is_empty() && std::path::Path::new(p).exists())
+        .unwrap_or(false);
+    // Prefer the extracted clip file (times relative to 0); fall back to the source VOD window.
+    let (video_path, start_ms, end_ms) = if has_clip_file {
+        let dur = clip.duration_ms.unwrap_or(clip.end_time_ms - clip.start_time_ms).max(0);
+        (clip.clip_path.clone().unwrap_or_default(), 0, dur)
+    } else {
+        (clip.source_video.clone(), clip.start_time_ms, clip.end_time_ms)
+    };
+    let mood = clip
+        .mood_scores
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(s).ok())
+        .and_then(|m| {
+            m.into_iter()
+                .filter_map(|(k, v)| v.as_f64().map(|f| (k, f)))
+                .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(k, _)| k)
+        })
+        .unwrap_or_else(|| "auto".to_string());
+    let mut m = serde_json::Map::new();
+    m.insert("clip_id".into(), serde_json::json!(clip.id));
+    m.insert("video_path".into(), serde_json::json!(video_path));
+    m.insert("start_ms".into(), serde_json::json!(start_ms));
+    m.insert("end_ms".into(), serde_json::json!(end_ms));
+    m.insert("game_id".into(), serde_json::json!(clip.game_id.unwrap_or_else(|| "generic".to_string())));
+    m.insert("transcript".into(), serde_json::json!(clip.transcript.unwrap_or_default()));
+    m.insert("mood".into(), serde_json::json!(mood));
+    if let Some(segs) = clip
+        .transcript_segments
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    {
+        m.insert("caption_segments".into(), segs);
+    }
+    Ok(m)
+}
+
+fn put_opt<T: serde::Serialize>(m: &mut serde_json::Map<String, serde_json::Value>, key: &str, v: Option<T>) {
+    if let Some(v) = v {
+        m.insert(key.to_string(), serde_json::json!(v));
+    }
+}
+
+fn non_empty(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+#[tauri::command]
+async fn get_trending_meme_catalog(
+    giphy_api_key: Option<String>,
+    scrapebadger_api_key: Option<String>,
+    game_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let giphy = non_empty(giphy_api_key).unwrap_or_else(|| read_string_pref(&state.db, "giphy_api_key", ""));
+    let scrape =
+        non_empty(scrapebadger_api_key).unwrap_or_else(|| read_string_pref(&state.db, "scrapebadger_api_key", ""));
+    let mut query: Vec<String> = Vec::new();
+    for (k, v) in [("giphy_api_key", giphy), ("scrapebadger_api_key", scrape)] {
+        if !v.trim().is_empty() {
+            query.push(format!("{}={}", k, urlencoding::encode(v.trim())));
+        }
+    }
+    if let Some(g) = non_empty(game_id) {
+        query.push(format!("game_id={}", urlencoding::encode(&g)));
+    }
+    let path = if query.is_empty() {
+        "/memes/catalog".to_string()
+    } else {
+        format!("/memes/catalog?{}", query.join("&"))
+    };
+    let sidecar = require_sidecar("load the meme catalog")?;
+    clipper::sidecar::sidecar_request(&sidecar, "GET", &path, None).await
+}
+
+/// Plan meme overlays + SFX cues. Pass either `clip_id` (stored clip) or `video_path`;
+/// explicit arguments override values inferred from the stored clip.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn auto_plan_clip_memes(
+    clip_id: Option<String>,
+    video_path: Option<String>,
+    start_ms: Option<i64>,
+    end_ms: Option<i64>,
+    mood: Option<String>,
+    game_id: Option<String>,
+    transcript: Option<String>,
+    preset: Option<String>,
+    whop_mode: Option<bool>,
+    options: Option<serde_json::Value>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let mut m = match non_empty(clip_id) {
+        Some(cid) => clip_meme_context(&state.db, &cid)?,
+        None => serde_json::Map::new(),
+    };
+    put_opt(&mut m, "video_path", non_empty(video_path));
+    put_opt(&mut m, "start_ms", start_ms);
+    put_opt(&mut m, "end_ms", end_ms);
+    put_opt(&mut m, "mood", non_empty(mood));
+    put_opt(&mut m, "game_id", non_empty(game_id));
+    put_opt(&mut m, "transcript", transcript);
+    m.insert("preset".into(), serde_json::json!(non_empty(preset).unwrap_or_else(|| "viral_meme".to_string())));
+    m.insert("whop_mode".into(), serde_json::json!(whop_mode.unwrap_or(false)));
+    m.remove("caption_segments");
+    if !m.get("video_path").and_then(|v| v.as_str()).map(|s| !s.is_empty()).unwrap_or(false) {
+        return Err("clip_id or video_path is required to plan memes.".to_string());
+    }
+    let mut body = serde_json::Value::Object(m);
+    merge_json_options(&mut body, options);
+    let sidecar = require_sidecar("plan memes")?;
+    clipper::sidecar::sidecar_request(&sidecar, "POST", "/memes/auto-plan", Some(body)).await
+}
+
+/// Render a planned meme clip to MP4. Pass either `clip_id` or `video_path`.
+/// `output_path` defaults to `<app_data>/clips/auto_memes/<name>_meme_<ts>.mp4`.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+async fn render_auto_meme_clip(
+    plan: serde_json::Value,
+    clip_id: Option<String>,
+    video_path: Option<String>,
+    output_path: Option<String>,
+    burn_captions: Option<bool>,
+    caption_segments: Option<serde_json::Value>,
+    vertical_9x16: Option<bool>,
+    normalize_lufs: Option<bool>,
+    options: Option<serde_json::Value>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let mut m = match non_empty(clip_id) {
+        Some(cid) => clip_meme_context(&state.db, &cid)?,
+        None => serde_json::Map::new(),
+    };
+    let explicit_video = non_empty(video_path);
+    if explicit_video.is_none() && m.get("start_ms").and_then(|v| v.as_i64()).unwrap_or(0) > 0 {
+        return Err("This clip has not been extracted to its own file yet; export it first or pass video_path.".to_string());
+    }
+    put_opt(&mut m, "video_path", explicit_video);
+    let video = m
+        .get("video_path")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .filter(|s| !s.is_empty())
+        .ok_or("clip_id or video_path is required to render a meme clip.")?;
+    let output = match non_empty(output_path) {
+        Some(p) => p,
+        None => {
+            let app_data_dir = state.app_handle.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let dir = app_data_dir.join("clips").join("auto_memes");
+            let _ = std::fs::create_dir_all(&dir);
+            let stem = std::path::Path::new(&video)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "clip".to_string());
+            dir.join(format!("{}_meme_{}.mp4", stem, chrono::Utc::now().format("%Y%m%d_%H%M%S")))
+                .to_string_lossy()
+                .to_string()
+        }
+    };
+    m.insert("output_path".into(), serde_json::json!(output));
+    m.insert("plan".into(), plan);
+    m.insert("burn_captions".into(), serde_json::json!(burn_captions.unwrap_or(true)));
+    m.insert("vertical_9x16".into(), serde_json::json!(vertical_9x16.unwrap_or(false)));
+    m.insert("normalize_lufs".into(), serde_json::json!(normalize_lufs.unwrap_or(true)));
+    if let Some(segs) = caption_segments {
+        m.insert("caption_segments".into(), segs);
+    }
+    for k in ["mood", "transcript", "game_id", "start_ms", "end_ms"] {
+        m.remove(k);
+    }
+    let mut body = serde_json::Value::Object(m);
+    merge_json_options(&mut body, options);
+    let sidecar = require_sidecar("render the meme clip")?;
+    clipper::sidecar::sidecar_request(&sidecar, "POST", "/memes/render", Some(body)).await
+}
+
+#[tauri::command]
+async fn run_trending_calibration(
+    game_id: Option<String>,
+    channels: Option<Vec<String>>,
+    options: Option<serde_json::Value>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let app_data_dir = state.app_handle.path().app_data_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut body = serde_json::json!({
+        "db_path": app_data_dir.join("gamepilot.db").to_string_lossy(),
+        "game_id": game_id.map(|g| g.trim().to_string()).filter(|g| !g.is_empty()),
+        "channels": channels,
+    });
+    merge_json_options(&mut body, options);
+    let sidecar = require_sidecar("run trending calibration")?;
+    clipper::sidecar::sidecar_request(&sidecar, "POST", "/eval/trending-calibration", Some(body)).await
+}
+
+// ---------------------------------------------------------------------------
+// Whop Content Rewards commands
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn list_whop_campaigns(state: tauri::State<'_, AppState>) -> Result<Vec<clipper::whop::WhopCampaign>, String> {
+    let conn = state.db.conn()?;
+    clipper::whop::list_whop_campaigns(&conn)
+}
+
+#[tauri::command]
+fn upsert_whop_campaign(
+    campaign: clipper::whop::WhopCampaign,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::whop::WhopCampaign, String> {
+    let conn = state.db.conn()?;
+    clipper::whop::upsert_whop_campaign(&conn, &campaign)
+}
+
+#[tauri::command]
+fn delete_whop_campaign(id: String, state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let conn = state.db.conn()?;
+    clipper::whop::delete_whop_campaign(&conn, id.trim())
+}
+
+#[tauri::command]
+fn list_whop_submissions(
+    campaign_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<clipper::whop::WhopSubmission>, String> {
+    let conn = state.db.conn()?;
+    clipper::whop::list_whop_submissions(&conn, campaign_id.as_deref())
+}
+
+#[tauri::command]
+fn create_whop_submission(
+    submission: clipper::whop::WhopSubmission,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::whop::WhopSubmission, String> {
+    let conn = state.db.conn()?;
+    clipper::whop::create_whop_submission(&conn, &submission)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn update_whop_submission(
+    id: String,
+    status: Option<String>,
+    post_url: Option<String>,
+    posted_url: Option<String>,
+    platform: Option<String>,
+    views: Option<i64>,
+    notes: Option<String>,
+    submitted_at: Option<String>,
+    estimated_payout: Option<f64>,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::whop::WhopSubmission, String> {
+    let patch = clipper::whop::WhopSubmissionPatch {
+        status,
+        post_url: post_url.or(posted_url),
+        platform,
+        views,
+        notes,
+        submitted_at,
+        estimated_payout,
+    };
+    let conn = state.db.conn()?;
+    clipper::whop::update_whop_submission(&conn, id.trim(), &patch)
+}
+
+#[tauri::command]
+fn delete_whop_submission(id: String, state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    let conn = state.db.conn()?;
+    clipper::whop::delete_whop_submission(&conn, id.trim())
+}
+
+/// Validate a clip against a Whop campaign. Clip facts are inferred from the stored
+/// clip (`clip_id`) when available; explicit arguments override the inference.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+fn validate_clip_for_whop(
+    campaign_id: String,
+    clip_id: Option<String>,
+    clip_duration_s: Option<f64>,
+    has_captions: Option<bool>,
+    has_meme_or_sfx: Option<bool>,
+    is_vertical_9x16: Option<bool>,
+    caption_text: Option<String>,
+    posted_at: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<clipper::whop::WhopComplianceReport, String> {
+    let campaign = {
+        let conn = state.db.conn()?;
+        clipper::whop::get_whop_campaign(&conn, campaign_id.trim())?
+            .ok_or_else(|| format!("Whop campaign '{}' not found", campaign_id))?
+    };
+    let clip = match clip_id.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cid) => match clipper::clips::get_clip(&state.db, cid) {
+            Ok(c) => Some(c),
+            // Allow demo/in-memory clips when explicit clip_duration_s is provided.
+            Err(_) if clip_duration_s.is_some() => None,
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    let inferred_duration = clip.as_ref().map(|c| {
+        c.duration_ms.unwrap_or(c.end_time_ms - c.start_time_ms).max(0) as f64 / 1000.0
+    });
+    let duration = clip_duration_s
+        .or(inferred_duration)
+        .ok_or("clip_duration_s or clip_id is required")?;
+    let has_edit = clip
+        .as_ref()
+        .and_then(|c| c.edited_clip_path.as_deref())
+        .map(|p| !p.trim().is_empty())
+        .unwrap_or(false);
+    let inferred_vertical = has_edit
+        || clip
+            .as_ref()
+            .and_then(|c| c.format_recommendation.as_deref())
+            .map(|f| {
+                let low = f.to_lowercase();
+                low.contains("vertical")
+                    || low.contains("9x16")
+                    || low.contains("9:16")
+                    || low.contains("shorts")
+                    || low.contains("tiktok")
+            })
+            .unwrap_or(false);
+    let inferred_captions = clip
+        .as_ref()
+        .map(|c| c.transcript.as_deref().map(|t| !t.trim().is_empty()).unwrap_or(false))
+        .unwrap_or(false);
+    let auto_fx = read_bool_pref(&state.db, "auto_stickers_sfx", true);
+    // Treat a forwarded clip title (no `#` or `@`) as advisory rather than a post caption.
+    let explicit_caption = caption_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && (c.contains('#') || c.contains('@')));
+    let ctx = clipper::whop::WhopComplianceContext {
+        caption_text: explicit_caption,
+        posted_at: posted_at.as_deref().and_then(clipper::whop::parse_timestamp),
+        now: None,
+    };
+    Ok(clipper::whop::validate_clip_for_whop_campaign_with(
+        duration,
+        has_captions.unwrap_or(inferred_captions),
+        has_meme_or_sfx.unwrap_or(has_edit && auto_fx),
+        is_vertical_9x16.unwrap_or(inferred_vertical),
+        &campaign,
+        &ctx,
+    ))
+}
+
+#[tauri::command]
+async fn test_whop_connection(
+    api_key: Option<String>,
+    company_id: Option<String>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let key = api_key
+        .filter(|k| !k.trim().is_empty())
+        .unwrap_or_else(|| read_string_pref(&state.db, "whop_api_key", ""));
+    let company = company_id
+        .filter(|c| !c.trim().is_empty())
+        .unwrap_or_else(|| read_string_pref(&state.db, "whop_company_id", ""));
+    clipper::whop::test_whop_connection_at(clipper::whop::WHOP_API_BASE, &key, Some(&company)).await
+}
+
+#[tauri::command]
+async fn sync_whop_exports(
+    resources: Option<Vec<String>>,
+    state: tauri::State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let key = read_string_pref(&state.db, "whop_api_key", "");
+    let company = read_string_pref(&state.db, "whop_company_id", "");
+    if key.trim().is_empty() {
+        return Err("Whop API key is required. Add it in Settings → Integrations.".to_string());
+    }
+    if company.trim().is_empty() {
+        return Err("Whop company/account ID (biz_...) is required to sync exports.".to_string());
+    }
+    let wanted: Vec<String> = resources
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| clipper::whop::SUPPORTED_EXPORT_RESOURCES.iter().map(|s| s.to_string()).collect());
+    let mut results = Vec::new();
+    for resource in wanted {
+        match clipper::whop::create_whop_export(&key, resource.trim(), &company).await {
+            Ok(export) => results.push(serde_json::json!({ "resource": resource, "ok": true, "export": export })),
+            Err(e) => results.push(serde_json::json!({ "resource": resource, "ok": false, "error": e })),
+        }
+    }
+    let ok_count = results.iter().filter(|r| r["ok"] == true).count();
+    Ok(serde_json::json!({
+        "results": results,
+        "ok_count": ok_count,
+        "synced_at": chrono::Utc::now().to_rfc3339(),
+    }))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let fallback_dir = dirs::data_dir()
@@ -7558,6 +8121,24 @@ pub fn run() {
             publish_clip_to_postiz,
             share_clip_to_discord,
             post_to_postiz,
+            list_whop_campaigns,
+            upsert_whop_campaign,
+            delete_whop_campaign,
+            list_whop_submissions,
+            create_whop_submission,
+            update_whop_submission,
+            delete_whop_submission,
+            validate_clip_for_whop,
+            test_whop_connection,
+            sync_whop_exports,
+            get_ai_provider_settings,
+            save_ai_provider_settings,
+            test_gemini_connection,
+            detect_best_local_model,
+            get_trending_meme_catalog,
+            auto_plan_clip_memes,
+            render_auto_meme_clip,
+            run_trending_calibration,
         ])
         .on_window_event(|window, event| {
             if window.label() == "main" {
@@ -8326,5 +8907,75 @@ mod job_lifecycle_tests {
 
         // Only 'detecting' remains; "all" clears it
         assert_eq!(clear_processing_queue_inner(&db, "all").unwrap(), 1);
+    }
+}
+
+#[cfg(test)]
+mod ai_provider_settings_tests {
+    use super::*;
+
+    #[test]
+    fn defaults_when_unset() {
+        let db = Database::open_in_memory().unwrap();
+        let s = build_ai_provider_settings(&db);
+        assert_eq!(s["ai_provider"], "local");
+        assert_eq!(s["mode"], "local");
+        assert_eq!(s["gemini_model"], "gemini-helium");
+        assert_eq!(s["gemini_api_key"], "");
+        assert_eq!(s["gemini_configured"], false);
+        assert_eq!(s["whop_configured"], false);
+    }
+
+    #[test]
+    fn partial_save_roundtrip_and_validation() {
+        let db = Database::open_in_memory().unwrap();
+        apply_ai_provider_settings(
+            &db,
+            &serde_json::json!({
+                "mode": "Hybrid",
+                "gemini_api_key": " AIza-test ",
+                "whop_api_key": "whop_key",
+                "whop_company_id": "biz_123",
+                "local_model": "qwen3.5:9b"
+            }),
+        )
+        .unwrap();
+        let s = build_ai_provider_settings(&db);
+        assert_eq!(s["ai_provider"], "hybrid");
+        assert_eq!(s["gemini_api_key"], "AIza-test");
+        assert_eq!(s["gemini_configured"], true);
+        assert_eq!(s["whop_company_id"], "biz_123");
+        assert_eq!(s["local_model"], "qwen3.5:9b");
+        assert_eq!(s["gemini_model"], "gemini-helium");
+
+        // Partial update leaves other keys intact; blank model resets to default.
+        apply_ai_provider_settings(&db, &serde_json::json!({ "ai_provider": "gemini", "gemini_model": "gemini-4-neon" })).unwrap();
+        let s = build_ai_provider_settings(&db);
+        assert_eq!(s["ai_provider"], "gemini");
+        assert_eq!(s["gemini_model"], "gemini-4-neon");
+        assert_eq!(s["whop_api_key"], "whop_key");
+        apply_ai_provider_settings(&db, &serde_json::json!({ "gemini_model": "" })).unwrap();
+        assert_eq!(build_ai_provider_settings(&db)["gemini_model"], "gemini-helium");
+
+        assert!(apply_ai_provider_settings(&db, &serde_json::json!({ "ai_provider": "openai" })).is_err());
+        assert!(apply_ai_provider_settings(&db, &serde_json::json!("nope")).is_err());
+        assert_eq!(build_ai_provider_settings(&db)["ai_provider"], "gemini");
+    }
+
+    #[test]
+    fn invalid_stored_provider_falls_back_to_local() {
+        let db = Database::open_in_memory().unwrap();
+        write_string_pref(&db, "ai_provider", "garbage").unwrap();
+        assert_eq!(read_ai_provider_pref(&db), "local");
+    }
+
+    #[test]
+    fn merge_json_options_does_not_override_existing_keys() {
+        let mut body = serde_json::json!({ "clip_id": "c1" });
+        merge_json_options(&mut body, Some(serde_json::json!({ "clip_id": "evil", "max_memes": 3 })));
+        assert_eq!(body["clip_id"], "c1");
+        assert_eq!(body["max_memes"], 3);
+        merge_json_options(&mut body, None);
+        assert_eq!(body["max_memes"], 3);
     }
 }

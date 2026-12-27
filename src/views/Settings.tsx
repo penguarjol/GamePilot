@@ -210,6 +210,90 @@ export function Settings() {
   const [giphyApiKey, setGiphyApiKey] = useState("");
   const [scrapebadgerApiKey, setScrapebadgerApiKey] = useState("");
   const [freesoundApiKey, setFreesoundApiKey] = useState("");
+  const [aiMode, setAiMode] = useState<"local" | "gemini" | "hybrid">("local");
+  const [aiLocalModel, setAiLocalModel] = useState("qwen3.5:9b");
+  const [aiGeminiModel, setAiGeminiModel] = useState("gemini-helium");
+  const [aiGeminiKey, setAiGeminiKey] = useState("");
+  const [whopApiKey, setWhopApiKey] = useState("");
+  const [aiBusy, setAiBusy] = useState<"save" | "detect" | "test" | null>(null);
+  const [aiDetectNote, setAiDetectNote] = useState<string | null>(null);
+  const [aiTestNote, setAiTestNote] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    invoke<Record<string, unknown>>("get_ai_provider_settings")
+      .then((s) => {
+        const mode = String(s.mode ?? s.ai_provider ?? "");
+        if (mode === "local" || mode === "gemini" || mode === "hybrid") setAiMode(mode);
+        if (typeof s.local_model === "string" && s.local_model) setAiLocalModel(s.local_model);
+        if (typeof s.gemini_model === "string" && s.gemini_model) setAiGeminiModel(s.gemini_model);
+        if (typeof s.gemini_api_key === "string") setAiGeminiKey(s.gemini_api_key);
+        if (typeof s.whop_api_key === "string") setWhopApiKey(s.whop_api_key);
+      })
+      .catch(() => { /* backend command unavailable (browser preview) */ });
+  }, []);
+
+  const saveAiProvider = async (extra?: Record<string, unknown>) => {
+    setAiBusy("save");
+    try {
+      await invoke("save_ai_provider_settings", {
+        settings: {
+          mode: aiMode,
+          local_model: aiLocalModel,
+          gemini_model: aiGeminiModel,
+          gemini_api_key: aiGeminiKey.trim(),
+          ...extra,
+        },
+      });
+      toast.success("AI provider settings saved");
+    } catch (e) {
+      toast.error(`Could not save AI provider settings: ${e}`);
+    } finally {
+      setAiBusy(null);
+    }
+  };
+
+  const detectBestLocalModel = async () => {
+    setAiBusy("detect");
+    setAiDetectNote(null);
+    try {
+      const res = await invoke<Record<string, unknown>>("detect_best_local_model");
+      const rec = String(res.recommended ?? res.model ?? res.recommended_model ?? "").trim();
+      const reason = typeof res.reason === "string" ? res.reason : "";
+      const installed = Array.isArray(res.installed) ? res.installed.map(String) : [];
+      if (rec) setAiLocalModel(rec);
+      setAiDetectNote(
+        rec
+          ? `Recommended: ${rec}${reason ? ` — ${reason}` : ""}${installed.length ? ` (installed: ${installed.join(", ")})` : ""}`
+          : "No suitable local model detected — pull qwen3.5:9b with Ollama.",
+      );
+    } catch (e) {
+      setAiDetectNote(`Detection failed: ${e}`);
+    } finally {
+      setAiBusy(null);
+    }
+  };
+
+  const testGeminiConnection = async () => {
+    setAiBusy("test");
+    setAiTestNote(null);
+    try {
+      const res = await invoke<unknown>("test_gemini_connection", {
+        apiKey: aiGeminiKey.trim() || null,
+        model: aiGeminiModel,
+      });
+      const r = res && typeof res === "object" ? (res as Record<string, unknown>) : {};
+      const ok = r.ok !== false;
+      const text = typeof res === "string" ? res : typeof r.message === "string" ? r.message : ok ? `Gemini ${aiGeminiModel} reachable` : "Gemini test failed";
+      setAiTestNote({ ok, text });
+      if (ok) toast.success(text);
+      else toast.error(text);
+    } catch (e) {
+      setAiTestNote({ ok: false, text: String(e) });
+      toast.error(`Gemini connection failed: ${e}`);
+    } finally {
+      setAiBusy(null);
+    }
+  };
   const [activeSkill, setActiveSkill] = useState("default-gaming");
   const [skills, setSkills] = useState<Array<{ id: string; name: string; description: string; content: string; path: string; builtin: boolean }>>([]);
   const [editingSkillId, setEditingSkillId] = useState<string>("default-gaming");
@@ -1390,7 +1474,136 @@ export function Settings() {
                   } catch (e) { toast.error(`Save failed: ${e}`); }
                 }}>Save</Button>
               </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  aria-label="Whop Content Rewards API key"
+                  data-testid="settings-whop-api-key"
+                  className="flex-1 text-sm bg-muted border border-border rounded px-3 py-1.5"
+                  placeholder="Whop Content Rewards API key (whop.com/dashboard/developer)"
+                  value={whopApiKey}
+                  onChange={e => setWhopApiKey(e.target.value)}
+                  onBlur={async () => { try { await invoke("save_ai_provider_settings", { settings: { whop_api_key: whopApiKey.trim() } }); } catch {} }}
+                />
+                <Button variant="outline" size="sm" onClick={async () => {
+                  try {
+                    await invoke("save_ai_provider_settings", { settings: { whop_api_key: whopApiKey.trim() } });
+                    toast.success("Whop API key saved");
+                  } catch (e) { toast.error(`Save failed: ${e}`); }
+                }}>Save</Button>
+              </div>
             </div>
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* AI Brain Provider & Gemini Integration */}
+      <Card data-testid="ai-provider-settings-card" className="bg-card/90 border-border/70 shadow-sm">
+        <CardHeader className="flex flex-row items-center justify-between space-y-0">
+          <CardTitle>AI Brain Provider &amp; Gemini Integration</CardTitle>
+          <Badge variant="secondary" className="text-[11px]">
+            {aiMode === "local" ? `Local ${aiLocalModel}` : aiMode === "gemini" ? `Gemini ${aiGeminiModel}` : "Hybrid"}
+          </Badge>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div>
+            <p className="text-sm font-medium">Provider Mode</p>
+            <p className="text-xs text-muted-foreground mb-2">
+              Choose where highlight scoring runs. Local keeps everything on your GPU; Gemini uses your subscription or API key; Hybrid scores locally and reranks the top clips with Gemini.
+            </p>
+            <div role="radiogroup" aria-label="AI provider mode" className="inline-flex flex-wrap rounded-lg border border-border bg-muted/50 p-0.5 gap-0.5">
+              {([
+                { id: "local", label: "Local Ollama" },
+                { id: "gemini", label: "Gemini Subscription / API" },
+                { id: "hybrid", label: "Hybrid (Local + Gemini Rerank)" },
+              ] as const).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  role="radio"
+                  aria-checked={aiMode === opt.id}
+                  data-testid={`ai-mode-${opt.id}`}
+                  onClick={() => setAiMode(opt.id)}
+                  className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer ${
+                    aiMode === opt.id ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {aiMode !== "gemini" && (
+            <div className="space-y-2 rounded-xl border border-border/70 bg-background/60 p-3.5">
+              <p className="text-sm font-medium">Local Model</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  aria-label="Local Ollama model"
+                  data-testid="ai-local-model-select"
+                  className="text-sm bg-muted border border-border rounded px-3 py-1.5"
+                  value={aiLocalModel}
+                  onChange={e => setAiLocalModel(e.target.value)}
+                >
+                  <option value="qwen3.5:9b">qwen3.5:9b (best for 12 GB GPUs)</option>
+                  <option value="qwen3:8b">qwen3:8b (lighter / faster)</option>
+                </select>
+                <Button variant="outline" size="sm" data-testid="ai-detect-local-model" disabled={aiBusy !== null} onClick={detectBestLocalModel}>
+                  {aiBusy === "detect" ? "Detecting..." : "Auto-Detect Best Local Model"}
+                </Button>
+              </div>
+              {aiDetectNote && <p className="text-xs text-muted-foreground">{aiDetectNote}</p>}
+            </div>
+          )}
+
+          {aiMode !== "local" && (
+            <div className="space-y-2 rounded-xl border border-border/70 bg-background/60 p-3.5">
+              <p className="text-sm font-medium">Gemini</p>
+              <input
+                type="password"
+                aria-label="Gemini API key"
+                data-testid="ai-gemini-api-key"
+                className="w-full text-sm bg-muted border border-border rounded px-3 py-1.5"
+                placeholder="Gemini API key (aistudio.google.com/apikey)"
+                value={aiGeminiKey}
+                onChange={e => setAiGeminiKey(e.target.value)}
+              />
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                {([
+                  { id: "gemini-helium", name: "Gemini Helium", note: "Fast Default" },
+                  { id: "gemini-4-neon", name: "Gemini 4 Neon", note: "Frontier Multimodal" },
+                  { id: "gemini-decision-2", name: "Gemini Decision 2", note: "Calibrated Scoring" },
+                ] as const).map((m) => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    data-testid={`ai-gemini-model-${m.id}`}
+                    aria-pressed={aiGeminiModel === m.id}
+                    onClick={() => setAiGeminiModel(m.id)}
+                    className={`text-left rounded-lg border px-3 py-2 transition-colors cursor-pointer ${
+                      aiGeminiModel === m.id ? "border-primary/60 bg-primary/10" : "border-border/70 hover:bg-muted/60"
+                    }`}
+                  >
+                    <p className="text-sm font-medium">{m.name}</p>
+                    <p className="text-[11px] text-muted-foreground">{m.note}</p>
+                  </button>
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button variant="outline" size="sm" data-testid="ai-test-gemini" disabled={aiBusy !== null} onClick={testGeminiConnection}>
+                  {aiBusy === "test" ? "Testing..." : "Test Gemini Connection"}
+                </Button>
+                {aiTestNote && (
+                  <span className={`text-xs ${aiTestNote.ok ? "text-emerald-300" : "text-rose-300"}`}>{aiTestNote.text}</span>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <Button size="sm" data-testid="ai-provider-save" disabled={aiBusy !== null} onClick={() => saveAiProvider()}>
+              {aiBusy === "save" ? "Saving..." : "Save AI Provider"}
+            </Button>
           </div>
         </CardContent>
       </Card>

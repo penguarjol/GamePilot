@@ -19,7 +19,7 @@ FORMAT_PROFILES: dict[str, dict[str, Any]] = {
     "tiktok_9x16": {
         "label": "TikTok (9:16 Fast Hook)",
         "aspect_ratio": "9:16",
-        "target_dur_s": (14, 34),
+        "target_dur_s": (16, 33),
         "pre_pad_s": 14,          # Causal pre-heavy (play precedes reaction)
         "post_pad_s": 5,          # Tight cutoff right after punchline
         "max_expand_pre": 6,
@@ -35,7 +35,7 @@ FORMAT_PROFILES: dict[str, dict[str, Any]] = {
     "yt_short_9x16": {
         "label": "YouTube Shorts (9:16 Micro-Arc)",
         "aspect_ratio": "9:16",
-        "target_dur_s": (26, 58),
+        "target_dur_s": (23, 52),
         "pre_pad_s": 22,          # Full play setup -> climax
         "post_pad_s": 8,          # Reaction + resolution
         "max_expand_pre": 10,

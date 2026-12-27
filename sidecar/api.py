@@ -73,6 +73,10 @@ class DetectRequest(BaseModel):
     proofread_captions: bool = True
     enable_ocr: bool = True
     ranker_state: Optional[dict] = None
+    ai_provider: str = "local"
+    gemini_api_key: Optional[str] = None
+    gemini_model: str = "gemini-helium"
+    use_decision_model: bool = False
 
 
 class DetectResponse(BaseModel):
@@ -219,6 +223,10 @@ def _detect_kwargs(req: DetectRequest, **extra) -> dict:
         "proofread_captions": req.proofread_captions,
         "enable_ocr": req.enable_ocr,
         "ranker_state": req.ranker_state,
+        "ai_provider": req.ai_provider,
+        "gemini_api_key": req.gemini_api_key,
+        "gemini_model": req.gemini_model,
+        "use_decision_model": req.use_decision_model,
     }
     payload.update(extra)
     return payload
@@ -1238,6 +1246,127 @@ async def profile_formats_endpoint(req: ProfileFormatsRequest):
         return await asyncio.to_thread(_run)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+class TestGeminiRequest(BaseModel):
+    api_key: str = ""
+    model: str = "gemini-helium"
+
+
+class AutoMemePlanRequest(BaseModel):
+    video_path: str
+    start_ms: int = 0
+    end_ms: Optional[int] = None
+    mood: str = "auto"
+    game_id: str = "generic"
+    transcript: str = ""
+    preset: str = "viral_meme"
+    whop_mode: bool = False
+
+
+class AutoMemeRenderRequest(BaseModel):
+    video_path: str
+    output_path: Optional[str] = None
+    plan: Optional[dict] = None
+    burn_captions: bool = True
+    caption_segments: Optional[list[dict]] = None
+    vertical_9x16: bool = False
+    normalize_lufs: bool = True
+
+
+class TrendingCalibrationRequest(BaseModel):
+    db_path: Optional[str] = None
+    game_id: Optional[str] = None
+    channels: Optional[list[str]] = None
+
+
+@app.post("/ai/test-gemini", dependencies=[Depends(verify_token)])
+async def test_gemini_endpoint(req: TestGeminiRequest):
+    import asyncio
+    from detection.gemini_scorer import test_gemini_connection
+
+    return await asyncio.to_thread(test_gemini_connection, req.api_key, model=req.model)
+
+
+@app.get("/ai/best-local-model", dependencies=[Depends(verify_token)])
+async def best_local_model_endpoint(ollama_url: Optional[str] = None):
+    import asyncio
+    from detection.gemini_scorer import detect_best_local_ollama_model_info
+
+    return await asyncio.to_thread(detect_best_local_ollama_model_info, ollama_url=ollama_url)
+
+
+@app.get("/memes/catalog", dependencies=[Depends(verify_token)])
+async def memes_catalog_endpoint(
+    giphy_api_key: Optional[str] = None,
+    scrapebadger_api_key: Optional[str] = None,
+    game_id: Optional[str] = None,
+):
+    import asyncio
+    from processing.meme_pack import get_trending_meme_catalog
+
+    return await asyncio.to_thread(
+        get_trending_meme_catalog,
+        giphy_api_key=giphy_api_key,
+        scrapebadger_api_key=scrapebadger_api_key,
+        game_id=game_id,
+    )
+
+
+@app.post("/memes/auto-plan", dependencies=[Depends(verify_token)])
+async def memes_auto_plan_endpoint(req: AutoMemePlanRequest):
+    import asyncio
+    from processing.auto_meme import auto_plan_clip_memes
+
+    try:
+        return await asyncio.to_thread(
+            auto_plan_clip_memes,
+            video_path=req.video_path,
+            start_ms=req.start_ms,
+            end_ms=req.end_ms,
+            mood=req.mood,
+            game_id=req.game_id,
+            transcript=req.transcript,
+            preset=req.preset,
+            whop_mode=req.whop_mode,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/memes/render", dependencies=[Depends(verify_token)])
+async def memes_render_endpoint(req: AutoMemeRenderRequest):
+    import asyncio
+    from processing.auto_meme import render_auto_meme_clip
+
+    try:
+        return await asyncio.to_thread(
+            render_auto_meme_clip,
+            video_path=req.video_path,
+            output_path=req.output_path,
+            plan=req.plan,
+            burn_captions=req.burn_captions,
+            caption_segments=req.caption_segments,
+            vertical_9x16=req.vertical_9x16,
+            normalize_lufs=req.normalize_lufs,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/eval/trending-calibration", dependencies=[Depends(verify_token)])
+async def eval_trending_calibration_endpoint(req: TrendingCalibrationRequest):
+    import asyncio
+    from eval.trending_calibration import run_trending_calibration
+
+    return await asyncio.to_thread(
+        run_trending_calibration,
+        db_path=req.db_path,
+        game_id=req.game_id,
+        channels=req.channels,
+    )
 
 
 # ── Self-Test ────────────────────────────────────────────────────────────────

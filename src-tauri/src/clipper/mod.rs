@@ -11,3 +11,4 @@ pub mod telemetry;
 pub mod trending;
 pub mod viral;
 pub mod watcher;
+pub mod whop;

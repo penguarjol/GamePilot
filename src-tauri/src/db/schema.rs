@@ -362,4 +362,41 @@ CREATE TABLE IF NOT EXISTS eval_runs (
     promoted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+-- Whop Content Rewards: clipping campaigns (CPM bounties)
+CREATE TABLE IF NOT EXISTS whop_campaigns (
+    id TEXT PRIMARY KEY,
+    brand_name TEXT NOT NULL,
+    campaign_name TEXT NOT NULL,
+    cpm_rate REAL NOT NULL,
+    currency TEXT DEFAULT 'USD',
+    budget_total REAL DEFAULT 0,
+    budget_remaining REAL DEFAULT 0,
+    max_payout_per_clip REAL DEFAULT 500,
+    platforms_json TEXT DEFAULT '["tiktok","youtube_shorts","instagram_reels"]',
+    required_hashtags TEXT DEFAULT '',
+    required_tag TEXT DEFAULT '',
+    min_duration_s INTEGER DEFAULT 15,
+    max_duration_s INTEGER DEFAULT 60,
+    submission_window_min INTEGER DEFAULT 30,
+    require_transformative INTEGER DEFAULT 1,
+    status TEXT DEFAULT 'active',
+    whop_url TEXT DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+-- Whop Content Rewards: posted clip submissions per campaign
+CREATE TABLE IF NOT EXISTS whop_submissions (
+    id TEXT PRIMARY KEY,
+    campaign_id TEXT NOT NULL,
+    clip_id TEXT,
+    platform TEXT NOT NULL,
+    post_url TEXT NOT NULL,
+    posted_at TEXT NOT NULL,
+    submitted_at TEXT,
+    status TEXT DEFAULT 'pending_submit',
+    views INTEGER DEFAULT 0,
+    estimated_payout REAL DEFAULT 0,
+    notes TEXT DEFAULT ''
+);
 "#;

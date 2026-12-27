@@ -99,7 +99,12 @@ impl Database {
                 name TEXT NOT NULL,
                 color TEXT NOT NULL,
                 updated_at TEXT DEFAULT (datetime('now'))
-            );"
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_whop_submissions_campaign
+                ON whop_submissions (campaign_id, posted_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_whop_submissions_clip
+                ON whop_submissions (clip_id);"
         )?;
         Ok(())
     }

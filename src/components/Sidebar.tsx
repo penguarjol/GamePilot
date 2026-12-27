@@ -10,6 +10,7 @@ interface NavItem {
   to: string;
   icon: string;
   label: string;
+  tag?: string;
 }
 
 const STUDIO_NAV_ITEMS: readonly NavItem[] = [
@@ -20,6 +21,7 @@ const STUDIO_NAV_ITEMS: readonly NavItem[] = [
   { to: "/editor", icon: "\u270E", label: "Editor" },
   { to: "/distribution", icon: "\u2709", label: "Posting" },
   { to: "/ai-brain", icon: "\u2727", label: "AI Brain" },
+  { to: "/whop", icon: "\u2605", label: "Whop Clips", tag: "$$" },
 ];
 
 const DIAGNOSTICS_NAV_ITEMS: readonly NavItem[] = [
@@ -62,6 +64,14 @@ function SidebarNavItem({
     >
       <span className="text-base w-5 text-center shrink-0">{item.icon}</span>
       <span className="truncate">{item.label}</span>
+      {item.tag && (
+        <span
+          data-testid="sidebar-whop-badge"
+          className="ml-auto inline-flex items-center justify-center rounded-full bg-emerald-500/15 border border-emerald-500/40 px-1.5 py-0.5 text-[10px] font-bold leading-none text-emerald-300"
+        >
+          {item.tag}
+        </span>
+      )}
       {typeof badgeCount === "number" && badgeCount > 0 && (
         <span
           data-testid="sidebar-review-badge"

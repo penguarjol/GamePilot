@@ -20,3 +20,5 @@ sidecar/models/*.bin
 sidecar/models/.whisper_ready
 __pycache__/
 *.pyc
+.verify-state/
+.verify-evidence/

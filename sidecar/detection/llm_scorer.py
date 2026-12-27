@@ -1154,6 +1154,8 @@ def score_clips_with_ollama(
     if not clips:
         return clips, False
 
+    if not preferred_model or str(preferred_model).strip().lower() in ("auto", "default"):
+        preferred_model = resolve_local_ollama_model(ollama_url, "auto") or "qwen3:8b"
     model_name = _check_ollama_model(ollama_url, preferred_model)
     if not model_name:
         if progress_cb:
@@ -1403,6 +1405,230 @@ def score_clips_with_ollama(
         final_model = active_vision_model or model_name
         progress_cb(1.0, f"Scored {scored_count} / {total} clips with {final_model}")
     return clips, scored_count > 0
+
+
+# ---------------------------------------------------------------------------
+# AI provider routing: "local" (Ollama) | "gemini" (Gemini API) | "hybrid"
+# ---------------------------------------------------------------------------
+
+AI_PROVIDERS: tuple[str, ...] = ("local", "gemini", "hybrid")
+_LEGACY_DEFAULT_LOCAL_MODELS: frozenset[str] = frozenset({"qwen3:8b"})
+_AI_PROVIDER_ALIASES: dict[str, str] = {
+    "local": "local",
+    "ollama": "local",
+    "offline": "local",
+    "gemini": "gemini",
+    "cloud": "gemini",
+    "google": "gemini",
+    "hybrid": "hybrid",
+    "local+gemini": "hybrid",
+}
+
+
+def normalize_ai_provider(ai_provider: Optional[str]) -> str:
+    """Normalize a user/settings ai_provider value to "local" | "gemini" | "hybrid" (default "local")."""
+    return _AI_PROVIDER_ALIASES.get(str(ai_provider or "").strip().lower(), "local")
+
+
+def resolve_local_ollama_model(
+    ollama_url: Optional[str],
+    preferred_model: Optional[str] = "auto",
+    auto_upgrade: bool = True,
+) -> Optional[str]:
+    """Resolve the local Ollama scoring model.
+
+    "auto"/"" (and the legacy hard-coded default "qwen3:8b" when ``auto_upgrade``) resolve to the best
+    installed VRAM-safe model (qwen3.5:9b > qwen3:8b > qwen2.5:7b). Explicit other choices are kept.
+    Returns None only for "auto" when Ollama is unreachable / has no suitable model.
+    """
+    pref = str(preferred_model or "").strip()
+    is_auto = pref.lower() in ("", "auto", "default")
+    if is_auto or (auto_upgrade and pref.lower() in _LEGACY_DEFAULT_LOCAL_MODELS):
+        try:
+            from .gemini_scorer import detect_best_local_ollama_model
+
+            best = detect_best_local_ollama_model(ollama_url)
+        except Exception:
+            best = ""
+        if best:
+            return best
+        return None if is_auto else pref
+    return pref
+
+
+def select_hybrid_rerank_candidates(
+    clips: list[dict],
+    top_k: int = 5,
+    max_rerank: int = 8,
+    borderline_low: float = 0.38,
+    borderline_high: float = 0.62,
+) -> list[dict]:
+    """Pick the top-K clips plus borderline clips (uncertain P(approve) / 50-71 tier) for Gemini rerank."""
+    if not clips or max_rerank <= 0:
+        return []
+
+    def _score(c: dict) -> float:
+        val = c.get("calibrated_score")
+        if val is None:
+            val = c.get("composite_score", 0.0)
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _is_borderline(c: dict) -> bool:
+        prob = c.get("approve_prob")
+        if prob is not None:
+            try:
+                return borderline_low <= float(prob) <= borderline_high
+            except (TypeError, ValueError):
+                pass
+        if c.get("is_borderline") is True:
+            return True
+        return 50.0 <= _score(c) < 72.0
+
+    ranked = sorted(clips, key=_score, reverse=True)
+    chosen: list[dict] = []
+    seen: set[int] = set()
+    for c in ranked[:max(0, top_k)]:
+        if len(chosen) >= max_rerank:
+            break
+        chosen.append(c)
+        seen.add(id(c))
+    for c in ranked:
+        if len(chosen) >= max_rerank:
+            break
+        if id(c) not in seen and _is_borderline(c):
+            chosen.append(c)
+            seen.add(id(c))
+    return chosen
+
+
+def _sort_clips_by_score(clips: list[dict]) -> None:
+    clips.sort(
+        key=lambda c: (
+            c.get("calibrated_score") if c.get("calibrated_score") is not None else c.get("composite_score", 0.0),
+            c.get("confidence", 0.0),
+        ),
+        reverse=True,
+    )
+
+
+def score_clips_with_provider(
+    clips: list[dict],
+    game_id: Optional[str] = None,
+    ollama_url: Optional[str] = "http://localhost:11434",
+    preferred_model: Optional[str] = "auto",
+    feedback_context: Optional[dict] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    skill_name: Optional[str] = None,
+    skill_prompt: Optional[str] = None,
+    unload_on_exit: bool = True,
+    batch_size: int = 4,
+    game_skill: Optional[dict] = None,
+    viral_benchmark: Optional[dict] = None,
+    telemetry_events: Optional[list[dict]] = None,
+    video_path: Optional[str] = None,
+    vision_model: Optional[str] = None,
+    transcript_segments: Optional[list[dict]] = None,
+    ranker: Optional[object] = None,
+    borderline_only_vision: bool = False,
+    *,
+    ai_provider: Optional[str] = "local",
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-helium",
+    use_decision_model: bool = False,
+    hybrid_top_k: int = 5,
+    hybrid_max_rerank: int = 8,
+    auto_upgrade_local_model: bool = True,
+    gemini_transport: str = "auto",
+) -> tuple[list[dict], bool]:
+    """Drop-in superset of ``score_clips_with_ollama`` (same positional args) routing by ``ai_provider``.
+
+    - "local":  Ollama only (auto-resolving qwen3.5:9b > qwen3:8b > qwen2.5:7b when installed).
+    - "gemini": Gemini API for every clip; falls back to local Ollama if no key / all calls fail.
+    - "hybrid": fast local scoring, then Gemini rerank of top-K + borderline clips (<= hybrid_max_rerank).
+    """
+    import os
+
+    provider = normalize_ai_provider(ai_provider)
+    if not clips:
+        return clips, False
+
+    gemini_key = str(gemini_api_key or "").strip() or os.environ.get("GEMINI_API_KEY", "").strip()
+
+    def _scaled_cb(lo: float, hi: float) -> Optional[Callable[[float, str], None]]:
+        if not progress_cb:
+            return None
+        return lambda f, msg: progress_cb(lo + max(0.0, min(1.0, float(f))) * (hi - lo), msg)
+
+    def _run_local(cb: Optional[Callable[[float, str], None]]) -> tuple[list[dict], bool]:
+        if ollama_url is None:
+            return clips, False
+        local_model = resolve_local_ollama_model(
+            ollama_url, preferred_model, auto_upgrade=auto_upgrade_local_model,
+        ) or (preferred_model if str(preferred_model or "").strip().lower() not in ("", "auto", "default") else "qwen3:8b")
+        return score_clips_with_ollama(
+            clips, game_id, ollama_url, local_model, feedback_context, cb, cancel_event,
+            skill_name, skill_prompt, unload_on_exit, batch_size,
+            game_skill=game_skill, viral_benchmark=viral_benchmark, telemetry_events=telemetry_events,
+            video_path=video_path, vision_model=vision_model, transcript_segments=transcript_segments,
+            ranker=ranker, borderline_only_vision=borderline_only_vision,
+        )
+
+    def _run_gemini(targets: list[dict], cb: Optional[Callable[[float, str], None]], sort_results: bool) -> bool:
+        from .gemini_scorer import score_clips_with_gemini
+
+        _, used = score_clips_with_gemini(
+            targets, game_id, gemini_key, gemini_model, game_skill, video_path, use_decision_model,
+            feedback_context=feedback_context, skill_name=skill_name, skill_prompt=skill_prompt,
+            viral_benchmark=viral_benchmark, telemetry_events=telemetry_events,
+            transcript_segments=transcript_segments, ranker=ranker, progress_cb=cb,
+            cancel_event=cancel_event, transport=gemini_transport, sort_results=sort_results,
+        )
+        return used
+
+    if provider == "local":
+        out, used = _run_local(progress_cb)
+        for c in out:
+            c.setdefault("ai_provider", "local")
+        return out, used
+
+    if provider == "gemini":
+        if gemini_key:
+            used_g = _run_gemini(clips, progress_cb, sort_results=True)
+            if used_g:
+                for c in clips:
+                    c["ai_provider"] = "gemini"
+                return clips, True
+        out, used = _run_local(progress_cb)
+        for c in out:
+            c.setdefault("ai_provider", "local")
+        return out, used
+
+    # hybrid
+    _, used_local = _run_local(_scaled_cb(0.0, 0.8) if gemini_key else progress_cb)
+    for c in clips:
+        c["ai_provider"] = "local" if used_local else c.get("ai_provider", "heuristic")
+    if not gemini_key:
+        return clips, used_local
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError("Cancelled by user")
+
+    candidates = select_hybrid_rerank_candidates(clips, top_k=hybrid_top_k, max_rerank=hybrid_max_rerank)
+    used_g = False
+    if candidates:
+        used_g = _run_gemini(candidates, _scaled_cb(0.8, 1.0), sort_results=False)
+        for c in candidates:
+            if c.get("gemini_score") is not None or c.get("gemini_decision") is not None:
+                c["gemini_reranked"] = True
+                c["ai_provider"] = "hybrid"
+    _sort_clips_by_score(clips)
+    if progress_cb:
+        n_rr = sum(1 for c in clips if c.get("gemini_reranked"))
+        progress_cb(1.0, f"Hybrid scoring complete ({n_rr} clips reranked with Gemini)")
+    return clips, bool(used_local or used_g)
 
 
 def _collect_proofread_vocab(

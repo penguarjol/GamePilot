@@ -126,6 +126,10 @@ async def run_detection(
     proofread_captions: bool = True,
     enable_ocr: bool = True,
     ranker_state: Optional[dict] = None,
+    ai_provider: str = "local",
+    gemini_api_key: Optional[str] = None,
+    gemini_model: str = "gemini-helium",
+    use_decision_model: bool = False,
 ) -> dict:
     """Run requested detection signals with per-game skills, durable stage checkpointing,
     multi-track audio, visual motion fallback, telemetry fusion, Smart Whisper, batched/vision
@@ -553,9 +557,37 @@ async def run_detection(
                 except Exception:
                     active_ranker = None
 
-            # Score clips with local Ollama (Qwen3 / selective borderline Vision-LLM)
+            # Score clips via selected AI provider (Local Ollama qwen3.5:9b/qwen3:8b, Gemini API, or Hybrid)
             used_llm = False
-            if clips and ollama_url is not None:
+            if clips and ai_provider in ("gemini", "hybrid"):
+                _check_cancel()
+                from .llm_scorer import score_clips_with_provider
+                clips, used_llm = await asyncio.to_thread(
+                    score_clips_with_provider,
+                    clips,
+                    game_id,
+                    ollama_url or "http://localhost:11434",
+                    ollama_model,
+                    feedback_context,
+                    lambda f, d: _emit("scoring", 0.70 + f * 0.12, d, active_device, len(clips)),
+                    cancel_event,
+                    skill_name,
+                    skill_prompt,
+                    False,
+                    game_skill=parsed_skill,
+                    viral_benchmark=viral_benchmark,
+                    telemetry_events=telemetry_events,
+                    video_path=str(path),
+                    vision_model=vision_model,
+                    transcript_segments=transcript_segments,
+                    ranker=active_ranker,
+                    borderline_only_vision=True,
+                    ai_provider=ai_provider,
+                    gemini_api_key=gemini_api_key,
+                    gemini_model=gemini_model,
+                    use_decision_model=use_decision_model,
+                )
+            elif clips and ollama_url is not None:
                 _check_cancel()
                 from .llm_scorer import score_clips_with_ollama
                 clips, used_llm = await asyncio.to_thread(

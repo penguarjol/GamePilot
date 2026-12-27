@@ -22,6 +22,7 @@ import { ClipEditor } from "@/views/ClipEditor";
 import { DistributionHub } from "@/views/DistributionHub";
 import { StudioOverview } from "@/views/StudioOverview";
 import { AiBrain } from "@/views/AiBrain";
+import { WhopHub } from "@/views/WhopHub";
 import "@/index.css";
 
 document.documentElement.classList.add("dark");
@@ -49,6 +50,7 @@ ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
             <Route path="editor" element={<ClipEditor />} />
             <Route path="distribution" element={<DistributionHub />} />
             <Route path="ai-brain" element={<AiBrain />} />
+            <Route path="whop" element={<WhopHub />} />
             <Route path="settings" element={<Settings />} />
           </Route>
         </Routes>

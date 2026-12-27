@@ -1,13 +1,26 @@
 import { useState, useEffect, useCallback, useMemo } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { useNavigate } from "react-router-dom";
-import { Check, ChevronDown, ChevronRight, Loader2, Music, Pencil, Trash2, X } from "lucide-react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Layers,
+  LayoutGrid,
+  Loader2,
+  Music,
+  Pencil,
+  Sparkles,
+  Trash2,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "sonner";
+import { TopDownClipStudio } from "@/components/TopDownClipStudio";
 import {
   createCompilation,
   deleteClipsBulk,
@@ -271,6 +284,9 @@ function buildThemedGroups(clips: Clip[], activeGameFilter: string = "All"): The
 
 export function ClipsDashboard() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const initialStudioMode =
+    searchParams.get("mode") === "studio" || searchParams.get("studio") === "1";
   const [clips, setClips] = useState<Clip[]>([]);
   const [statusCounts, setStatusCounts] = useState<ClipStatusCounts | null>(null);
   const [scheduledCount, setScheduledCount] = useState<number>(0);
@@ -300,6 +316,12 @@ export function ClipsDashboard() {
   const [editTitleDraft, setEditTitleDraft] = useState("");
   const [editThemeDraft, setEditThemeDraft] = useState("");
   const [savingEdit, setSavingEdit] = useState(false);
+  const [viewMode, setViewMode] = useState<"library" | "studio">(
+    initialStudioMode ? "studio" : "library"
+  );
+  const [studioClipId, setStudioClipId] = useState<string | null>(
+    () => searchParams.get("clipId")
+  );
   const [savedIntroDraft, setSavedIntroDraft] = useState<{
     title: string;
     duration_s: number;
@@ -423,6 +445,19 @@ export function ClipsDashboard() {
     statusCounts?.pending_review ??
     clips.filter((c) => c.status === "detected" || c.status === "scored").length;
   const themedGroups = buildThemedGroups(clips, gameFilter);
+
+  const activeStudioClip = useMemo(() => {
+    if (studioClipId) {
+      const match = clips.find((c) => c.id === studioClipId);
+      if (match) return match;
+    }
+    return sortedClips[0] ?? clips[0] ?? null;
+  }, [studioClipId, clips, sortedClips]);
+
+  const handleOpenQuickMemeStudio = (clip: Clip) => {
+    setStudioClipId(clip.id);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
 
   const accordionGroups = useMemo<AccordionGroup[]>(() => {
     if (groupBy === "status") {
@@ -703,49 +738,86 @@ export function ClipsDashboard() {
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
         <div>
           <h2 className="text-2xl font-bold tracking-tight">Your Clips</h2>
           <p className="text-muted-foreground text-sm">
             {totalClipsCount} clips found. {pending} waiting for review.
           </p>
         </div>
-        <Button disabled={submitting} onClick={async () => {
-          if (submitting) return;
-          setSubmitting(true);
-          try {
-            const file = await open({
-              multiple: false,
-              filters: [{ name: "Video", extensions: ["mp4", "mkv", "mov", "avi", "webm"] }],
-            });
-            if (!file) return;
-            toast.info(`Processing: ${typeof file === "string" ? file.split(/[/\\]/).pop() : file}`);
-            const result = await invoke("process_video_file", { videoPath: file, gameId: null });
-            toast.success(`Done! Found ${(result as Record<string, unknown>).candidates ?? 0} highlight clips.`);
-            loadClips();
-          } catch (e) {
-            toast.error(`Processing failed: ${e}`);
-          } finally {
-            setSubmitting(false);
-          }
-        }}>{submitting ? "Processing..." : "Process New Video"}</Button>
+        <div className="flex items-center gap-2.5 flex-wrap">
+          {/* View Mode Toggle: Top-Down Studio vs Library Grid */}
+          <div
+            role="group"
+            aria-label="Clips View Mode"
+            className="inline-flex items-center rounded-lg border border-border/75 bg-card/90 p-0.5 shadow-sm"
+          >
+            <Button
+              type="button"
+              size="sm"
+              variant={viewMode === "studio" ? "default" : "ghost"}
+              data-testid="clips-view-mode-studio"
+              className="h-7 px-2.5 text-xs gap-1.5"
+              onClick={() => {
+                setViewMode("studio");
+                if (!studioClipId && (sortedClips[0] ?? clips[0])) {
+                  setStudioClipId((sortedClips[0] ?? clips[0]).id);
+                }
+              }}
+            >
+              <Layers className="h-3.5 w-3.5" />
+              Top-Down Studio
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={viewMode === "library" ? "default" : "ghost"}
+              data-testid="clips-view-mode-library"
+              className="h-7 px-2.5 text-xs gap-1.5"
+              onClick={() => setViewMode("library")}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+              Library Grid
+            </Button>
+          </div>
+
+          <Button disabled={submitting} onClick={async () => {
+            if (submitting) return;
+            setSubmitting(true);
+            try {
+              const file = await open({
+                multiple: false,
+                filters: [{ name: "Video", extensions: ["mp4", "mkv", "mov", "avi", "webm"] }],
+              });
+              if (!file) return;
+              toast.info(`Processing: ${typeof file === "string" ? file.split(/[/\\]/).pop() : file}`);
+              const result = await invoke("process_video_file", { videoPath: file, gameId: null });
+              toast.success(`Done! Found ${(result as Record<string, unknown>).candidates ?? 0} highlight clips.`);
+              loadClips();
+            } catch (e) {
+              toast.error(`Processing failed: ${e}`);
+            } finally {
+              setSubmitting(false);
+            }
+          }}>{submitting ? "Processing..." : "Process New Video"}</Button>
+        </div>
       </div>
 
       {/* Noir Bento KPI Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3.5">
-        <Card className={BENTO_CARD}>
+        <Card className={`${BENTO_CARD} hover:border-border transition-colors`}>
           <CardContent className="pt-4">
             <div className="text-2xl font-bold tabular-nums">{totalClipsCount}</div>
             <div className="text-xs text-muted-foreground">Total Clips</div>
           </CardContent>
         </Card>
-        <Card className={BENTO_CARD}>
+        <Card className={`${BENTO_CARD} hover:border-emerald-500/35 transition-colors`}>
           <CardContent className="pt-4">
             <div className="text-2xl font-bold text-emerald-400 tabular-nums">{approved}</div>
             <div className="text-xs text-muted-foreground">Approved</div>
           </CardContent>
         </Card>
-        <Card className={BENTO_CARD}>
+        <Card className={`${BENTO_CARD} hover:border-amber-500/35 transition-colors`}>
           <CardContent className="pt-4">
             <div data-testid="clips-pending-count" className="text-2xl font-bold text-amber-400 tabular-nums">
               {pending}
@@ -753,13 +825,45 @@ export function ClipsDashboard() {
             <div className="text-xs text-muted-foreground">Pending Review</div>
           </CardContent>
         </Card>
-        <Card className={BENTO_CARD}>
+        <Card className={`${BENTO_CARD} hover:border-sky-500/35 transition-colors`}>
           <CardContent className="pt-4">
             <div className="text-2xl font-bold text-sky-400 tabular-nums">{scheduledCount}</div>
             <div className="text-xs text-muted-foreground">Scheduled Posts</div>
           </CardContent>
         </Card>
       </div>
+
+      {/* Top-Down Clip & Auto-Meme Studio Panel */}
+      {(viewMode === "studio" || studioClipId !== null) && (
+        activeStudioClip ? (
+          <TopDownClipStudio
+            clip={activeStudioClip}
+            allClips={sortedClips.length > 0 ? sortedClips : clips}
+            onSelectClip={(selected) => setStudioClipId(selected.id)}
+            onClose={
+              viewMode === "library"
+                ? () => setStudioClipId(null)
+                : () => {
+                    setViewMode("library");
+                    setStudioClipId(null);
+                  }
+            }
+            onRenderComplete={() => {
+              loadClips();
+            }}
+          />
+        ) : (
+          <Card className={BENTO_CARD}>
+            <CardContent className="py-10 text-center space-y-2">
+              <Sparkles className="h-6 w-6 text-primary mx-auto" />
+              <p className="text-sm font-semibold">Top-Down Auto-Meme Studio</p>
+              <p className="text-xs text-muted-foreground">
+                Process a recording first to unlock peak-synced meme overlays, SFX soundboard cues, and 9:16 Whop exports.
+              </p>
+            </CardContent>
+          </Card>
+        )
+      )}
 
       {/* Filter & Grouping Toolbar */}
       <div className="rounded-xl border border-border/70 bg-card/80 p-3 space-y-2.5 shadow-sm">
@@ -1244,10 +1348,12 @@ export function ClipsDashboard() {
                       <Card
                         key={clip.id}
                         data-testid={`clip-card-${clip.id}`}
-                        className={`cursor-pointer bg-background/60 transition-colors shadow-none ${
+                        className={`cursor-pointer bg-background/60 transition-all duration-150 ${
                           isSelected
-                            ? "border-primary/70 ring-1 ring-primary/40 bg-primary/5"
-                            : "border-border/60 hover:bg-muted/50"
+                            ? "border-primary/70 ring-1 ring-primary/40 bg-primary/5 shadow-sm"
+                            : studioClipId === clip.id
+                              ? "border-violet-400/60 ring-1 ring-violet-400/35 bg-violet-500/5 shadow-sm"
+                              : "border-border/60 hover:border-primary/40 hover:bg-muted/45 hover:shadow-md hover:-translate-y-[1px]"
                         }`}
                         onClick={() => {
                           if (!isEditing) navigate(`/editor?clipId=${clip.id}`);
@@ -1311,6 +1417,21 @@ export function ClipsDashboard() {
                                 <span className="text-xs text-muted-foreground ml-auto tabular-nums">
                                   {clip.duration_ms ? `${(clip.duration_ms / 1000).toFixed(0)}s` : ""}
                                 </span>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant={studioClipId === clip.id ? "default" : "outline"}
+                                  data-testid={`clip-auto-meme-btn-${clip.id}`}
+                                  title="Open Quick Meme Studio for this clip"
+                                  className="h-6 px-2 text-[11px] gap-1 border-primary/45 text-primary hover:bg-primary/15 hover:text-primary"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleOpenQuickMemeStudio(clip);
+                                  }}
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  Auto-Meme
+                                </Button>
                                 {statusBadge(clip.status)}
                               </div>
                               {isEditing && (

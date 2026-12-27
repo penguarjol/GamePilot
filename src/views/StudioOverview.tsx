@@ -7,11 +7,13 @@ import {
   Brain,
   Clapperboard,
   Film,
+  Laugh,
   Mic,
   Plus,
   RefreshCw,
   Send,
   Sparkles,
+  Trophy,
 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
@@ -193,6 +195,7 @@ export function StudioOverview() {
   const navigate = useNavigate();
   const [loading, setLoading] = useState(true);
   const [queuingVideo, setQueuingVideo] = useState(false);
+  const [aiProviderLabel, setAiProviderLabel] = useState("Local qwen3.5:9b");
   const [counts, setCounts] = useState<ClipStatusCounts>({
     total: 0,
     pending_review: 0,
@@ -244,6 +247,24 @@ export function StudioOverview() {
   useEffect(() => {
     loadOverview();
   }, [loadOverview]);
+
+  useEffect(() => {
+    let cancelled = false;
+    invoke<Record<string, unknown>>("get_ai_provider_settings")
+      .then((s) => {
+        if (cancelled || !s) return;
+        const mode = String(s.mode ?? s.ai_provider ?? "local");
+        const local = typeof s.local_model === "string" && s.local_model ? s.local_model : "qwen3.5:9b";
+        const gemini = typeof s.gemini_model === "string" && s.gemini_model ? s.gemini_model : "gemini-helium";
+        if (mode === "gemini") setAiProviderLabel(`Gemini ${gemini.replace(/^gemini-/, "").replace(/(^|-)(\w)/g, (_m, _p, ch: string) => ` ${ch.toUpperCase()}`).trim()}`);
+        else if (mode === "hybrid") setAiProviderLabel("Hybrid");
+        else setAiProviderLabel(`Local ${local}`);
+      })
+      .catch(() => { /* default badge stays */ });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handleProcessVideo = async () => {
     if (queuingVideo) return;
@@ -304,7 +325,19 @@ export function StudioOverview() {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Game Studio Overview</h1>
+          <h1 className="text-2xl font-bold tracking-tight flex flex-wrap items-center gap-2">
+            Game Studio Overview
+            <Badge
+              data-testid="studio-ai-provider-badge"
+              variant="outline"
+              className="gap-1 border-primary/40 text-primary text-[11px] font-medium cursor-pointer"
+              onClick={() => navigate("/settings")}
+              title="Active AI Brain provider — click to change in Settings"
+            >
+              <Brain className="h-3 w-3" />
+              {aiProviderLabel}
+            </Badge>
+          </h1>
           <p className="text-sm text-muted-foreground mt-0.5">
             Triage pending highlights, monitor AI taste calibration, and jump straight into editing or posting.
           </p>
@@ -614,6 +647,49 @@ export function StudioOverview() {
               >
                 <Send className="h-3.5 w-3.5" />
                 Posting Hub
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* Bento Tile 5 — Whop Campaigns & Quick Meme Studio */}
+        <Card data-testid="studio-overview-whop" className={`${BENTO_CARD} lg:col-span-2 overflow-hidden relative`}>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0 bg-gradient-to-r from-emerald-500/10 via-transparent to-amber-500/10"
+          />
+          <CardHeader className="pb-3 flex flex-row items-center justify-between space-y-0 relative">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Whop Campaigns &amp; Quick Meme Studio
+            </p>
+            <Badge variant="outline" className="gap-1 border-emerald-500/40 text-emerald-300 text-[11px]">
+              <Trophy className="h-3 w-3" />
+              Content Rewards
+            </Badge>
+          </CardHeader>
+          <CardContent className="relative flex flex-wrap items-center justify-between gap-4">
+            <p className="text-sm text-muted-foreground max-w-xl">
+              Browse paid clipping campaigns, check a clip against CPM payout rules, and submit within the 30-minute window — or jump straight into the meme editor to make a transformative edit.
+            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                size="sm"
+                data-testid="studio-whop-open"
+                onClick={() => navigate("/whop")}
+                className="gap-1.5"
+              >
+                <Trophy className="h-3.5 w-3.5" />
+                Whop Campaigns
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                data-testid="studio-meme-open"
+                onClick={() => navigate("/editor")}
+                className="gap-1.5"
+              >
+                <Laugh className="h-3.5 w-3.5" />
+                Quick Meme Studio
               </Button>
             </div>
           </CardContent>

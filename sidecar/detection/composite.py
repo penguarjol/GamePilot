@@ -508,16 +508,16 @@ async def run_detection(
                 _check_cancel()
                 try:
                     from .visual_state import analyze_clip_visual_state
+                    from .hook_audit import analyze_clip_hook_and_cadence
 
                     def _enrich_visual_state() -> None:
                         for c in clips:
                             if cancel_event and cancel_event.is_set():
                                 raise InterruptedError("Cancelled by user")
-                            c["visual_state"] = analyze_clip_visual_state(
-                                str(path),
-                                int(c.get("start_time_ms", 0)),
-                                int(c.get("end_time_ms", int(c.get("start_time_ms", 0)) + int(c.get("duration_ms", 10000)))),
-                            )
+                            s_ms = int(c.get("start_time_ms", 0))
+                            e_ms = int(c.get("end_time_ms", s_ms + int(c.get("duration_ms", 10000))))
+                            c["visual_state"] = analyze_clip_visual_state(str(path), s_ms, e_ms)
+                            c["hook_audit"] = analyze_clip_hook_and_cadence(str(path), s_ms, e_ms)
 
                     await asyncio.to_thread(_enrich_visual_state)
                 except InterruptedError:

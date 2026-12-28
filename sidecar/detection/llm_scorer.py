@@ -489,6 +489,15 @@ def _format_clip_spec(clip: dict, telemetry_events: Optional[list[dict]] = None)
     ocr_text = str(clip.get("ocr_text") or "").strip()
     if ocr_text:
         lines.append(f"On-screen HUD OCR text: {ocr_text[:300]}")
+    hook_audit = clip.get("hook_audit")
+    if isinstance(hook_audit, dict) and hook_audit.get("ok"):
+        try:
+            from .hook_audit import format_hook_audit_tag
+            tag = format_hook_audit_tag(hook_audit)
+            if tag:
+                lines.append(tag)
+        except Exception:
+            pass
     visual_state = clip.get("visual_state")
     if isinstance(visual_state, dict) and visual_state:
         vs_parts: list[str] = []
@@ -1085,6 +1094,8 @@ def _apply_llm_result_to_clip(
     }
     if isinstance(clip.get("visual_state"), dict):
         rationale_obj["visual_state"] = clip["visual_state"]
+    if isinstance(clip.get("hook_audit"), dict) and clip["hook_audit"].get("ok"):
+        rationale_obj["hook_audit"] = clip["hook_audit"]
     if isinstance(clip.get("prosody"), dict):
         rationale_obj["prosody"] = clip["prosody"]
     if isinstance(clip.get("feature_attributions"), dict):
